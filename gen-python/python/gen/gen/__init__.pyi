@@ -848,13 +848,16 @@ class Repository:
         self,
         filename: str | os.PathLike[str],
         message: typing.Optional[builtins.str] = None,
+        *,
+        allow_no_changes: builtins.bool = False,
     ) -> Asset:
         r"""
         Store a file in the repository, as its own operation.
 
         The file is kept as it is, not imported as sequence data. Use it for notes, protocols, plate
         maps or any other file that belongs with the sequences. `Asset.save_as` writes a readable
-        copy under a name you choose.
+        copy under a name you choose. Adding an unchanged file again fails unless
+        `allow_no_changes=True`, which returns the existing asset.
 
         Parameters
         ----------
@@ -862,6 +865,8 @@ class Repository:
             Path of the file. Relative paths are resolved against the current working directory.
         message : str, optional
             Message for the recorded operation.
+        allow_no_changes : bool, optional
+            Return the existing asset when its content is already stored.
 
         Returns
         -------
@@ -873,7 +878,7 @@ class Repository:
         FileNotFoundError
             If there is no file at ``filename``.
         RuntimeError
-            If the same file is already stored.
+            If the same file is already stored and ``allow_no_changes`` is false.
         """
     def merge(self, branch: str | Branch) -> Operation:
         r"""
