@@ -1,8 +1,9 @@
 //! GenHub capability coordination for graph transfers.
 //!
-//! Read capabilities and push sessions are bound to their original repository, object prefix,
-//! operation scope, and GenHub origin. This module refreshes only the credentials and signed
-//! endpoints issued for that same capability.
+//! Clone, pull, and fetch use short-lived GCS read capabilities, while push uses a persisted
+//! idempotency token to identify a direct-GCS staging session. This module keeps push token renewal
+//! tied to that same session: long block uploads may outlive one CAB token, but they must never
+//! switch repositories, prefixes, operation scope, or publication origin while refreshing it.
 
 use std::{
     error::Error,
@@ -11,17 +12,19 @@ use std::{
 };
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use gen_http::StatusCode;
 use gen_models::operations::Remote;
-use reqwest::StatusCode;
+#[cfg(any(
+    all(feature = "remote-native", not(target_os = "emscripten")),
+    feature = "browser-cloud"
+))]
 use rusqlite::blockcachevfs::{
-    AuthError, AuthRefreshReason, CloudConnectionIdentity, CloudConnectionUri, S3Credentials,
+    AuthError, AuthRefreshReason, CloudConnectionIdentity, CloudConnectionUri,
 };
 use url::Url;
 use uuid::Uuid;
 
-use super::{
-    direct_push::DirectStorageProvider, file_graph_url, push_session::PushGraphTransferError,
-};
+use super::{file_graph_url, push_session::PushGraphTransferError};
 use crate::commands::remote::{
     AuthTokens,
     client::{
@@ -46,171 +49,6 @@ pub(super) struct GraphTransferAuthorization {
     pub(super) capability_response: Option<CapabilityResponse>,
 }
 
-struct ReadCapabilityCredentialState<Credential> {
-    credential: Credential,
-    expires_at: DateTime<Utc>,
-    issued_at: DateTime<Utc>,
-}
-
-/// Reuses one short-lived CAB token for ordinary block requests and renews it only when needed.
-///
-/// The VFS asks for a token before each cloud request. Keeping this cache with the VFS callback
-/// prevents a graph read from requesting a new GenHub capability for every block.
-pub(super) struct ReadCapabilityCredentialCache<Credential> {
-    state: Mutex<ReadCapabilityCredentialState<Credential>>,
-}
-
-#[cfg(test)]
-pub(super) type ReadCapabilityTokenCache = ReadCapabilityCredentialCache<String>;
-
-pub(super) type ReadCapabilityS3Cache = ReadCapabilityCredentialCache<S3Credentials>;
-
-impl<Credential: Clone> ReadCapabilityCredentialCache<Credential> {
-    fn new_inner(
-        credential: Credential,
-        expires_at: DateTime<Utc>,
-        issued_at: DateTime<Utc>,
-    ) -> Result<Self, AuthError> {
-        if expires_at <= issued_at {
-            return Err(AuthError(
-                "GenHub returned an invalid graph capability".to_string(),
-            ));
-        }
-        Ok(Self {
-            state: Mutex::new(ReadCapabilityCredentialState {
-                credential,
-                expires_at,
-                issued_at,
-            }),
-        })
-    }
-
-    /// Returns a still-valid credential or fetches a replacement for this VFS only.
-    pub(super) fn credential<F>(
-        &self,
-        reason: AuthRefreshReason,
-        refresh: F,
-    ) -> Result<Credential, AuthError>
-    where
-        F: FnOnce() -> Result<(Credential, DateTime<Utc>), AuthError>,
-    {
-        self.credential_at(reason, Utc::now(), refresh)
-    }
-
-    fn credential_at<F>(
-        &self,
-        reason: AuthRefreshReason,
-        now: DateTime<Utc>,
-        refresh: F,
-    ) -> Result<Credential, AuthError>
-    where
-        F: FnOnce() -> Result<(Credential, DateTime<Utc>), AuthError>,
-    {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| AuthError("GenHub graph capability state is unavailable".to_string()))?;
-        let should_refresh = matches!(reason, AuthRefreshReason::Unauthorized)
-            || read_capability_needs_refresh(state.expires_at, state.issued_at, now);
-        if should_refresh {
-            let (credential, expires_at) = refresh()?;
-            if expires_at <= now {
-                return Err(AuthError(
-                    "GenHub returned an invalid graph capability".to_string(),
-                ));
-            }
-            state.credential = credential;
-            state.expires_at = expires_at;
-            state.issued_at = now;
-        }
-        Ok(state.credential.clone())
-    }
-}
-
-#[cfg(test)]
-impl ReadCapabilityCredentialCache<String> {
-    /// Creates a per-VFS cache from the capability used to open its cloud connection.
-    pub(super) fn new(
-        access_token: String,
-        expires_at: DateTime<Utc>,
-        issued_at: DateTime<Utc>,
-    ) -> Result<Self, AuthError> {
-        if access_token.is_empty() {
-            return Err(AuthError(
-                "GenHub returned an invalid graph capability".to_string(),
-            ));
-        }
-        Self::new_inner(access_token, expires_at, issued_at)
-    }
-}
-
-impl ReadCapabilityCredentialCache<S3Credentials> {
-    pub(super) fn new(
-        credentials: S3Credentials,
-        expires_at: DateTime<Utc>,
-        issued_at: DateTime<Utc>,
-    ) -> Result<Self, AuthError> {
-        Self::new_inner(credentials, expires_at, issued_at)
-    }
-}
-
-pub(super) type S3AuthRefreshCallback = Arc<
-    dyn Fn(&str, &str, &str, AuthRefreshReason) -> Result<S3Credentials, AuthError> + Send + Sync,
->;
-
-pub(super) fn s3_read_auth_refresh(
-    remote: Remote,
-    operation: RemoteOperation,
-    branch: Option<String>,
-    force: bool,
-    expected_identity: CloudConnectionIdentity,
-    initial_credentials: S3Credentials,
-    expires_at: DateTime<Utc>,
-) -> Result<S3AuthRefreshCallback, AuthError> {
-    let cache = Arc::new(ReadCapabilityS3Cache::new(
-        initial_credentials,
-        expires_at,
-        Utc::now(),
-    )?);
-    Ok(Arc::new(move |_storage, _account, _container, reason| {
-        cache.credential(reason, || {
-            let authorization = transfer_authorization(
-                &remote,
-                operation,
-                branch.as_deref(),
-                force,
-                None,
-                login_origin,
-            )
-            .map_err(|_| AuthError("GenHub rejected graph capability renewal".to_string()))?;
-            let refreshed_url = authorization
-                .remote_url
-                .as_deref()
-                .ok_or_else(|| AuthError("GenHub did not renew graph access".to_string()))?;
-            let refreshed_uri = CloudConnectionUri::parse(refreshed_url).map_err(|_| {
-                AuthError("GenHub returned an invalid graph capability".to_string())
-            })?;
-            if refreshed_uri.identity() != expected_identity {
-                return Err(AuthError(
-                    "GenHub changed the graph capability scope during renewal".to_string(),
-                ));
-            }
-            let credentials = refreshed_uri.s3_credentials().ok_or_else(|| {
-                AuthError("GenHub returned an invalid graph capability".to_string())
-            })?;
-            let expires_at = authorization
-                .capability_response
-                .as_ref()
-                .map(|response| response.expires_at)
-                .filter(|expires_at| *expires_at > Utc::now())
-                .ok_or_else(|| {
-                    AuthError("GenHub returned an expired graph capability".to_string())
-                })?;
-            Ok((credentials, expires_at))
-        })
-    }))
-}
-
 const PUSH_AUTHORIZATION_REFRESH_MARGIN_SECONDS: i64 = 60;
 
 type PushCapabilityFetcher =
@@ -227,33 +65,17 @@ enum CapabilityRefreshFailure {
     InvalidScope,
 }
 
-impl DirectStorageProvider {
-    fn validate_capability_scope(
-        self,
-        repository_api_base: &Url,
-        direct_push: &DirectPushCapability,
-        uri: &CloudConnectionUri,
-    ) -> Result<(), PushGraphTransferError> {
-        let result = match self {
-            Self::S3 => {
-                super::direct_s3::validate_capability_scope(repository_api_base, direct_push, uri)
-            }
-            Self::Gcs => {
-                super::direct_gcs::validate_capability_scope(repository_api_base, direct_push, uri)
-            }
-        };
-        result.map_err(|message| PushGraphTransferError::Protocol(message.to_string()))
-    }
-}
-
 #[derive(Clone)]
 pub(super) struct PushCapabilityRenewal {
-    expected_repository_api_base: Url,
+    expected_repository_origin: String,
     expected_scope: ClientSessionScope,
     pub(super) expected_session_id: Uuid,
     expected_transfer_id: Uuid,
+    #[cfg(any(
+        all(feature = "remote-native", not(target_os = "emscripten")),
+        feature = "browser-cloud"
+    ))]
     expected_uri_identity: CloudConnectionIdentity,
-    provider: DirectStorageProvider,
     fetch: Arc<PushCapabilityFetcher>,
     state: Arc<Mutex<PushCapabilityState>>,
 }
@@ -263,22 +85,9 @@ impl PushCapabilityRenewal {
         response: CapabilityResponse,
         expected_transfer_id: Uuid,
         expected_session_id: Uuid,
-        repository_api_base: &str,
+        repository_origin: &str,
         fetch: Arc<PushCapabilityFetcher>,
     ) -> Result<Self, PushGraphTransferError> {
-        let repository_api_base_url = Url::parse(repository_api_base).map_err(|_| {
-            PushGraphTransferError::Protocol("GenHub repository API base is invalid".to_string())
-        })?;
-        if !matches!(repository_api_base_url.scheme(), "http" | "https")
-            || !repository_api_base_url.username().is_empty()
-            || repository_api_base_url.password().is_some()
-            || repository_api_base_url.query().is_some()
-            || repository_api_base_url.fragment().is_some()
-        {
-            return Err(PushGraphTransferError::Protocol(
-                "GenHub repository API base is invalid".to_string(),
-            ));
-        }
         if response.transfer_id != expected_transfer_id || response.remote_url.is_some() {
             return Err(PushGraphTransferError::Protocol(
                 "GenHub returned a push capability for a different transfer".to_string(),
@@ -295,27 +104,52 @@ impl PushCapabilityRenewal {
                     .to_string(),
             ));
         }
+        #[cfg(any(
+            all(feature = "remote-native", not(target_os = "emscripten")),
+            feature = "browser-cloud"
+        ))]
         let connection_uri =
             CloudConnectionUri::parse(&direct_push.database_uri).map_err(|_| {
                 PushGraphTransferError::Protocol(
-                    "GenHub returned an invalid direct object-storage database URI".to_string(),
+                    "GenHub returned an invalid direct GCS database URI".to_string(),
                 )
             })?;
-        let provider = DirectStorageProvider::from_connection_uri(&connection_uri)?;
-        provider.validate_capability_scope(
-            &repository_api_base_url,
-            direct_push,
-            &connection_uri,
-        )?;
+        #[cfg(any(
+            all(feature = "remote-native", not(target_os = "emscripten")),
+            feature = "browser-cloud"
+        ))]
+        if connection_uri.gcs_access_token().is_none() {
+            return Err(PushGraphTransferError::Protocol(
+                "GenHub returned an invalid direct GCS database URI".to_string(),
+            ));
+        }
+        #[cfg(any(
+            all(feature = "remote-native", not(target_os = "emscripten")),
+            feature = "browser-cloud"
+        ))]
         let expected_uri_identity = connection_uri.identity();
+        if !same_http_origin(repository_origin, &direct_push.publish_url) {
+            return Err(PushGraphTransferError::Protocol(
+                "GenHub returned a direct-push publication URL outside the repository origin"
+                    .to_string(),
+            ));
+        }
+        if !same_http_origin(repository_origin, &direct_push.abort_url) {
+            return Err(PushGraphTransferError::Protocol(
+                "GenHub returned a direct-push abort URL outside the repository origin".to_string(),
+            ));
+        }
         let expected_scope = direct_push.session_scope.clone();
         let renewal = Self {
-            expected_repository_api_base: repository_api_base_url,
+            expected_repository_origin: repository_origin.to_string(),
             expected_scope,
             expected_session_id,
             expected_transfer_id,
+            #[cfg(any(
+                all(feature = "remote-native", not(target_os = "emscripten")),
+                feature = "browser-cloud"
+            ))]
             expected_uri_identity,
-            provider,
             fetch,
             state: Arc::new(Mutex::new(PushCapabilityState {
                 response,
@@ -328,6 +162,10 @@ impl PushCapabilityRenewal {
         Ok(renewal)
     }
 
+    #[cfg(any(
+        all(feature = "remote-native", not(target_os = "emscripten")),
+        feature = "browser-cloud"
+    ))]
     pub(super) fn auth_token(&self, reason: AuthRefreshReason) -> Result<String, AuthError> {
         self.refresh_if_needed(matches!(reason, AuthRefreshReason::Unauthorized))
             .map_err(|_| AuthError("GenHub rejected direct-push credential renewal".to_string()))?;
@@ -336,40 +174,6 @@ impl PushCapabilityRenewal {
                 AuthError("GenHub rejected direct-push credential renewal".to_string())
             })?,
         )
-    }
-
-    pub(super) fn s3_credentials(
-        &self,
-        reason: AuthRefreshReason,
-    ) -> Result<S3Credentials, AuthError> {
-        self.refresh_if_needed(matches!(reason, AuthRefreshReason::Unauthorized))
-            .map_err(|_| AuthError("GenHub rejected direct-push credential renewal".to_string()))?;
-        let response = self
-            .capability_response()
-            .map_err(|_| AuthError("GenHub rejected direct-push credential renewal".to_string()))?;
-        let direct_push = response.direct_push.as_ref().ok_or_else(|| {
-            AuthError("GenHub did not return a direct-push capability".to_string())
-        })?;
-        let uri = CloudConnectionUri::parse(&direct_push.database_uri)
-            .map_err(|_| AuthError("GenHub returned an invalid object-storage URI".to_string()))?;
-        uri.s3_credentials()
-            .ok_or_else(|| AuthError("GenHub returned an invalid object-storage URI".to_string()))
-    }
-
-    pub(super) fn s3_write_credentials(
-        &self,
-        reason: AuthRefreshReason,
-    ) -> Result<S3Credentials, AuthError> {
-        self.refresh_if_needed(matches!(reason, AuthRefreshReason::Unauthorized))
-            .map_err(|_| AuthError("GenHub rejected direct-push credential renewal".to_string()))?;
-        let response = self
-            .capability_response()
-            .map_err(|_| AuthError("GenHub rejected direct-push credential renewal".to_string()))?;
-        let direct_push = response.direct_push.as_ref().ok_or_else(|| {
-            AuthError("GenHub did not return a direct-push capability".to_string())
-        })?;
-        super::direct_s3::direct_s3_write_credentials(direct_push)
-            .ok_or_else(|| AuthError("GenHub returned invalid S3 write credentials".to_string()))
     }
 
     /// Refreshes the session before long graph or asset transfers reuse its capability.
@@ -386,6 +190,12 @@ impl PushCapabilityRenewal {
             state.response = response;
             state.issued_at = Utc::now();
         }
+        #[cfg(any(
+            all(feature = "remote-native", not(target_os = "emscripten")),
+            feature = "browser-cloud"
+        ))]
+        direct_push_access_token(&state.response)
+            .map_err(|_| CapabilityRefreshFailure::InvalidScope)?;
         Ok(())
     }
 
@@ -424,17 +234,18 @@ impl PushCapabilityRenewal {
             .direct_push
             .as_ref()
             .ok_or(CapabilityRefreshFailure::InvalidScope)?;
+        #[cfg(any(
+            all(feature = "remote-native", not(target_os = "emscripten")),
+            feature = "browser-cloud"
+        ))]
         let uri_identity_matches =
             CloudConnectionUri::parse(&direct_push.database_uri).is_ok_and(|uri| {
-                self.provider
-                    .validate_capability_scope(
-                        &self.expected_repository_api_base,
-                        direct_push,
-                        &uri,
-                    )
-                    .is_ok()
-                    && uri.identity() == self.expected_uri_identity
+                uri.gcs_access_token().is_some() && uri.identity() == self.expected_uri_identity
             });
+        #[cfg(any(
+            all(feature = "remote-native", not(target_os = "emscripten")),
+            feature = "browser-cloud"
+        ))]
         if !uri_identity_matches {
             return Err(CapabilityRefreshFailure::InvalidScope);
         }
@@ -442,14 +253,12 @@ impl PushCapabilityRenewal {
             || response.transfer_id != self.expected_transfer_id
             || direct_push.session_id != self.expected_session_id
             || direct_push.session_scope != self.expected_scope
+            || !same_http_origin(&self.expected_repository_origin, &direct_push.publish_url)
+            || !same_http_origin(&self.expected_repository_origin, &direct_push.abort_url)
         {
             return Err(CapabilityRefreshFailure::InvalidScope);
         }
         Ok(())
-    }
-
-    pub(super) const fn provider(&self) -> DirectStorageProvider {
-        self.provider
     }
 
     pub(super) fn capability_response(&self) -> Result<CapabilityResponse, PushGraphTransferError> {
@@ -480,8 +289,7 @@ impl PushCapabilityRenewal {
         let response = self.capability_response()?;
         let direct_push = response.direct_push.as_ref().ok_or_else(|| {
             PushGraphTransferError::Protocol(
-                "GenHub push capability did not include a direct object-storage session"
-                    .to_string(),
+                "GenHub push capability did not include a direct GCS session".to_string(),
             )
         })?;
         publish_direct_push(direct_push).map_err(PushGraphTransferError::Client)
@@ -496,8 +304,7 @@ impl PushCapabilityRenewal {
         let response = self.capability_response()?;
         let direct_push = response.direct_push.as_ref().ok_or_else(|| {
             PushGraphTransferError::Protocol(
-                "GenHub push capability did not include a direct object-storage session"
-                    .to_string(),
+                "GenHub push capability did not include a direct GCS session".to_string(),
             )
         })?;
         abort_direct_push(direct_push).map_err(PushGraphTransferError::Client)
@@ -507,8 +314,7 @@ impl PushCapabilityRenewal {
         let response = self.capability_response()?;
         let direct_push = response.direct_push.as_ref().ok_or_else(|| {
             PushGraphTransferError::Protocol(
-                "GenHub push capability did not include a direct object-storage session"
-                    .to_string(),
+                "GenHub push capability did not include a direct GCS session".to_string(),
             )
         })?;
         confirm_direct_push_session_stale(direct_push).map_err(PushGraphTransferError::Client)
@@ -604,6 +410,11 @@ fn sanitize_capability_fetch_error(error: RemoteClientError) -> RemoteClientErro
             source,
         },
         RemoteClientError::Request(source) => RemoteClientError::Request(source),
+        RemoteClientError::RequestEncode(source) => RemoteClientError::RequestEncode(source),
+        #[cfg(not(target_os = "emscripten"))]
+        RemoteClientError::NativeRequest(source) => {
+            RemoteClientError::NativeRequest(source.without_url())
+        }
         RemoteClientError::TokenStorage(_) => RemoteClientError::TokenStorage(io::Error::other(
             "direct-push credential storage failed",
         )),
@@ -626,54 +437,50 @@ fn capability_needs_refresh(
     } else {
         direct_push.token_expires_at
     };
-    authorization_needs_refresh(
-        expires_at,
-        issued_at,
-        now,
-        PUSH_AUTHORIZATION_REFRESH_MARGIN_SECONDS,
-    )
-}
-
-fn read_capability_needs_refresh(
-    expires_at: DateTime<Utc>,
-    issued_at: DateTime<Utc>,
-    now: DateTime<Utc>,
-) -> bool {
-    authorization_needs_refresh(expires_at, issued_at, now, 60)
-}
-
-fn authorization_needs_refresh(
-    expires_at: DateTime<Utc>,
-    issued_at: DateTime<Utc>,
-    now: DateTime<Utc>,
-    maximum_margin_seconds: i64,
-) -> bool {
     let lifetime_milliseconds = expires_at
         .signed_duration_since(issued_at)
         .num_milliseconds()
         .max(0);
-    let margin_milliseconds = (lifetime_milliseconds / 10).min(maximum_margin_seconds * 1_000);
+    let margin_milliseconds =
+        (lifetime_milliseconds / 10).min(PUSH_AUTHORIZATION_REFRESH_MARGIN_SECONDS * 1_000);
     now >= expires_at - ChronoDuration::milliseconds(margin_milliseconds)
 }
 
+#[cfg(any(
+    all(feature = "remote-native", not(target_os = "emscripten")),
+    feature = "browser-cloud"
+))]
 fn direct_push_access_token(response: &CapabilityResponse) -> Result<String, AuthError> {
     let direct_push = response
         .direct_push
         .as_ref()
         .ok_or_else(|| AuthError("GenHub did not return a direct-push capability".to_string()))?;
-    let connection_uri = CloudConnectionUri::parse(&direct_push.database_uri).map_err(|_| {
-        AuthError("GenHub returned an invalid direct object-storage URI".to_string())
-    })?;
+    let connection_uri = CloudConnectionUri::parse(&direct_push.database_uri)
+        .map_err(|_| AuthError("GenHub returned an invalid direct GCS database URI".to_string()))?;
     connection_uri
         .gcs_access_token()
         .map(str::to_string)
         .ok_or_else(|| AuthError("GenHub returned an invalid direct GCS database URI".to_string()))
 }
 
+fn same_http_origin(expected_origin: &str, candidate_url: &str) -> bool {
+    let Ok(expected) = Url::parse(expected_origin) else {
+        return false;
+    };
+    let Ok(candidate) = Url::parse(candidate_url) else {
+        return false;
+    };
+    matches!(candidate.scheme(), "http" | "https")
+        && candidate.username().is_empty()
+        && candidate.password().is_none()
+        && candidate.fragment().is_none()
+        && expected.origin() == candidate.origin()
+}
+
 /// GenHub graph operations need scoped credentials, while configured local file remotes need none.
 ///
-/// Read operations receive a GCS or S3 BlockCacheVFS URI in `remote_url`. The push coordinator
-/// supplies its persisted idempotency token here to reopen the same direct object-storage session.
+/// Read operations receive a GCS BlockCacheVFS URI in `remote_url`. The push coordinator supplies
+/// its persisted idempotency token here to reopen the same direct-GCS staging session.
 pub(super) fn transfer_authorization(
     remote: &Remote,
     operation: RemoteOperation,
@@ -716,9 +523,9 @@ pub(super) fn transfer_authorization(
     })
 }
 
-/// A direct storage push may outlive its initial CAB while its accepted session must stay unchanged.
+/// A direct-GCS push may outlive its initial CAB while its accepted session must stay unchanged.
 ///
-/// `run_push_graph_transfer` creates this coordinator before opening the loopback server so
+/// `run_push_graph_transfer` creates this coordinator before opening the CloudSession database so
 /// the VFS callback can renew credentials against the persisted session UUID.
 pub(super) fn push_capability_renewal(
     remote: &Remote,
@@ -746,7 +553,7 @@ pub(super) fn push_capability_renewal(
         response,
         expected_transfer_id,
         session_id,
-        repository.canonical_url(),
+        repository.origin(),
         fetch,
     )
 }
@@ -782,7 +589,7 @@ pub(super) fn acquire_push_session_renewal(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "remote-native", not(target_os = "emscripten")))]
 mod tests {
     use std::{
         io::{ErrorKind, Read as _, Write as _},
@@ -793,17 +600,13 @@ mod tests {
     };
 
     use chrono::{DateTime, Duration as ChronoDuration, Utc};
-    use reqwest::StatusCode;
+    use gen_http::StatusCode;
     use rusqlite::blockcachevfs::AuthRefreshReason;
-    use url::Url;
     use uuid::Uuid;
 
-    use super::{
-        PushCapabilityFetcher, PushCapabilityRenewal, ReadCapabilityTokenCache,
-        push_capability_error,
-    };
+    use super::{PushCapabilityFetcher, PushCapabilityRenewal, push_capability_error};
     use crate::commands::remote::client::{
-        CapabilityResponse, DirectPushCapability, DirectPushWriteCredentials, RemoteClientError,
+        CapabilityResponse, DirectPushCapability, RemoteClientError,
         SessionScope as ClientSessionScope,
     };
 
@@ -830,7 +633,6 @@ mod tests {
                 session_scope,
                 publish_url: publish_url.to_string(),
                 abort_url: abort_url.to_string(),
-                write_credentials: None,
             }),
         }
     }
@@ -847,122 +649,12 @@ mod tests {
         "gcs://bucket/.gen/graph_db/?database=default.db&project=test-project&vfs=blockcachevfs&endpoint=https%3A%2F%2Fstorage.googleapis.com&access_token=TOKEN"
     }
 
-    fn s3_push_capability_response(
-        access_id: &str,
-        secret: &str,
-        session_token: &str,
-        capability: &str,
-        token_expires_at: DateTime<Utc>,
-        expires_at: DateTime<Utc>,
-    ) -> CapabilityResponse {
-        let mut response = push_capability_response(
-            session_token,
-            token_expires_at,
-            expires_at,
-            "gcs://placeholder/.gen/graph_db/?database=default.db&project=test-project&vfs=blockcachevfs&endpoint=https%3A%2F%2Fstorage.googleapis.com&access_token=TOKEN",
-            &s3_push_publish_url(capability),
-            &s3_push_abort_url(capability),
-            push_session_scope(),
-        );
-        let capability = response
-            .direct_push
-            .as_mut()
-            .expect("should include the direct-push capability");
-        capability.database_uri = format!(
-            "s3://genhub-user-files-staging/repos/alice/example/.gen/graph_db/?database=default.db&vfs=blockcachevfs&region=auto&endpoint=https%3A%2F%2Faccount.r2.cloudflarestorage.com&access_id={access_id}&secret_access_key={secret}&session_token={session_token}"
-        );
-        capability.write_credentials = Some(DirectPushWriteCredentials {
-            access_key_id: format!("write-{access_id}"),
-            secret_access_key: format!("write-{secret}"),
-            session_token: format!("write-{session_token}"),
-        });
-        response
-    }
-
     fn push_publish_url(token: &str) -> String {
         format!("https://genhub.bio/api/publish?capability={token}")
     }
 
     fn push_abort_url(token: &str) -> String {
         format!("https://genhub.bio/api/abort?capability={token}")
-    }
-
-    fn s3_push_publish_url(token: &str) -> String {
-        format!("https://genhub.bio/api/repos/alice/example/dolt/{token}/publish")
-    }
-
-    fn s3_push_abort_url(token: &str) -> String {
-        format!("https://genhub.bio/api/repos/alice/example/dolt/{token}/abort")
-    }
-
-    #[test]
-    fn test_read_capability_token_cache_reuses_tokens_until_expiry_or_unauthorized() {
-        let now = Utc::now();
-        let initial_expiry = now + ChronoDuration::hours(1);
-        let cache = ReadCapabilityTokenCache::new("initial-token".to_string(), initial_expiry, now)
-            .expect("should create the per-VFS capability token cache");
-        let refresh_count = Arc::new(Mutex::new(0));
-
-        for _ in 0..8 {
-            let refresh_count = Arc::clone(&refresh_count);
-            assert_eq!(
-                cache
-                    .credential_at(AuthRefreshReason::Request, now, move || {
-                        *refresh_count.lock().expect("should lock refresh counter") += 1;
-                        Ok(("unexpected-token".to_string(), initial_expiry))
-                    })
-                    .expect("should reuse a valid token"),
-                "initial-token"
-            );
-        }
-        assert_eq!(
-            *refresh_count.lock().expect("should lock refresh counter"),
-            0,
-            "ordinary block requests should not acquire more capabilities"
-        );
-
-        let refresh_count_for_unauthorized = Arc::clone(&refresh_count);
-        assert_eq!(
-            cache
-                .credential_at(AuthRefreshReason::Unauthorized, now, move || {
-                    *refresh_count_for_unauthorized
-                        .lock()
-                        .expect("should lock refresh counter") += 1;
-                    Ok(("renewed-token".to_string(), initial_expiry))
-                })
-                .expect("should renew after an authorization rejection"),
-            "renewed-token"
-        );
-        assert_eq!(
-            cache
-                .credential_at(AuthRefreshReason::Request, now, || {
-                    panic!("a renewed token should be reused for ordinary requests")
-                })
-                .expect("should reuse the renewed token"),
-            "renewed-token"
-        );
-
-        let near_expiry = initial_expiry - ChronoDuration::seconds(30);
-        let refresh_count_for_expiry = Arc::clone(&refresh_count);
-        assert_eq!(
-            cache
-                .credential_at(AuthRefreshReason::Request, near_expiry, move || {
-                    *refresh_count_for_expiry
-                        .lock()
-                        .expect("should lock refresh counter") += 1;
-                    Ok((
-                        "preemptively-renewed-token".to_string(),
-                        near_expiry + ChronoDuration::hours(1),
-                    ))
-                })
-                .expect("should renew a token near its expiry"),
-            "preemptively-renewed-token"
-        );
-        assert_eq!(
-            *refresh_count.lock().expect("should lock refresh counter"),
-            2,
-            "only unauthorized and near-expiry requests should fetch a capability"
-        );
     }
 
     #[test]
@@ -1078,7 +770,7 @@ mod tests {
             response,
             TEST_TRANSFER_ID,
             TEST_TRANSFER_ID,
-            "https://genhub.bio/api/repos/alice/example",
+            "https://genhub.bio",
             fetch,
         ) {
             Ok(_) => panic!("should reject an abort endpoint outside the repository origin"),
@@ -1128,7 +820,7 @@ mod tests {
             initial,
             TEST_TRANSFER_ID,
             TEST_TRANSFER_ID,
-            "https://genhub.bio/api/repos/alice/example",
+            "https://genhub.bio",
             fetch,
         )
         .expect("should renew an expired capability before opening the database");
@@ -1151,477 +843,6 @@ mod tests {
                 .capability_response()
                 .expect("should read the renewed capability"),
             refreshed
-        );
-    }
-
-    #[test]
-    fn test_s3_push_callbacks_reuse_both_credential_tuples_until_renewal() {
-        let now = Utc::now();
-        let initial = s3_push_capability_response(
-            "initial-access-id",
-            "initial-secret-key",
-            "initial-session-token",
-            "initial",
-            now + ChronoDuration::minutes(15),
-            now + ChronoDuration::minutes(15),
-        );
-        let refreshed = s3_push_capability_response(
-            "rotated-access-id",
-            "rotated-secret-key",
-            "rotated-session-token",
-            "rotated",
-            now + ChronoDuration::minutes(30),
-            now + ChronoDuration::minutes(30),
-        );
-        let fetch_count = Arc::new(Mutex::new(0));
-        let fetch_counter = Arc::clone(&fetch_count);
-        let fetch_response = refreshed.clone();
-        let fetch: Arc<PushCapabilityFetcher> = Arc::new(move || {
-            *fetch_counter
-                .lock()
-                .expect("should lock capability renewal counter") += 1;
-            Ok(fetch_response.clone())
-        });
-        let renewal = PushCapabilityRenewal::new(
-            initial,
-            TEST_TRANSFER_ID,
-            TEST_TRANSFER_ID,
-            "https://genhub.bio/api/repos/alice/example",
-            fetch,
-        )
-        .expect("should accept the scoped R2 push capability");
-
-        for _ in 0..8 {
-            let read_credentials = renewal
-                .s3_credentials(AuthRefreshReason::Request)
-                .expect("should reuse read-scoped credentials");
-            let write_credentials = renewal
-                .s3_write_credentials(AuthRefreshReason::Request)
-                .expect("should reuse write-scoped credentials");
-            assert_eq!(read_credentials.access_key_id(), "initial-access-id");
-            assert_eq!(write_credentials.access_key_id(), "write-initial-access-id");
-        }
-        assert_eq!(
-            *fetch_count
-                .lock()
-                .expect("should lock capability renewal counter"),
-            0,
-            "ordinary storage operations should reuse the push capability"
-        );
-
-        let write_credentials = renewal
-            .s3_write_credentials(AuthRefreshReason::Unauthorized)
-            .expect("should refresh the shared capability after a write authorization failure");
-        let read_credentials = renewal
-            .s3_credentials(AuthRefreshReason::Request)
-            .expect("should reuse read credentials from the refreshed capability");
-        assert_eq!(read_credentials.access_key_id(), "rotated-access-id");
-        assert_eq!(read_credentials.secret_access_key(), "rotated-secret-key");
-        assert_eq!(
-            read_credentials.session_token(),
-            Some("rotated-session-token")
-        );
-        assert_eq!(write_credentials.access_key_id(), "write-rotated-access-id");
-        assert_eq!(
-            write_credentials.secret_access_key(),
-            "write-rotated-secret-key"
-        );
-        assert_eq!(
-            write_credentials.session_token(),
-            Some("write-rotated-session-token")
-        );
-        let credentials_debug = format!("{write_credentials:?}");
-        for secret in [
-            "write-rotated-access-id",
-            "write-rotated-secret-key",
-            "write-rotated-session-token",
-        ] {
-            assert!(!credentials_debug.contains(secret));
-        }
-        assert_eq!(
-            *fetch_count
-                .lock()
-                .expect("should lock capability renewal counter"),
-            1,
-            "one unauthorized storage request should renew the shared capability once"
-        );
-        assert_eq!(
-            renewal
-                .capability_response()
-                .expect("should retain the renewed capability"),
-            refreshed
-        );
-    }
-
-    #[test]
-    fn test_s3_published_session_can_renew_without_write_credentials() {
-        let now = Utc::now();
-        let mut response = s3_push_capability_response(
-            "access-id",
-            "secret-key",
-            "session-token",
-            "initial",
-            now + ChronoDuration::minutes(15),
-            now + ChronoDuration::minutes(15),
-        );
-        response
-            .direct_push
-            .as_mut()
-            .expect("should include the direct-push capability")
-            .write_credentials = None;
-        let fetch: Arc<PushCapabilityFetcher> =
-            Arc::new(|| Err(RemoteClientError::AuthenticationRequired));
-
-        let renewal = PushCapabilityRenewal::new(
-            response,
-            TEST_TRANSFER_ID,
-            TEST_TRANSFER_ID,
-            "https://genhub.bio/api/repos/alice/example",
-            fetch,
-        )
-        .expect("published direct-push sessions can renew their read/control capability");
-
-        assert!(
-            renewal.s3_credentials(AuthRefreshReason::Request).is_ok(),
-            "the read-scoped database URI remains available during recovery"
-        );
-        assert!(
-            renewal
-                .s3_write_credentials(AuthRefreshReason::Request)
-                .is_err(),
-            "a resumed published session must fail closed if it requests a write"
-        );
-    }
-
-    #[test]
-    fn test_s3_published_session_renewal_can_drop_write_credentials() {
-        let now = Utc::now();
-        let initial = s3_push_capability_response(
-            "initial-access-id",
-            "initial-secret-key",
-            "initial-session-token",
-            "initial-capability",
-            now + ChronoDuration::minutes(15),
-            now + ChronoDuration::minutes(15),
-        );
-        let mut published = s3_push_capability_response(
-            "published-access-id",
-            "published-secret-key",
-            "published-session-token",
-            "published-capability",
-            now + ChronoDuration::minutes(30),
-            now + ChronoDuration::minutes(30),
-        );
-        published
-            .direct_push
-            .as_mut()
-            .expect("should include the direct-push capability")
-            .write_credentials = None;
-        let fetch_response = published.clone();
-        let fetch: Arc<PushCapabilityFetcher> = Arc::new(move || Ok(fetch_response.clone()));
-        let renewal = PushCapabilityRenewal::new(
-            initial,
-            TEST_TRANSFER_ID,
-            TEST_TRANSFER_ID,
-            "https://genhub.bio/api/repos/alice/example",
-            fetch,
-        )
-        .expect("should accept the original writable S3 capability");
-
-        let read_credentials = renewal
-            .s3_credentials(AuthRefreshReason::Unauthorized)
-            .expect("should renew read credentials for a published graph session");
-        assert_eq!(read_credentials.access_key_id(), "published-access-id");
-        assert!(
-            renewal
-                .s3_write_credentials(AuthRefreshReason::Request)
-                .is_err(),
-            "a published session must not acquire writes after renewal"
-        );
-        assert_eq!(
-            renewal
-                .capability_response()
-                .expect("should retain the renewed published capability"),
-            published
-        );
-    }
-
-    #[test]
-    fn test_s3_capability_rejects_invalid_present_write_credentials() {
-        let now = Utc::now();
-        let mut response = s3_push_capability_response(
-            "access-id",
-            "secret-key",
-            "session-token",
-            "initial",
-            now + ChronoDuration::minutes(15),
-            now + ChronoDuration::minutes(15),
-        );
-        response
-            .direct_push
-            .as_mut()
-            .expect("should include the direct-push capability")
-            .write_credentials
-            .as_mut()
-            .expect("should include write credentials")
-            .session_token
-            .clear();
-        let fetch: Arc<PushCapabilityFetcher> =
-            Arc::new(|| Err(RemoteClientError::AuthenticationRequired));
-
-        let error = match PushCapabilityRenewal::new(
-            response,
-            TEST_TRANSFER_ID,
-            TEST_TRANSFER_ID,
-            "https://genhub.bio/api/repos/alice/example",
-            fetch,
-        ) {
-            Ok(_) => panic!("should reject an empty write session token"),
-            Err(error) => error,
-        };
-
-        assert!(error.to_string().contains("invalid S3 write credentials"));
-    }
-
-    #[test]
-    fn test_s3_initial_push_rejects_publish_and_abort_urls_outside_repository_scope() {
-        let now = Utc::now();
-        let mut response = s3_push_capability_response(
-            "access-id",
-            "secret-key",
-            "session-token",
-            "issued-capability",
-            now + ChronoDuration::minutes(15),
-            now + ChronoDuration::minutes(15),
-        );
-        let direct_push = response
-            .direct_push
-            .as_mut()
-            .expect("should include the direct-push capability");
-        direct_push.publish_url =
-            "https://genhub.bio/api/repos/alice/other/dolt/issued-capability/publish".to_string();
-        let fetch: Arc<PushCapabilityFetcher> =
-            Arc::new(|| Err(RemoteClientError::AuthenticationRequired));
-
-        let error = match PushCapabilityRenewal::new(
-            response,
-            TEST_TRANSFER_ID,
-            TEST_TRANSFER_ID,
-            "https://genhub.bio/api/repos/alice/example",
-            fetch,
-        ) {
-            Ok(_) => panic!("S3 publication endpoints must remain inside the repository scope"),
-            Err(error) => error,
-        };
-
-        assert!(error.to_string().contains("invalid direct-push endpoints"));
-        assert!(!error.to_string().contains("other"));
-    }
-
-    #[test]
-    fn test_s3_initial_push_rejects_unsafe_or_mismatched_endpoint_siblings() {
-        let now = Utc::now();
-        let invalid_endpoints = [
-            (
-                "http://attacker.example/api/repos/alice/example/dolt/capability/publish",
-                "http://attacker.example/api/repos/alice/example/dolt/capability/abort",
-            ),
-            (
-                "https://genhub.bio/api/repos/alice/example/dolt/capability/publish?token=private",
-                "https://genhub.bio/api/repos/alice/example/dolt/capability/abort",
-            ),
-            (
-                "https://user@genhub.bio/api/repos/alice/example/dolt/capability/publish",
-                "https://genhub.bio/api/repos/alice/example/dolt/capability/abort",
-            ),
-            (
-                "https://genhub.bio/api/repos/alice/example/dolt/capability/publish",
-                "https://genhub.bio/api/repos/alice/example/dolt/other/abort",
-            ),
-            (
-                "https://genhub.bio/api/repos/alice/example/dolt/capability/publish",
-                "https://genhub.bio/api/repos/alice/example/dolt/capability/abort#fragment",
-            ),
-        ];
-        for (publish_url, abort_url) in invalid_endpoints {
-            let mut response = s3_push_capability_response(
-                "access-id",
-                "secret-key",
-                "session-token",
-                "capability",
-                now + ChronoDuration::minutes(15),
-                now + ChronoDuration::minutes(15),
-            );
-            let direct_push = response
-                .direct_push
-                .as_mut()
-                .expect("should include the direct-push capability");
-            direct_push.publish_url = publish_url.to_string();
-            direct_push.abort_url = abort_url.to_string();
-            let fetch: Arc<PushCapabilityFetcher> =
-                Arc::new(|| Err(RemoteClientError::AuthenticationRequired));
-
-            let error = match PushCapabilityRenewal::new(
-                response,
-                TEST_TRANSFER_ID,
-                TEST_TRANSFER_ID,
-                "https://genhub.bio/api/repos/alice/example",
-                fetch,
-            ) {
-                Ok(_) => panic!("publication endpoints must be safe siblings for one capability"),
-                Err(error) => error,
-            };
-
-            assert!(error.to_string().contains("invalid direct-push endpoints"));
-            assert!(!error.to_string().contains("private"));
-        }
-    }
-
-    #[test]
-    fn test_s3_push_renewal_rejects_capabilities_for_another_repository() {
-        let now = Utc::now();
-        let initial = s3_push_capability_response(
-            "initial-access-id",
-            "initial-secret-key",
-            "initial-session-token",
-            "initial-capability",
-            now + ChronoDuration::minutes(15),
-            now + ChronoDuration::minutes(15),
-        );
-        let mut refreshed = s3_push_capability_response(
-            "rotated-access-id",
-            "rotated-secret-key",
-            "rotated-session-token",
-            "rotated-capability",
-            now + ChronoDuration::minutes(30),
-            now + ChronoDuration::minutes(30),
-        );
-        refreshed
-            .direct_push
-            .as_mut()
-            .expect("should include the direct-push capability")
-            .publish_url =
-            "https://genhub.bio/api/repos/alice/other/dolt/rotated-capability/publish".to_string();
-        let fetch_response = refreshed;
-        let fetch: Arc<PushCapabilityFetcher> = Arc::new(move || Ok(fetch_response.clone()));
-        let renewal = PushCapabilityRenewal::new(
-            initial.clone(),
-            TEST_TRANSFER_ID,
-            TEST_TRANSFER_ID,
-            "https://genhub.bio/api/repos/alice/example",
-            fetch,
-        )
-        .expect("should accept the initial repository-scoped push capability");
-
-        let error = renewal
-            .s3_write_credentials(AuthRefreshReason::Unauthorized)
-            .expect_err("renewal must reject endpoints for another repository");
-
-        assert!(!error.to_string().contains("other"));
-        assert_eq!(
-            renewal
-                .capability_response()
-                .expect("should retain the prior capability after rejection"),
-            initial
-        );
-    }
-
-    #[test]
-    fn test_s3_push_renewal_rejects_changed_storage_or_session_scope() {
-        let now = Utc::now();
-        let initial = s3_push_capability_response(
-            "initial-access-id",
-            "initial-secret-key",
-            "initial-session-token",
-            "initial-capability",
-            now + ChronoDuration::minutes(15),
-            now + ChronoDuration::minutes(15),
-        );
-        let mut changed_storage = s3_push_capability_response(
-            "rotated-access-id",
-            "rotated-secret-key",
-            "rotated-session-token",
-            "rotated-capability",
-            now + ChronoDuration::minutes(30),
-            now + ChronoDuration::minutes(30),
-        );
-        changed_storage
-            .direct_push
-            .as_mut()
-            .expect("should include the direct-push capability")
-            .database_uri
-            .replace_range(.., "s3://different-bucket/prefix/?database=default.db&vfs=blockcachevfs&region=auto&endpoint=https%3A%2F%2Faccount.r2.cloudflarestorage.com&access_id=rotated-access-id&secret_access_key=rotated-secret-key&session_token=rotated-session-token");
-        let mut changed_session = s3_push_capability_response(
-            "rotated-access-id",
-            "rotated-secret-key",
-            "rotated-session-token",
-            "rotated-capability",
-            now + ChronoDuration::minutes(30),
-            now + ChronoDuration::minutes(30),
-        );
-        changed_session
-            .direct_push
-            .as_mut()
-            .expect("should include the direct-push capability")
-            .session_scope
-            .operations = r#"["write","push","other-branch",false]"#.to_string();
-
-        for refreshed in [changed_storage, changed_session] {
-            let fetch_response = refreshed;
-            let fetch: Arc<PushCapabilityFetcher> = Arc::new(move || Ok(fetch_response.clone()));
-            let renewal = PushCapabilityRenewal::new(
-                initial.clone(),
-                TEST_TRANSFER_ID,
-                TEST_TRANSFER_ID,
-                "https://genhub.bio/api/repos/alice/example",
-                fetch,
-            )
-            .expect("should accept the initial scoped S3 capability");
-
-            let error = renewal
-                .s3_write_credentials(AuthRefreshReason::Unauthorized)
-                .expect_err("renewal must preserve the authorized S3 object and session scope");
-
-            assert!(!error.to_string().contains("different-bucket"));
-            assert!(!error.to_string().contains("other-branch"));
-            assert_eq!(
-                renewal
-                    .capability_response()
-                    .expect("should retain the previous capability after rejection"),
-                initial
-            );
-        }
-    }
-
-    #[test]
-    fn test_s3_endpoint_origin_allows_loopback_http_only_in_debug_builds() {
-        let mut response = s3_push_capability_response(
-            "access-id",
-            "secret-key",
-            "session-token",
-            "capability",
-            Utc::now() + ChronoDuration::minutes(15),
-            Utc::now() + ChronoDuration::minutes(15),
-        );
-        let direct_push = response
-            .direct_push
-            .as_mut()
-            .expect("should include the direct-push capability");
-        direct_push.publish_url =
-            "http://127.0.0.1:8080/api/repos/alice/example/dolt/capability/publish".to_string();
-        direct_push.abort_url =
-            "http://127.0.0.1:8080/api/repos/alice/example/dolt/capability/abort".to_string();
-        let repository_api_base = Url::parse("http://127.0.0.1:8080/api/repos/alice/example")
-            .expect("should parse the test repository API base");
-        assert_eq!(
-            super::super::direct_s3::direct_push_endpoints_match(
-                &repository_api_base,
-                response
-                    .direct_push
-                    .as_ref()
-                    .expect("should include the direct-push capability"),
-            ),
-            cfg!(debug_assertions)
         );
     }
 
@@ -1665,7 +886,7 @@ mod tests {
             initial,
             TEST_TRANSFER_ID,
             TEST_TRANSFER_ID,
-            &format!("{repository_origin}/api/repos/alice/example"),
+            &repository_origin,
             fetch,
         )
         .expect("should refresh a valid capability before opening the database");
@@ -1796,7 +1017,7 @@ mod tests {
                 initial.clone(),
                 TEST_TRANSFER_ID,
                 TEST_TRANSFER_ID,
-                "https://genhub.bio/api/repos/alice/example",
+                "https://genhub.bio",
                 fetch,
             )
             .expect("should create a valid initial renewal coordinator");

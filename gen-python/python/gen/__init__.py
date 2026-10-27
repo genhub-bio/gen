@@ -1,7 +1,6 @@
 """Python bindings to the Gen version control system."""
 
 import os as _os
-import sys
 from importlib.metadata import PackageNotFoundError as _PackageNotFoundError
 from importlib.metadata import version as _version
 
@@ -31,8 +30,14 @@ from .gen import (
     SuperPosition,
 )
 
-if sys.platform != "emscripten":
-    from .gen import Remote as Remote, clone as clone
+from .gen import Remote as Remote
+
+try:
+    from .gen import clone as clone
+except ImportError:
+    _has_clone = False
+else:
+    _has_clone = True
 
 from .browser import NotebookSession, NotebookSessionError
 
@@ -64,6 +69,7 @@ __all__ = [
     "Node",
     "Operation",
     "Position",
+    "Remote",
     "Repository",
     "Sample",
     "Sequence",
@@ -72,8 +78,8 @@ __all__ = [
     "freeze_all_widgets",
 ]
 
-if sys.platform != "emscripten":
-    __all__.extend(["Remote", "clone"])
+if _has_clone:
+    __all__.append("clone")
 
 
 def __dir__() -> list[str]:

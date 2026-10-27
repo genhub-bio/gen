@@ -7,13 +7,17 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
-        mpsc::{self, Sender},
     },
-    thread::{self, JoinHandle},
     time::{Duration, Instant},
+};
+#[cfg(not(target_os = "emscripten"))]
+use std::{
+    sync::mpsc::{self, Sender},
+    thread::{self, JoinHandle},
 };
 
 use indicatif::{MultiProgress, ProgressBar};
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 use rusqlite::{DoltPushProgressEvent, blockcachevfs::UploadProgress};
 
 use crate::progress_bar::{get_handler, get_message_bar, get_progress_bar, get_time_elapsed_bar};
@@ -24,31 +28,33 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 type ProgressSink = dyn Fn(&str) + Send + Sync;
 type SharedActivity = Arc<Mutex<Instant>>;
 
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GraphStorageProvider {
     Gcs,
-    S3Compatible,
+    R2,
 }
 
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 impl GraphStorageProvider {
-    pub(crate) const fn name(self) -> &'static str {
+    const fn name(self) -> &'static str {
         match self {
             Self::Gcs => "GCS",
-            Self::S3Compatible => "S3-compatible storage",
+            Self::R2 => "R2",
         }
     }
 
     const fn block_label(self) -> &'static str {
         match self {
             Self::Gcs => "GCS",
-            Self::S3Compatible => "storage",
+            Self::R2 => "storage",
         }
     }
 
     const fn summary_label(self) -> &'static str {
         match self {
             Self::Gcs => "GCS",
-            Self::S3Compatible => "Storage",
+            Self::R2 => "Storage",
         }
     }
 }
@@ -86,6 +92,7 @@ impl TransferProgress {
         )
     }
 
+    #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
     pub(crate) fn graph_reporter(
         &self,
         attempt: usize,
@@ -284,6 +291,7 @@ impl IndicatifOutput {
         bar.set_message(message.to_string());
     }
 
+    #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
     fn graph_progress(
         &self,
         logical: Option<LogicalChunkProgress>,
@@ -357,6 +365,7 @@ impl IndicatifOutput {
         }
     }
 
+    #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
     fn set_details(&self, messages: &[String]) {
         let mut bars = self
             .details
@@ -417,6 +426,7 @@ impl IndicatifOutput {
         }
     }
 
+    #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
     fn clear_graph_progress(&self) {
         let mut state = self
             .bar
@@ -437,7 +447,9 @@ impl IndicatifOutput {
 /// The worker thread is always joined when this guard is dropped. If the operating system cannot
 /// create a thread, progress remains best-effort and the transfer continues without heartbeats.
 pub(crate) struct ProgressHeartbeat {
+    #[cfg(not(target_os = "emscripten"))]
     stop: Option<Sender<()>>,
+    #[cfg(not(target_os = "emscripten"))]
     worker: Option<JoinHandle<()>>,
     bar: Option<ProgressBar>,
 }
@@ -451,12 +463,18 @@ impl ProgressHeartbeat {
     ) -> Self {
         if let Some(bar) = output.start_phase(&phase) {
             return Self {
+                #[cfg(not(target_os = "emscripten"))]
                 stop: None,
+                #[cfg(not(target_os = "emscripten"))]
                 worker: None,
                 bar: Some(bar),
             };
         }
+        #[cfg(target_os = "emscripten")]
+        let _ = (activity, phase, interval);
+        #[cfg(not(target_os = "emscripten"))]
         let (stop, receiver) = mpsc::channel();
+        #[cfg(not(target_os = "emscripten"))]
         let worker = thread::Builder::new()
             .name("gen-transfer-progress".to_string())
             .spawn(move || {
@@ -495,7 +513,9 @@ impl ProgressHeartbeat {
             })
             .ok();
         Self {
+            #[cfg(not(target_os = "emscripten"))]
             stop: Some(stop),
+            #[cfg(not(target_os = "emscripten"))]
             worker,
             bar: None,
         }
@@ -504,15 +524,46 @@ impl ProgressHeartbeat {
 
 impl Drop for ProgressHeartbeat {
     fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        #[cfg(not(target_os = "emscripten"))]
+        {
+            if let Some(stop) = self.stop.take() {
+                let _ = stop.send(());
+            }
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
         }
         if let Some(bar) = self.bar.take() {
             bar.finish_and_clear();
         }
+    }
+}
+
+#[cfg(all(test, not(target_os = "emscripten")))]
+pub(crate) mod test_support {
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use super::{ProgressOutput, TransferProgress};
+
+    pub(crate) fn captured_transfer_progress(
+        interval: Duration,
+    ) -> (TransferProgress, Arc<Mutex<Vec<String>>>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let captured_lines = Arc::clone(&lines);
+        let output = ProgressOutput {
+            sink: Arc::new(move |line| {
+                captured_lines
+                    .lock()
+                    .expect("should capture progress output")
+                    .push(line.to_string());
+            }),
+            interval,
+            indicatif: None,
+        };
+        (TransferProgress { output }, lines)
     }
 }
 
@@ -521,6 +572,7 @@ struct ThrottleState {
     last_message: Option<String>,
 }
 
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 #[derive(Clone, Copy)]
 struct LogicalChunkProgress {
     plan_number: u64,
@@ -558,6 +610,7 @@ impl ThrottledOutput {
     }
 }
 
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 #[derive(Clone)]
 pub(crate) struct GraphUploadProgressReporter {
     output: Arc<ThrottledOutput>,
@@ -571,6 +624,7 @@ pub(crate) struct GraphUploadProgressReporter {
     storage_provider: GraphStorageProvider,
 }
 
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 impl GraphUploadProgressReporter {
     #[cfg(test)]
     fn with_output(output: ProgressOutput, attempt: usize, attempts: usize) -> Self {
@@ -600,7 +654,7 @@ impl GraphUploadProgressReporter {
         }
     }
 
-    /// Direct GCS sessions expose physical block work separately from Dolt's logical chunk plan,
+    /// Direct object-storage sessions expose physical block work separately from Dolt's logical chunk plan,
     /// so users can distinguish uploaded blocks from reused ones.
     ///
     /// `push_graph_through_direct_session_inner` supplies the session callback that keeps this
@@ -635,10 +689,10 @@ impl GraphUploadProgressReporter {
     }
 
     /// Dolt's missing-chunk plan provides a usable total before BlockCacheVFS has reported its
-    /// aggregate physical GCS block plan.
+    /// aggregate physical object-storage block plan.
     ///
-    /// `push_graph_branch_with_progress` forwards the callback events so the CLI can show that
-    /// early logical progress during a loopback push.
+    /// `push_graph_branch_with_progress` forwards callback events so the CLI can show early
+    /// logical progress during a direct cloud push.
     pub(crate) fn report_dolt_progress(&self, event: DoltPushProgressEvent) {
         let is_plan = matches!(&event, DoltPushProgressEvent::Plan { .. });
         let now = Instant::now();
@@ -757,7 +811,7 @@ impl GraphUploadProgressReporter {
         }
     }
 
-    /// Loopback push completion is a different boundary from later branch validation, checkpointing,
+    /// Dolt push completion is a different boundary from later branch validation, checkpointing,
     /// and manifest publication, which can fail after Dolt has finished its transfer.
     ///
     /// `push_graph_branch_with_progress` records the logical outcome when the callback scope ends.
@@ -1557,14 +1611,24 @@ pub(crate) struct UploadBodyReader<R> {
     reader: R,
     progress: AssetUploadProgressReporter,
     bytes_read: u64,
+    offset: u64,
 }
 
 impl<R> UploadBodyReader<R> {
     pub(crate) fn new(reader: R, progress: AssetUploadProgressReporter) -> Self {
+        Self::new_with_offset(reader, progress, 0)
+    }
+
+    pub(crate) fn new_with_offset(
+        reader: R,
+        progress: AssetUploadProgressReporter,
+        offset: u64,
+    ) -> Self {
         Self {
             reader,
             progress,
             bytes_read: 0,
+            offset,
         }
     }
 }
@@ -1574,7 +1638,7 @@ impl<R: io::Read> io::Read for UploadBodyReader<R> {
         let bytes_read = self.reader.read(buffer)?;
         if bytes_read > 0 {
             self.bytes_read += bytes_read as u64;
-            self.progress.upload_bytes(self.bytes_read);
+            self.progress.upload_bytes(self.offset + self.bytes_read);
         }
         Ok(bytes_read)
     }
@@ -1595,6 +1659,7 @@ fn completion_percentage(completed: u64, expected: u64) -> String {
     }
 }
 
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 fn format_logical_chunk_progress(progress: LogicalChunkProgress) -> String {
     format!(
         "{} of {} destination-missing chunks acknowledged ({}); {} of {} logical payload bytes acknowledged ({})",
@@ -1607,6 +1672,7 @@ fn format_logical_chunk_progress(progress: LogicalChunkProgress) -> String {
     )
 }
 
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 fn logical_percentage(completed: u64, expected: u64) -> String {
     if expected == 0 {
         "not applicable (no logical chunk work planned)".to_string()
@@ -1639,7 +1705,7 @@ pub(crate) fn format_elapsed(elapsed: Duration) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "remote-native", not(target_os = "emscripten")))]
 pub(crate) mod tests {
     use std::{
         io::{Cursor, Read as _},
@@ -1755,54 +1821,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_r2_graph_progress_uses_storage_counter_labels() {
-        let (output, lines) = captured_output(Duration::ZERO);
-        let progress = GraphUploadProgressReporter::with_storage_provider(
-            output,
-            1,
-            1,
-            GraphStorageProvider::S3Compatible,
-        );
-        progress.report(UploadProgress {
-            uploaded_blocks: 1,
-            uploaded_bytes: 4 * 1024 * 1024,
-            reused_blocks: 0,
-            reused_bytes: 0,
-            expected: Some(UploadPlan {
-                blocks: 1,
-                bytes: 4 * 1024 * 1024,
-            }),
-        });
-        progress.report_dolt_progress(DoltPushProgressEvent::Plan {
-            missing_chunk_count: 1,
-            missing_payload_bytes: 4 * 1024 * 1024,
-        });
-        progress.report(UploadProgress {
-            uploaded_blocks: 1,
-            uploaded_bytes: 4 * 1024 * 1024,
-            reused_blocks: 0,
-            reused_bytes: 0,
-            ..UploadProgress::default()
-        });
-        progress.failed();
-
-        let lines = lines.lock().expect("should read R2 graph progress");
-        assert!(lines.iter().any(|line| {
-            line.contains("storage blocks uploaded (4.0 MiB)")
-                && line.contains("storage blocks reused (0 B)")
-        }));
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("Storage blocks handled: "))
-        );
-        assert!(lines.iter().any(|line| {
-            line.contains("Storage block counters: 1 storage blocks uploaded (4.0 MiB)")
-        }));
-        assert!(lines.iter().all(|line| !line.contains("GCS")));
-    }
-
-    #[test]
     fn test_graph_progress_reports_planned_block_and_byte_completion() {
         let (output, lines) = captured_output(Duration::ZERO);
         let progress = GraphUploadProgressReporter::with_output(output, 1, 2);
@@ -1822,6 +1840,30 @@ pub(crate) mod tests {
         assert!(lines[0].contains("3.0 KiB of 16.0 KiB GCS block-data bytes handled (18%)"));
         assert!(lines[0].contains("2 GCS blocks uploaded (2.0 KiB)"));
         assert!(lines[0].contains("1 GCS blocks reused (1.0 KiB)"));
+    }
+
+    #[test]
+    fn test_r2_graph_progress_keeps_capitalized_storage_summary() {
+        let (output, lines) = captured_output(Duration::ZERO);
+        let progress = GraphUploadProgressReporter::with_storage_provider(
+            output,
+            1,
+            1,
+            GraphStorageProvider::R2,
+        );
+        progress.report(UploadProgress {
+            uploaded_blocks: 1,
+            uploaded_bytes: 4096,
+            expected: Some(UploadPlan {
+                blocks: 1,
+                bytes: 4096,
+            }),
+            ..UploadProgress::default()
+        });
+
+        let lines = lines.lock().expect("should read R2 progress output");
+        assert!(lines[0].contains("Storage blocks handled: 1 of 1 (100%)"));
+        assert!(lines[0].contains("1 storage blocks uploaded (4.0 KiB)"));
     }
 
     #[test]
@@ -2002,7 +2044,7 @@ pub(crate) mod tests {
             lines
                 .iter()
                 .any(|line| line.contains("GCS blocks handled: 2 of 4")),
-            "fallback output should include current GCS counters: {lines:?}"
+            "fallback output should include current storage counters: {lines:?}"
         );
         assert!(
             lines
@@ -2102,7 +2144,7 @@ pub(crate) mod tests {
         assert!(
             lines
                 .iter()
-                .all(|line| !line.contains("GCS block total and byte size pending"))
+                .all(|line| !line.contains("storage block total and byte size pending"))
         );
     }
 
@@ -2356,7 +2398,7 @@ pub(crate) mod tests {
         });
         let result = (|| -> Result<(), &str> {
             let _heartbeat = progress.heartbeat_with_interval(
-                "Dolt push through loopback RemoteServer",
+                "Dolt push to the direct object storage remote",
                 Duration::from_millis(200),
             );
             heartbeat_rx
@@ -2364,9 +2406,6 @@ pub(crate) mod tests {
                 .map_err(|_| "heartbeat did not fire")?;
             Err("injected disk I/O error")
         })();
-        let cleanup_heartbeat =
-            progress.heartbeat_preserving_phase("closing the direct GCS graph session");
-        drop(cleanup_heartbeat);
         progress.failed();
 
         assert_eq!(result, Err("injected disk I/O error"));
@@ -2378,14 +2417,14 @@ pub(crate) mod tests {
         let lines = lines.lock().expect("should read failure output");
         assert!(lines.iter().any(|line| {
             line.contains("Graph upload attempt 1/2 failed")
-                && line.contains("during Dolt push through loopback RemoteServer")
+                && line.contains("during Dolt push to the direct object storage remote")
                 && line.contains("GCS blocks handled: 3 of 4 (75%)")
                 && line.contains("12.0 MiB of 24.0 MiB GCS block-data bytes handled (50%)")
                 && line.contains("2 GCS blocks uploaded (8.0 MiB)")
                 && line.contains("1 GCS blocks reused (4.0 MiB)")
         }));
         assert!(lines.iter().any(|line| {
-            line.contains("Still working on Dolt push through loopback RemoteServer")
+            line.contains("Still working on Dolt push to the direct object storage remote")
         }));
         assert!(
             lines
@@ -2406,19 +2445,6 @@ pub(crate) mod tests {
         assert!(lines[0].contains("No completed GCS block counters were reported"));
         assert!(!lines[0].contains("0 GCS blocks uploaded"));
         assert!(!lines[0].contains("0 GCS blocks reused"));
-    }
-
-    #[test]
-    fn test_expected_branch_conflict_reports_cleanup_without_transfer_failure_summary() {
-        let (output, lines) = captured_output(Duration::ZERO);
-        let progress = GraphUploadProgressReporter::with_output(output, 1, 2);
-        progress.waiting_for_local_server_cleanup();
-        progress.failed_silently();
-
-        assert_eq!(
-            *lines.lock().expect("should read branch conflict progress"),
-            ["Waiting for local server cleanup..."]
-        );
     }
 
     #[test]

@@ -1,16 +1,16 @@
 pub mod annotation_files;
 pub mod annotation_groups;
-#[cfg(not(target_os = "emscripten"))]
+#[cfg(all(feature = "cli", not(target_os = "emscripten")))]
 mod annotation_loading;
 pub mod annotation_track;
 pub mod annotations;
-#[cfg(not(target_os = "emscripten"))]
+#[cfg(all(feature = "cli", not(target_os = "emscripten")))]
 pub mod block_group;
-#[cfg(not(target_os = "emscripten"))]
+#[cfg(all(feature = "cli", not(target_os = "emscripten")))]
 pub mod block_group_inline;
 pub mod collection;
 mod compact_annotations;
-#[cfg(not(target_os = "emscripten"))]
+#[cfg(all(feature = "cli", not(target_os = "emscripten")))]
 pub mod diff;
 pub mod diff_graph;
 pub mod dot_export;
@@ -29,19 +29,19 @@ pub mod lazy_graph_source;
 pub mod messages;
 pub(crate) mod mirror_edges;
 mod multigraph;
-#[cfg(not(target_os = "emscripten"))]
+#[cfg(all(feature = "cli", not(target_os = "emscripten")))]
 pub mod operations;
 pub mod panels;
-#[cfg(not(target_os = "emscripten"))]
+#[cfg(all(feature = "cli", not(target_os = "emscripten")))]
 pub mod patch;
 pub mod path_scale;
 pub mod png_export;
 pub mod port_graph_source;
-#[cfg(not(target_os = "emscripten"))]
+#[cfg(all(feature = "cli", not(target_os = "emscripten")))]
 pub mod region_search;
 pub mod samples;
-#[cfg(not(target_os = "emscripten"))]
+#[cfg(all(feature = "cli", not(target_os = "emscripten")))]
 pub mod tui_runtime;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cli"))]
 pub mod testing;

@@ -1,7 +1,12 @@
 //! Errors and retry state shared by native and browser push sessions.
 
-use reqwest::StatusCode;
-use rusqlite::{Error as SqlError, RemoteFailureKind, blockcachevfs::StorageFailure};
+use gen_http::StatusCode;
+#[cfg(any(
+    all(feature = "remote-native", not(target_os = "emscripten")),
+    feature = "browser-cloud"
+))]
+use rusqlite::blockcachevfs::StorageFailure;
+use rusqlite::{Error as SqlError, RemoteFailureKind};
 use thiserror::Error;
 
 use crate::commands::remote::client::RemoteClientError;
@@ -29,14 +34,26 @@ pub(super) enum PushGraphTransferError {
         primary: Box<PushGraphTransferError>,
         confirmation: Box<PushGraphTransferError>,
     },
+    #[cfg(any(
+        all(feature = "remote-native", not(target_os = "emscripten")),
+        feature = "browser-cloud"
+    ))]
     #[error("object storage reported {0}")]
     StorageFailure(StorageFailure),
+    #[cfg(any(
+        all(feature = "remote-native", not(target_os = "emscripten")),
+        feature = "browser-cloud"
+    ))]
     #[error("{primary}; object storage also reported {failure}")]
     Storage {
         #[source]
         primary: Box<PushGraphTransferError>,
         failure: StorageFailure,
     },
+    #[cfg(any(
+        all(feature = "remote-native", not(target_os = "emscripten")),
+        feature = "browser-cloud"
+    ))]
     #[error("{primary}; cloud session cleanup also failed: {cleanup}")]
     Cleanup {
         #[source]
@@ -63,10 +80,18 @@ impl PushGraphTransferError {
             Self::Database { source, .. } => {
                 source.remote_failure_kind() == Some(RemoteFailureKind::Authorization)
             }
+            #[cfg(any(
+                all(feature = "remote-native", not(target_os = "emscripten")),
+                feature = "browser-cloud"
+            ))]
             Self::Storage { primary, .. } | Self::Cleanup { primary, .. } => {
                 primary.is_authorization_error()
             }
             Self::Abort { primary, .. } => primary.is_authorization_error(),
+            #[cfg(any(
+                all(feature = "remote-native", not(target_os = "emscripten")),
+                feature = "browser-cloud"
+            ))]
             Self::StorageFailure(_) => false,
             Self::Client(RemoteClientError::Http { status, .. }) => {
                 matches!(*status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
@@ -89,7 +114,15 @@ impl PushGraphTransferError {
             | Self::CapabilityContention
             | Self::StaleSessionCheckFailed { .. } => false,
             Self::CapabilityLeaseInactive | Self::Protocol(_) | Self::NonFastForward => true,
+            #[cfg(any(
+                all(feature = "remote-native", not(target_os = "emscripten")),
+                feature = "browser-cloud"
+            ))]
             Self::StorageFailure(_) => true,
+            #[cfg(any(
+                all(feature = "remote-native", not(target_os = "emscripten")),
+                feature = "browser-cloud"
+            ))]
             Self::Storage { primary, .. } | Self::Cleanup { primary, .. } => primary.is_terminal(),
             Self::Abort { primary, .. } => primary.is_terminal(),
             Self::Database { .. } | Self::Client(_) => false,
@@ -101,10 +134,18 @@ impl PushGraphTransferError {
             Self::Database { source, .. } => {
                 source.remote_failure_kind() == Some(RemoteFailureKind::StaleSession)
             }
+            #[cfg(any(
+                all(feature = "remote-native", not(target_os = "emscripten")),
+                feature = "browser-cloud"
+            ))]
             Self::Storage { primary, .. } | Self::Cleanup { primary, .. } => {
                 primary.is_stale_session()
             }
             Self::Abort { primary, .. } => primary.is_stale_session(),
+            #[cfg(any(
+                all(feature = "remote-native", not(target_os = "emscripten")),
+                feature = "browser-cloud"
+            ))]
             Self::StorageFailure(_) => false,
             Self::Client(RemoteClientError::StaleGraphSession) => true,
             Self::Client(_)
@@ -120,6 +161,10 @@ impl PushGraphTransferError {
     pub(super) fn is_non_fast_forward(&self) -> bool {
         match self {
             Self::NonFastForward => true,
+            #[cfg(any(
+                all(feature = "remote-native", not(target_os = "emscripten")),
+                feature = "browser-cloud"
+            ))]
             Self::Storage { primary, .. } | Self::Cleanup { primary, .. } => {
                 primary.is_non_fast_forward()
             }
@@ -140,6 +185,10 @@ impl PushGraphTransferError {
                     append_cleanup_warning(&mut warnings, &abort_warning);
                     warnings
                 }
+                #[cfg(any(
+                    all(feature = "remote-native", not(target_os = "emscripten")),
+                    feature = "browser-cloud"
+                ))]
                 Self::Cleanup { primary, cleanup } if primary.is_non_fast_forward() => {
                     let mut warnings = primary.non_fast_forward_cleanup_warning();
                     append_cleanup_warning(
@@ -148,6 +197,10 @@ impl PushGraphTransferError {
                     );
                     warnings
                 }
+                #[cfg(any(
+                    all(feature = "remote-native", not(target_os = "emscripten")),
+                    feature = "browser-cloud"
+                ))]
                 Self::Storage { primary, failure } if primary.is_non_fast_forward() => {
                     let mut warnings = primary.non_fast_forward_cleanup_warning();
                     append_cleanup_warning(
@@ -172,11 +225,23 @@ pub(super) fn safe_graph_error_context(error: &PushGraphTransferError) -> String
         PushGraphTransferError::Database { phase, .. } => {
             format!("{phase} (database error)")
         }
+        #[cfg(any(
+            all(feature = "remote-native", not(target_os = "emscripten")),
+            feature = "browser-cloud"
+        ))]
         PushGraphTransferError::StorageFailure(failure) => format!("object storage: {failure}"),
+        #[cfg(any(
+            all(feature = "remote-native", not(target_os = "emscripten")),
+            feature = "browser-cloud"
+        ))]
         PushGraphTransferError::Storage { primary, failure } => format!(
             "{}; object storage: {failure}",
             safe_graph_error_context(primary)
         ),
+        #[cfg(any(
+            all(feature = "remote-native", not(target_os = "emscripten")),
+            feature = "browser-cloud"
+        ))]
         PushGraphTransferError::Cleanup { primary, cleanup } => format!(
             "{}; additionally {cleanup}",
             safe_graph_error_context(primary)

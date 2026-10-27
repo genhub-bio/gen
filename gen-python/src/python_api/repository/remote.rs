@@ -1,3 +1,4 @@
+#[cfg(feature = "remote")]
 use core::fmt::Display;
 
 use gen_models::{
@@ -7,7 +8,9 @@ use gen_models::{
 use pyo3::{exceptions::PyRuntimeError, prelude::*, types::PyAny};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
-use super::{PyRepository, history::branch_name};
+use super::PyRepository;
+#[cfg(feature = "remote")]
+use super::history::branch_name;
 
 /// Another copy of the repository to push changes to and pull changes from.
 ///
@@ -58,12 +61,14 @@ fn optional_remote_name(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Str
     value.map(remote_name).transpose()
 }
 
+#[cfg(feature = "remote")]
 fn optional_branch_name(value: Option<&Bound<'_, PyAny>>) -> PyResult<Option<String>> {
     value.map(branch_name).transpose()
 }
 
 impl PyRepository {
     /// Refreshes the live graph connection even when a partially completed remote workflow fails.
+    #[cfg(feature = "remote")]
     fn finish_remote_operation(
         &mut self,
         action: &str,
@@ -221,6 +226,7 @@ impl PyRepository {
     /// ------
     /// RuntimeError
     ///     If no remote is given or configured, or the push is rejected.
+    #[cfg(feature = "remote")]
     #[pyo3(signature = (remote=None, branch=None, force=false))]
     fn push(
         &mut self,
@@ -264,6 +270,7 @@ impl PyRepository {
     /// ------
     /// RuntimeError
     ///     If no remote is given or configured, or the pull fails.
+    #[cfg(feature = "remote")]
     #[pyo3(signature = (remote=None, branch=None))]
     fn pull(
         &mut self,
@@ -305,6 +312,7 @@ impl PyRepository {
     /// ------
     /// RuntimeError
     ///     If no remote is given or configured, or the fetch fails.
+    #[cfg(feature = "remote")]
     #[pyo3(signature = (remote=None, branch=None))]
     fn fetch(
         &mut self,
@@ -331,7 +339,7 @@ impl PyRepository {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, feature = "remote"))]
 mod tests {
     use std::path::Path;
 

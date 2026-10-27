@@ -1,158 +1,83 @@
-//! Session-owned direct object-storage graph staging for GenHub pushes.
+//! Session-owned direct-GCS graph staging for GenHub pushes.
 //!
-//! A push stages Dolt blocks through a native loopback RemoteServer and validates the requested branch
+//! A push stages Dolt blocks through an owned CloudSession and validates the requested branch
 //! against the local destination. GenHub publishes the manifest only after staging succeeds.
 //! Accepted checkpoints can be reused after interruption; a server-confirmed stale checkpoint is
 //! surfaced to the operation coordinator so it can begin a fresh session. Cleanup keeps the
-//! original Dolt/storage failure visible when temporary server cleanup also fails.
+//! original Dolt/storage failure visible when closing the cloud session also fails.
 
-use std::{collections::BTreeMap, path::Path};
+use std::error::Error;
 
 use gen_core::DoltHashId;
-use gen_models::db::GraphConnection;
+use gen_models::{db::GraphConnection, operations::Remote};
 use rusqlite::{
-    RemoteServer, RemoteServerOptions, SessionOperationId, SessionOperationStatus, SessionScope,
-    blockcachevfs::{BlockCacheSessionOptions, CloudConnectionUri},
+    BlockCacheSessionOptions, CloudSession, SessionOperationId, SessionOperationStatus,
+    SessionScope, blockcachevfs::CloudConnectionUri,
 };
-use url::Url;
 
+#[cfg(not(all(feature = "remote-native", not(target_os = "emscripten"))))]
+use super::push_graph_branch;
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
+use super::push_graph_branch_with_progress;
 use super::{
-    capability::PushCapabilityRenewal,
-    direct_push::DirectStorageProvider,
-    ensure_graph_remote, is_non_fast_forward_push_error, push_graph_branch_with_progress,
+    PushGraphTransferRequest,
+    capability::{
+        PushCapabilityRenewal, push_capability_renewal, transfer_authorization,
+        wrap_push_authorization_error,
+    },
+    ensure_graph_remote, is_non_fast_forward_push_error,
     push_session::{PushGraphTransferError, safe_graph_error_context},
+    restore_canonical_url,
 };
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
+use crate::commands::remote::progress::GraphUploadProgressReporter;
 use crate::commands::remote::{
-    client::{AssetTransfer, AssetTransferRequest, DirectPushCapability, RemoteOperation},
-    progress::{GraphUploadProgressReporter, TransferProgress},
+    client::{RemoteClientError, RemoteOperation},
+    login_origin,
+    progress::TransferProgress,
 };
 
-const DIRECT_STORAGE_UPLOAD_CONCURRENCY: u32 = 10;
-
-/// Installs the legacy GCS CAB refresh callback on the shared session options.
-pub(super) fn configure_session(
-    options: BlockCacheSessionOptions,
-    renewal: &PushCapabilityRenewal,
-) -> BlockCacheSessionOptions {
-    let renewal_callback = renewal.clone();
-    options.auth_callback(move |_storage, _project, _container, reason| {
-        renewal_callback.auth_token(reason)
-    })
-}
-
-pub(super) fn validate_capability_scope(
-    repository_api_base: &Url,
-    direct_push: &DirectPushCapability,
-    uri: &CloudConnectionUri,
-) -> Result<(), &'static str> {
-    if uri.gcs_access_token().is_none() {
-        return Err("GenHub returned an invalid direct object-storage database URI");
-    }
-    let repository_origin = repository_api_base.origin().ascii_serialization();
-    if !same_http_origin(&repository_origin, &direct_push.publish_url) {
-        return Err("GenHub returned a direct-push publication URL outside the repository origin");
-    }
-    if !same_http_origin(&repository_origin, &direct_push.abort_url) {
-        return Err("GenHub returned a direct-push abort URL outside the repository origin");
-    }
-    Ok(())
-}
-
-fn same_http_origin(expected_origin: &str, candidate_url: &str) -> bool {
-    let Ok(expected) = Url::parse(expected_origin) else {
-        return false;
-    };
-    let Ok(candidate) = Url::parse(candidate_url) else {
-        return false;
-    };
-    matches!(candidate.scheme(), "http" | "https")
-        && candidate.username().is_empty()
-        && candidate.password().is_none()
-        && candidate.fragment().is_none()
-        && expected.origin() == candidate.origin()
-}
-
-pub(super) fn asset_transfer_request<'request>(
-    operation: RemoteOperation,
-    branch: &'request str,
-    from_commit: Option<&'request DoltHashId>,
-    to_commit: Option<&'request DoltHashId>,
-) -> AssetTransferRequest<'request> {
-    AssetTransferRequest {
-        operation,
-        branch,
-        from_commit,
-        to_commit,
-        transfer_id: None,
-        upload_sizes: None,
-        max_part_size_bytes: None,
-    }
-}
-
-pub(super) fn upload_mode<'transfer>(
-    transfer: &'transfer AssetTransfer,
-) -> Result<super::direct_push::AssetUploadMode<'transfer>, Box<dyn std::error::Error>> {
-    if transfer.url.is_empty() {
-        return Err("asset transfer did not include an upload capability".into());
-    }
-    let (condition_header, condition_value) = upload_precondition(&transfer.upload_headers)?;
-    Ok(super::direct_push::AssetUploadMode::SinglePut {
-        condition_header,
-        condition_value,
-    })
-}
-
-pub(super) fn upload_precondition(
-    upload_headers: &BTreeMap<String, String>,
-) -> Result<(&'static str, &'static str), Box<dyn std::error::Error>> {
-    if upload_headers.is_empty() {
-        return Ok(("x-goog-if-generation-match", "0"));
-    }
-    if upload_headers.len() == 1
-        && upload_headers.iter().any(|(name, value)| {
-            name.eq_ignore_ascii_case("x-goog-if-generation-match") && value == "0"
-        })
-    {
-        return Ok(("x-goog-if-generation-match", "0"));
-    }
-    Err("GCS asset upload capability contains unexpected headers".into())
-}
+const DIRECT_GCS_UPLOAD_CONCURRENCY: u32 = 10;
 
 #[cfg(test)]
 fn is_stale_accepted_session_error(error: &rusqlite::Error) -> bool {
     error.remote_failure_kind() == Some(rusqlite::RemoteFailureKind::StaleSession)
 }
 
-/// Quiesces background VFS uploads before the native loopback server is closed.
+/// Closes a cloud session after Dolt has finished using its ordinary file remote.
 ///
-/// The graph transfer calls this after staging and validation so GenHub publishes only after storage
-/// writes settle and the server releases its resources.
-fn close_direct_push_server(
-    mut server: RemoteServer,
-    progress: &GraphUploadProgressReporter,
+/// `push_graph_through_direct_session_inner` calls this after staging, validation, and error paths
+/// so GenHub publishes only after the session has released its database and storage resources.
+fn close_direct_push_session(
+    mut session: CloudSession,
+    progress: &TransferProgress,
     preserve_phase: bool,
 ) -> Result<(), PushGraphTransferError> {
-    let _heartbeat = if preserve_phase {
-        progress.heartbeat_preserving_phase("closing the direct object-storage graph session")
+    let _heartbeat = progress.heartbeat(if preserve_phase {
+        "closing the direct GCS graph session after failure"
     } else {
-        progress.heartbeat("closing the direct object-storage graph session")
-    };
-    let quiesce_result = server.quiesce().map_err(|error| {
-        PushGraphTransferError::database("quiescing direct object-storage server", error)
+        "closing the direct GCS graph session"
     });
-    let storage_failure = server.first_storage_error();
-    let close_result = server.close().map_err(|error| {
-        PushGraphTransferError::database("closing direct object-storage server", error)
-    });
-    let cleanup_result = match (quiesce_result, close_result) {
-        (Err(quiesce_error), Err(close_error)) => Err(PushGraphTransferError::Cleanup {
-            primary: Box::new(quiesce_error),
-            cleanup: safe_graph_error_context(&close_error),
-        }),
-        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-        (Ok(()), Ok(())) => Ok(()),
+    let close_result = match session.close() {
+        Ok(()) => Ok(()),
+        Err(first_error) => match session.close() {
+            Ok(()) => Ok(()),
+            Err(retry_error) => {
+                let primary =
+                    PushGraphTransferError::database("closing direct GCS session", first_error);
+                let retry = PushGraphTransferError::database(
+                    "retrying direct GCS session close",
+                    retry_error,
+                );
+                Err(PushGraphTransferError::Cleanup {
+                    primary: Box::new(primary),
+                    cleanup: safe_graph_error_context(&retry),
+                })
+            }
+        },
     };
-    match (cleanup_result, storage_failure) {
+    let storage_failure = session.first_storage_error();
+    match (close_result, storage_failure) {
         (Err(error), Some(failure)) => Err(PushGraphTransferError::Storage {
             primary: Box::new(error),
             failure,
@@ -163,19 +88,10 @@ fn close_direct_push_server(
     }
 }
 
-/// Keeps a graph failure primary if the local RemoteServer also fails to quiesce or close.
-fn close_server_after_graph_failure(
-    server: RemoteServer,
-    progress: &GraphUploadProgressReporter,
-    primary_error: PushGraphTransferError,
-) -> PushGraphTransferError {
-    progress.waiting_for_local_server_cleanup();
-    preserve_graph_error_after_close(
-        primary_error,
-        close_direct_push_server(server, progress, true),
-    )
-}
-
+/// Keeps the push failure primary when cloud-session cleanup fails afterward.
+///
+/// The push coordinator uses this on graph-operation errors because cleanup is secondary and must
+/// not erase a typed Dolt or storage cause needed for retry and user-facing error handling.
 fn preserve_graph_error_after_close(
     primary_error: PushGraphTransferError,
     close_result: Result<(), PushGraphTransferError>,
@@ -193,25 +109,33 @@ fn preserve_graph_error_after_close(
     }
 }
 
-pub(super) struct DirectGraphPushRequest<'a> {
-    pub(super) graph: &'a GraphConnection,
-    pub(super) remote: &'a gen_models::operations::Remote,
-    pub(super) branch: &'a str,
-    pub(super) force: bool,
-    pub(super) destination_hash: &'a DoltHashId,
-    pub(super) renewal: &'a PushCapabilityRenewal,
-    pub(super) attempt: usize,
-    pub(super) progress: &'a TransferProgress,
+fn close_session_after_graph_failure(
+    session: CloudSession,
+    progress: &TransferProgress,
+    primary_error: PushGraphTransferError,
+) -> PushGraphTransferError {
+    preserve_graph_error_after_close(
+        primary_error,
+        close_direct_push_session(session, progress, true),
+    )
 }
 
-pub(super) fn push_graph_through_direct_session(
+struct DirectGraphPushRequest<'a> {
+    graph: &'a GraphConnection,
+    remote: &'a Remote,
+    branch: &'a str,
+    force: bool,
+    destination_hash: &'a DoltHashId,
+    renewal: &'a PushCapabilityRenewal,
+    attempt: usize,
+    progress: &'a TransferProgress,
+}
+
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
+fn push_graph_through_direct_session(
     request: DirectGraphPushRequest<'_>,
 ) -> Result<(), PushGraphTransferError> {
-    let graph_progress = request.progress.graph_reporter(
-        request.attempt,
-        2,
-        request.renewal.provider().progress_provider(),
-    );
+    let graph_progress = request.progress.graph_reporter(request.attempt, 2);
     let result = push_graph_through_direct_session_inner(request, &graph_progress);
     if let Err(error) = &result {
         if error.is_non_fast_forward() {
@@ -223,12 +147,20 @@ pub(super) fn push_graph_through_direct_session(
     result
 }
 
+#[cfg(not(all(feature = "remote-native", not(target_os = "emscripten"))))]
+fn push_graph_through_direct_session(
+    request: DirectGraphPushRequest<'_>,
+) -> Result<(), PushGraphTransferError> {
+    push_graph_through_direct_session_inner(request)
+}
+
 /// GenHub must keep uploaded blocks private until the requested branch is validated and staged.
 ///
 /// `push_graph_through_direct_session` calls this for each authorized attempt; its checkpoint is
 /// still unpublished until the outer coordinator receives success.
 fn push_graph_through_direct_session_inner(
     request: DirectGraphPushRequest<'_>,
+    #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
     graph_progress: &GraphUploadProgressReporter,
 ) -> Result<(), PushGraphTransferError> {
     let DirectGraphPushRequest {
@@ -241,14 +173,13 @@ fn push_graph_through_direct_session_inner(
         attempt,
         progress,
     } = request;
-    let provider = renewal.provider();
     let response = {
         let _heartbeat = progress.heartbeat("fetching direct-push session capability");
         renewal.capability_response()?
     };
     let capability = response.direct_push.as_ref().ok_or_else(|| {
         PushGraphTransferError::Protocol(
-            "GenHub push capability did not include a direct storage session".to_string(),
+            "GenHub push capability did not include a direct GCS session".to_string(),
         )
     })?;
     if capability.session_id != renewal.expected_session_id {
@@ -267,46 +198,50 @@ fn push_graph_through_direct_session_inner(
         .map_err(|error| {
             PushGraphTransferError::database("creating session operation ID", error)
         })?;
-    let connection_uri = CloudConnectionUri::parse(&capability.database_uri).map_err(|_| {
-        PushGraphTransferError::Protocol(
-            "GenHub returned an invalid direct object-storage database URI".to_string(),
-        )
-    })?;
-    if DirectStorageProvider::from_connection_uri(&connection_uri)? != provider {
-        return Err(PushGraphTransferError::Protocol(
-            "GenHub changed the direct-push storage provider".to_string(),
-        ));
-    }
     progress.println(&format!(
-        "Opening direct {} graph session (attempt {attempt}/2)...",
-        provider.display_name()
+        "Opening direct GCS graph session (attempt {attempt}/2)..."
     ));
+    let renewal_callback = renewal.clone();
     let session_options =
         BlockCacheSessionOptions::for_uri(capability.session_id.to_string(), scope, operation_id)
-            .map_err(|error| PushGraphTransferError::database("attaching storage session", error))?
-            .upload_concurrency(DIRECT_STORAGE_UPLOAD_CONCURRENCY);
-    let session_options = provider.configure_session(session_options, renewal);
+            .map_err(|error| PushGraphTransferError::database("attaching GCS session", error))?
+            .upload_concurrency(DIRECT_GCS_UPLOAD_CONCURRENCY)
+            .auth_callback(move |_storage, _project, _container, reason| {
+                renewal_callback.auth_token(reason)
+            });
+    #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
     let session_options = session_options.upload_progress_callback({
         let graph_progress_callback = graph_progress.clone();
         move |progress| graph_progress_callback.report(progress)
     });
-    let options = RemoteServerOptions::new().blockcache_session(session_options);
-    let mut local_server = {
-        let _heartbeat = progress.heartbeat("opening the direct object-storage graph database");
-        RemoteServer::start_with_options(Path::new(connection_uri.as_str()), &options).map_err(
-            |error| PushGraphTransferError::database("opening direct object-storage server", error),
-        )?
+    let connection_uri = CloudConnectionUri::parse(&capability.database_uri).map_err(|_| {
+        PushGraphTransferError::Protocol(
+            "GenHub returned an invalid direct GCS database URI".to_string(),
+        )
+    })?;
+    if connection_uri.gcs_access_token().is_none() {
+        return Err(PushGraphTransferError::Protocol(
+            "GenHub returned an invalid direct GCS database URI".to_string(),
+        ));
+    }
+    let mut session = {
+        let _heartbeat = progress.heartbeat("opening the direct GCS graph database");
+        session_options
+            .open_cloud_uri(connection_uri.as_str())
+            .map_err(|error| {
+                PushGraphTransferError::database("opening direct GCS session", error)
+            })?
     };
     let operation_status_result = {
         let _heartbeat = progress.heartbeat("checking direct-push session status");
-        local_server.operation_status()
+        session.operation_status()
     };
     let operation_status = match operation_status_result {
         Ok(operation_status) => operation_status,
         Err(error) => {
-            return Err(close_server_after_graph_failure(
-                local_server,
-                graph_progress,
+            return Err(close_session_after_graph_failure(
+                session,
+                progress,
                 PushGraphTransferError::database("reading direct-push session status", error),
             ));
         }
@@ -316,46 +251,43 @@ fn push_graph_through_direct_session_inner(
             progress.println("Reusing accepted graph checkpoint; verifying the staged branch...");
             let validation = {
                 let _heartbeat = progress.heartbeat("validating the staged graph branch");
-                validate_direct_session_branch(&local_server, branch, destination_hash)
+                validate_direct_session_branch(&session, branch, destination_hash)
             };
             if let Err(error) = validation {
+                #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
                 graph_progress.finish();
-                return Err(close_server_after_graph_failure(
-                    local_server,
-                    graph_progress,
-                    error,
-                ));
+                return Err(close_session_after_graph_failure(session, progress, error));
             }
+            #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
             graph_progress.finish();
-            close_direct_push_server(local_server, graph_progress, false)?;
+            close_direct_push_session(session, progress, false)?;
             progress.println("Accepted graph checkpoint is ready for publication.");
         }
         SessionOperationStatus::New => {
             progress.println(&format!(
-                "Staging graph database to {} (attempt {attempt}/2)...",
-                provider.staging_destination()
+                "Staging graph database to GCS (attempt {attempt}/2)..."
             ));
-            let local_remote_url =
-                local_server.database_url(&capability.session_scope.target_database);
+            let local_remote_url = session.database_url().to_string();
             let configure_remote = {
-                let _heartbeat = progress.heartbeat("configuring the loopback Dolt remote");
+                let _heartbeat = progress.heartbeat("configuring the direct cloud Dolt remote");
                 ensure_graph_remote(graph, &remote.name, &local_remote_url)
             };
             if let Err(error) = configure_remote {
+                #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
                 graph_progress.finish();
-                return Err(close_server_after_graph_failure(
-                    local_server,
-                    graph_progress,
-                    PushGraphTransferError::database("configuring loopback Dolt remote", error),
+                return Err(close_session_after_graph_failure(
+                    session,
+                    progress,
+                    PushGraphTransferError::database("configuring direct cloud Dolt remote", error),
                 ));
             }
             log::debug!(
                 "Planning destination-missing Dolt chunks before the first logical chunk upload...",
             );
             let push_result = {
+                #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
                 {
-                    let _heartbeat =
-                        graph_progress.heartbeat("Dolt push to the direct object storage remote");
+                    let _heartbeat = graph_progress.heartbeat("Dolt push to the direct GCS remote");
                     push_graph_branch_with_progress(
                         graph,
                         &remote.name,
@@ -364,68 +296,71 @@ fn push_graph_through_direct_session_inner(
                         graph_progress,
                     )
                 }
+                #[cfg(not(all(feature = "remote-native", not(target_os = "emscripten"))))]
+                {
+                    let _heartbeat = progress.heartbeat("Dolt push to the direct GCS remote");
+                    push_graph_branch(graph, &remote.name, branch, force)
+                }
             };
             if let Err(error) = push_result {
+                #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
                 graph_progress.finish();
                 let push_error = if is_non_fast_forward_push_error(&error) {
                     PushGraphTransferError::NonFastForward
                 } else {
                     PushGraphTransferError::database(
-                        "running Dolt push through loopback RemoteServer",
+                        "running Dolt push to direct cloud remote",
                         error,
                     )
                 };
-                return Err(close_server_after_graph_failure(
-                    local_server,
-                    graph_progress,
-                    push_error,
+                return Err(close_session_after_graph_failure(
+                    session, progress, push_error,
                 ));
             }
             let validation = {
                 let _heartbeat = progress.heartbeat("validating the staged graph branch");
-                validate_direct_session_branch(&local_server, branch, destination_hash)
+                validate_direct_session_branch(&session, branch, destination_hash)
             };
             if let Err(error) = validation {
+                #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
                 graph_progress.finish();
-                return Err(close_server_after_graph_failure(
-                    local_server,
-                    graph_progress,
-                    error,
-                ));
+                return Err(close_session_after_graph_failure(session, progress, error));
             }
             let stage_result = {
                 let _heartbeat =
                     progress.heartbeat("staging graph blocks and accepting the session");
-                local_server.stage_request().map_err(|error| {
+                session.stage_request().map_err(|error| {
                     PushGraphTransferError::database("staging direct-push operation", error)
                 })
             };
             if let Err(primary_error) = stage_result {
+                #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
                 graph_progress.finish();
-                return Err(close_server_after_graph_failure(
-                    local_server,
-                    graph_progress,
+                return Err(close_session_after_graph_failure(
+                    session,
+                    progress,
                     primary_error,
                 ));
             }
-            let close_result = close_direct_push_server(local_server, graph_progress, false);
+            let close_result = close_direct_push_session(session, progress, false);
+            #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
             graph_progress.finish();
             close_result?;
             progress.println("Graph staging complete.");
         }
         SessionOperationStatus::Failed => {
-            return Err(close_server_after_graph_failure(
-                local_server,
-                graph_progress,
+            return Err(close_session_after_graph_failure(
+                session,
+                progress,
                 PushGraphTransferError::Protocol(
                     "GenHub direct-push session has already failed".to_string(),
                 ),
             ));
         }
         SessionOperationStatus::Conflict => {
-            return Err(close_server_after_graph_failure(
-                local_server,
-                graph_progress,
+            return Err(close_session_after_graph_failure(
+                session,
+                progress,
                 PushGraphTransferError::Protocol(
                     "GenHub direct-push session conflicts with another operation".to_string(),
                 ),
@@ -446,15 +381,13 @@ fn push_graph_through_direct_session_inner(
 /// `push_graph_through_direct_session_inner` calls this after reopening accepted work and after
 /// a new Dolt staging pass before GenHub is allowed to publish its manifest.
 fn validate_direct_session_branch(
-    local_server: &RemoteServer,
+    session: &CloudSession,
     branch: &str,
     destination_hash: &DoltHashId,
 ) -> Result<(), PushGraphTransferError> {
-    let Some(connection) = local_server.database_connection() else {
-        return Err(PushGraphTransferError::Protocol(
-            "GenHub direct-push server has no inspectable database connection".to_string(),
-        ));
-    };
+    let connection = session
+        .database_connection()
+        .map_err(|error| PushGraphTransferError::database("opening direct GCS database", error))?;
     let staged_hash: DoltHashId = connection
         .query_row("SELECT dolt_hashof(?1)", [branch], |row| row.get(0))
         .map_err(|_| {
@@ -470,9 +403,159 @@ fn validate_direct_session_branch(
     Ok(())
 }
 
+/// The persisted session UUID lets an interrupted push resume without changing its accepted GCS session.
+///
+/// `execute_push` calls this after recording the operation's session token; it retries authorization
+/// and publishes only after the session validates staging.
+pub(super) fn run_push_graph_transfer(
+    request: PushGraphTransferRequest<'_>,
+) -> Result<PushCapabilityRenewal, Box<dyn Error>> {
+    let PushGraphTransferRequest {
+        graph,
+        remote,
+        branch,
+        force,
+        idempotency_token,
+        expected_transfer_id,
+        destination_hash,
+        progress,
+    } = request;
+    let mut last_error = None;
+    let mut expected_session_identity: Option<PushCapabilityRenewal> = None;
+    for attempt in 0..2 {
+        if attempt > 0 {
+            progress.println("Retrying direct GCS graph transfer (attempt 2/2)...");
+        }
+        let authorization_result = {
+            let _heartbeat = progress.heartbeat("requesting GenHub direct-push capability");
+            if attempt == 0 {
+                transfer_authorization(
+                    remote,
+                    RemoteOperation::Push,
+                    Some(branch),
+                    force,
+                    Some(idempotency_token),
+                    login_origin,
+                )
+            } else {
+                transfer_authorization(
+                    remote,
+                    RemoteOperation::Push,
+                    Some(branch),
+                    force,
+                    Some(idempotency_token),
+                    |_| Err("interactive login is unavailable during a push retry".into()),
+                )
+            }
+        };
+        let authorization = authorization_result.map_err(wrap_push_authorization_error)?;
+        let Some(capability) = authorization.direct_push.as_ref() else {
+            restore_canonical_url(graph, remote);
+            return Err(Box::new(PushGraphTransferError::Protocol(
+                "GenHub push capability did not include a direct GCS session".to_string(),
+            )));
+        };
+        let response = authorization
+            .capability_response
+            .clone()
+            .ok_or_else(|| "GenHub push capability response was missing".to_string())?;
+        if let Some(expected_session_identity) = expected_session_identity.as_ref() {
+            expected_session_identity.validate_session_identity(&response)?;
+        }
+        let expected_transfer_id = expected_transfer_id.unwrap_or(
+            authorization
+                .push_lease
+                .ok_or_else(|| "GenHub push capability did not include a lease".to_string())?
+                .transfer_id,
+        );
+        let renewal = push_capability_renewal(
+            remote,
+            branch,
+            force,
+            idempotency_token,
+            expected_transfer_id,
+            response,
+        )?;
+        if expected_session_identity.is_none() {
+            expected_session_identity = Some(renewal.clone());
+        }
+        if capability.session_id != idempotency_token {
+            restore_canonical_url(graph, remote);
+            return Err(Box::new(PushGraphTransferError::Protocol(
+                "GenHub returned a direct-push session that does not match the idempotency token"
+                    .to_string(),
+            )));
+        }
+        let transfer_result = push_graph_through_direct_session(DirectGraphPushRequest {
+            graph,
+            remote,
+            branch,
+            force,
+            destination_hash,
+            renewal: &renewal,
+            attempt: attempt + 1,
+            progress,
+        });
+        match transfer_result {
+            Ok(()) => {
+                restore_canonical_url(graph, remote);
+                return Ok(renewal);
+            }
+            Err(error) if attempt == 0 && error.is_authorization_error() => {
+                restore_canonical_url(graph, remote);
+                last_error = Some(error);
+            }
+            Err(error) if error.is_stale_session() => {
+                restore_canonical_url(graph, remote);
+                if matches!(
+                    &error,
+                    PushGraphTransferError::Client(RemoteClientError::StaleGraphSession)
+                ) {
+                    return Err(Box::new(PushGraphTransferError::StaleSessionConfirmed));
+                }
+                let confirmation = {
+                    let _heartbeat =
+                        progress.heartbeat("confirming the stale graph session with GenHub");
+                    renewal.confirm_stale_session()
+                };
+                return match confirmation {
+                    Ok(true) => Err(Box::new(PushGraphTransferError::StaleSessionConfirmed)),
+                    Ok(false) => Err(Box::new(error)),
+                    Err(confirmation) => {
+                        Err(Box::new(PushGraphTransferError::StaleSessionCheckFailed {
+                            primary: Box::new(error),
+                            confirmation: Box::new(confirmation),
+                        }))
+                    }
+                };
+            }
+            Err(error) => {
+                restore_canonical_url(graph, remote);
+                if error.is_non_fast_forward()
+                    && let Err(abort_error) = {
+                        let _heartbeat =
+                            progress.heartbeat("releasing the rejected GenHub push lease");
+                        renewal.abort()
+                    }
+                {
+                    return Err(Box::new(PushGraphTransferError::Abort {
+                        primary: Box::new(error),
+                        abort: Box::new(abort_error),
+                    }));
+                }
+                return Err(Box::new(error));
+            }
+        }
+    }
+    restore_canonical_url(graph, remote);
+    Err(Box::new(
+        last_error.expect("should retain authorization error"),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
-    use reqwest::StatusCode;
+    use gen_http::StatusCode;
     use rusqlite::{
         Error as SqlError,
         blockcachevfs::{StorageFailure, StorageFailureCause, StorageFailurePhase},
@@ -490,7 +573,7 @@ mod tests {
             SqlError::InvalidQuery,
         );
         let close = Err(super::PushGraphTransferError::database(
-            "closing direct storage session",
+            "closing direct GCS session",
             SqlError::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
                 Some("signed-url=secret access_token=secret".to_string()),
@@ -511,7 +594,7 @@ mod tests {
             }
         ));
         assert_eq!(cleanup, &cleanup_context);
-        assert!(cleanup.contains("closing direct storage session"));
+        assert!(cleanup.contains("closing direct GCS session"));
         assert!(cleanup_context.contains("SQLite code"));
         assert!(!cleanup_context.contains("secret"));
         assert!(!error.to_string().contains("access_token"));
@@ -562,7 +645,7 @@ mod tests {
             abort: Box::new(PushGraphTransferError::Client(
                 crate::commands::remote::client::RemoteClientError::Http {
                     status: StatusCode::SERVICE_UNAVAILABLE,
-                    message: "direct push lease abort failed".to_string(),
+                    message: "direct GCS push lease abort failed".to_string(),
                 },
             )),
         };
