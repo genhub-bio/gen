@@ -10,10 +10,14 @@
 use std::{error::Error, path::PathBuf, sync::Mutex};
 
 use gen_core::{HashId, Workspace, errors::ConnectionError};
-use gen_models::{block_group::BlockGroup, db::GraphConnection, history::dolt::active_branch};
+use gen_models::{
+    block_group::BlockGroup,
+    db::{GraphConnection, GraphVfsAnchor},
+    history::dolt::active_branch,
+};
 
 use crate::{
-    get_connection_for_branch,
+    get_connection_for_branch, get_workspace_graph_connection_for_branch,
     views::{
         gen_graph_widget::PathSequenceSource,
         junction_projection::{ProjectedGraph, project_junctions, project_seed},
@@ -27,6 +31,7 @@ pub(super) struct ViewerConnection {
     db_path: PathBuf,
     branch: Option<String>,
     workspace: Option<Workspace>,
+    _graph_anchor: Option<GraphVfsAnchor>,
 }
 
 impl ViewerConnection {
@@ -35,6 +40,7 @@ impl ViewerConnection {
             db_path,
             branch: None,
             workspace: None,
+            _graph_anchor: None,
         }
     }
 
@@ -47,6 +53,11 @@ impl ViewerConnection {
     }
 
     pub(super) fn open(&self) -> Result<GraphConnection, ConnectionError> {
+        if let Some(workspace) = &self.workspace
+            && workspace.has_graph_db_path_override()
+        {
+            return get_workspace_graph_connection_for_branch(workspace, self.branch.as_deref());
+        }
         get_connection_for_branch(&self.db_path, self.branch.as_deref())
     }
 }
@@ -76,6 +87,7 @@ impl GraphDatabase {
                 db_path,
                 branch,
                 workspace: Some(workspace),
+                _graph_anchor: None,
             },
         }
     }
@@ -94,6 +106,12 @@ impl GraphDatabase {
             Some(active_branch(conn)?),
             workspace.clone(),
         ))
+    }
+
+    /// Keeps a registered graph VFS alive for lazy and cloned viewer connections.
+    pub fn with_graph_anchor(mut self, graph_anchor: Option<GraphVfsAnchor>) -> Self {
+        self.viewer_connection._graph_anchor = graph_anchor;
+        self
     }
 
     pub fn workspace(&self) -> &Workspace {
@@ -172,4 +190,89 @@ pub(crate) fn load_block_group_graph(
         graph: project_seed(&seed_block_group_graph(conn, block_group_id)),
         source: EagerOrProjectedSource::Projected(Box::new(source)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        error::Error,
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex},
+    };
+
+    use gen_core::{HashId, Workspace};
+    use gen_models::db::GraphVfsAnchor;
+    use rusqlite::Connection;
+    use tempfile::tempdir;
+
+    use crate::views::graph_database::GraphDatabase;
+
+    fn write_marker(path: &Path, marker: &str) -> rusqlite::Result<()> {
+        let connection = Connection::open(path)?;
+        connection.execute("CREATE TABLE viewer_marker(value TEXT NOT NULL)", [])?;
+        connection.execute("INSERT INTO viewer_marker(value) VALUES (?1)", [marker])?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_graph_database_uses_workspace_override() -> Result<(), Box<dyn Error>> {
+        let directory = tempdir()?;
+        let local_path = directory.path().join("local.db");
+        let override_file_path = directory.path().join("registered-vfs.db");
+        write_marker(&local_path, "local path")?;
+        write_marker(&override_file_path, "workspace override")?;
+
+        #[cfg(unix)]
+        let override_path =
+            PathBuf::from(format!("file://{}?mode=rw", override_file_path.display()));
+        #[cfg(not(unix))]
+        let override_path = override_file_path;
+
+        let workspace = Workspace::new(directory.path()).with_graph_db_path_override(override_path);
+        let mut database = GraphDatabase::new(local_path, None, workspace);
+        let marker: String =
+            database
+                .connection()?
+                .query_row("SELECT value FROM viewer_marker", [], |row| row.get(0))?;
+
+        assert_eq!(marker, "workspace override");
+        Ok(())
+    }
+
+    fn new_graph_anchor() -> rusqlite::Result<GraphVfsAnchor> {
+        Ok(Arc::new(Mutex::new(Connection::open_in_memory()?)))
+    }
+
+    #[test]
+    fn test_lazy_viewer_clone_retains_vfs_anchor_until_sources_drop() -> Result<(), Box<dyn Error>>
+    {
+        let directory = tempdir()?;
+        let graph_anchor = new_graph_anchor()?;
+        let weak_anchor = Arc::downgrade(&graph_anchor);
+        let database = GraphDatabase::new(PathBuf::new(), None, Workspace::new(directory.path()))
+            .with_graph_anchor(Some(graph_anchor));
+        let cloned_database = database.clone();
+        let graph_source = cloned_database.graph_source(HashId::random_str(), false);
+        let sequence_source = cloned_database.sequence_source();
+
+        drop(database);
+        drop(cloned_database);
+        assert!(
+            weak_anchor.upgrade().is_some(),
+            "should retain the registered VFS while lazy viewer sources can reopen it"
+        );
+
+        drop(graph_source);
+        assert!(
+            weak_anchor.upgrade().is_some(),
+            "should retain the VFS until the remaining lazy source drops"
+        );
+
+        drop(sequence_source);
+        assert!(
+            weak_anchor.upgrade().is_none(),
+            "should release the VFS when every lazy source drops"
+        );
+        Ok(())
+    }
 }

@@ -137,6 +137,11 @@ class Asset:
         `path` continues to identify the archived copy inside `.gen`.
         """
     @property
+    def archive_needs_decode(self) -> builtins.bool:
+        r"""
+        Whether the archived bytes are BGZF encoded and must be decoded for logical content.
+        """
+    @property
     def path(self) -> pathlib.Path:
         r"""
         Where the stored copy is inside ``.gen``.
@@ -771,6 +776,7 @@ class Repository:
         create: builtins.bool = False,
         exist_ok: builtins.bool = False,
         start: str | HashId | Operation | None = None,
+        materialize_assets: builtins.bool = True,
     ) -> Branch:
         r"""
         Switch to a branch, optionally creating it first.
@@ -786,6 +792,8 @@ class Repository:
         start : str or HashId or Operation, optional
             With ``create``, the operation to start the new branch at. It cannot be combined with an
             existing branch.
+        materialize_assets : bool, default True
+            Restore asset files into the workspace when checking out the branch.
 
         Returns
         -------
@@ -1285,6 +1293,21 @@ class Repository:
         r"""
         Open the repository at ``path``, creating it if it does not exist.
         """
+    @staticmethod
+    def open_remote_graph(
+        repository_url: builtins.str,
+        path: builtins.str | os.PathLike | pathlib.Path,
+        branch: typing.Optional[builtins.str] = None,
+        committer: typing.Optional[builtins.str] = None,
+        email: typing.Optional[builtins.str] = None,
+    ) -> Repository:
+        r"""
+        Opens a GenHub graph directly through a scoped read capability, without cloning it.
+
+        `path` holds local Gen configuration and the credential-free name of the registered graph
+        VFS. The graph's bearer URL stays inside its connection owner for the lifetime of this
+        repository. This entry point is available to the browser-cloud build.
+        """
     def get_sequence_graph(self, id: HashId | str) -> SequenceGraph:
         r"""
         The sequence graph with a given id.
@@ -1487,7 +1510,11 @@ class Repository:
             If no remote is given or configured, or the push is rejected.
         """
     def pull(
-        self, remote: str | Remote | None = None, branch: str | Branch | None = None
+        self,
+        remote: str | Remote | None = None,
+        branch: str | Branch | None = None,
+        *,
+        include_assets: builtins.bool = True,
     ) -> None:
         r"""
         Fetch a branch from a remote and merge it into the local branch.
@@ -1501,6 +1528,9 @@ class Repository:
             Where to pull from. Defaults to the branch's remote, then the default remote.
         branch : str or Branch, optional
             The branch to pull. Defaults to the current branch.
+        include_assets : bool, default True
+            Download the referenced immutable assets. Set to ``False`` when a caller will use a
+            lazy or separately scoped storage path.
 
         Raises
         ------
@@ -1508,7 +1538,11 @@ class Repository:
             If no remote is given or configured, or the pull fails.
         """
     def fetch(
-        self, remote: str | Remote | None = None, branch: str | Branch | None = None
+        self,
+        remote: str | Remote | None = None,
+        branch: str | Branch | None = None,
+        *,
+        include_assets: builtins.bool = True,
     ) -> None:
         r"""
         Download a branch from a remote without changing the local branch.
@@ -1522,6 +1556,9 @@ class Repository:
             Where to fetch from. Defaults to the branch's remote, then the default remote.
         branch : str or Branch, optional
             The branch to fetch. Defaults to the current branch.
+        include_assets : bool, default True
+            Download the referenced immutable assets. Set to ``False`` when a caller will use a
+            lazy or separately scoped storage path.
 
         Raises
         ------

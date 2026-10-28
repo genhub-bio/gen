@@ -271,7 +271,16 @@ impl PyRepository {
     /// RuntimeError
     ///     If no remote is given or configured, or the pull fails.
     #[cfg(feature = "remote")]
-    #[pyo3(signature = (remote=None, branch=None))]
+    /// Pull the selected branch, optionally materializing its assets locally.
+    ///
+    /// The default downloads referenced asset files as part of the pull.
+    ///
+    /// Parameters
+    /// ----------
+    /// include_assets : bool, default True
+    ///     Download the referenced immutable assets. Set to ``False`` when a caller will use a
+    ///     lazy or separately scoped storage path.
+    #[pyo3(signature = (remote=None, branch=None, *, include_assets=true))]
     fn pull(
         &mut self,
         python: Python<'_>,
@@ -281,15 +290,17 @@ impl PyRepository {
         #[gen_stub(override_type(type_repr = "str | Branch | None", imports = ()))] branch: Option<
             &Bound<'_, PyAny>,
         >,
+        include_assets: bool,
     ) -> PyResult<()> {
         let remote = optional_remote_name(remote)?;
         let branch = optional_branch_name(branch)?;
         let workspace = self.context.workspace().clone();
         let result = python.detach(|| {
-            r#gen::commands::remote::operations::execute_pull(
+            r#gen::commands::remote::operations::execute_pull_with_assets(
                 &workspace,
                 remote.as_deref(),
                 branch.as_deref(),
+                include_assets,
             )
             .map_err(|error| error.to_string())
         });
@@ -313,7 +324,16 @@ impl PyRepository {
     /// RuntimeError
     ///     If no remote is given or configured, or the fetch fails.
     #[cfg(feature = "remote")]
-    #[pyo3(signature = (remote=None, branch=None))]
+    /// Fetch the selected branch without changing the checkout.
+    ///
+    /// The default downloads referenced asset files as part of the fetch.
+    ///
+    /// Parameters
+    /// ----------
+    /// include_assets : bool, default True
+    ///     Download the referenced immutable assets. Set to ``False`` when a caller will use a
+    ///     lazy or separately scoped storage path.
+    #[pyo3(signature = (remote=None, branch=None, *, include_assets=true))]
     fn fetch(
         &mut self,
         python: Python<'_>,
@@ -323,15 +343,17 @@ impl PyRepository {
         #[gen_stub(override_type(type_repr = "str | Branch | None", imports = ()))] branch: Option<
             &Bound<'_, PyAny>,
         >,
+        include_assets: bool,
     ) -> PyResult<()> {
         let remote = optional_remote_name(remote)?;
         let branch = optional_branch_name(branch)?;
         let workspace = self.context.workspace().clone();
         let result = python.detach(|| {
-            r#gen::commands::remote::operations::execute_fetch(
+            r#gen::commands::remote::operations::execute_fetch_with_assets(
                 &workspace,
                 remote.as_deref(),
                 branch.as_deref(),
+                include_assets,
             )
             .map_err(|error| error.to_string())
         });

@@ -333,7 +333,9 @@ fn database_for_sequence_graph(sg: &PySequenceGraph) -> PyResult<GraphDatabase> 
         )
     })?;
     let graph_conn = context.graph().conn();
-    GraphDatabase::for_connection(graph_conn, context.workspace()).map_err(runtime_error)
+    GraphDatabase::for_connection(graph_conn, context.workspace())
+        .map(|database| database.with_graph_anchor(context.graph_anchor()))
+        .map_err(runtime_error)
 }
 
 /// Build a lazily-loaded `GraphPage` for a `PySequenceGraph` - see `GraphPage::new`.
