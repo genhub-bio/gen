@@ -130,6 +130,13 @@ class Asset:
         The file's original name, or ``None`` if it is not known.
         """
     @property
+    def logical_path(self) -> typing.Optional[builtins.str]:
+        r"""
+        Repository-relative path used for this asset in the materialized workspace, including
+        parent directories. Unlike `name`, it identifies the checked-out file in the workspace;
+        `path` continues to identify the archived copy inside `.gen`.
+        """
+    @property
     def path(self) -> pathlib.Path:
         r"""
         Where the stored copy is inside ``.gen``.

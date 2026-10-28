@@ -409,7 +409,15 @@ impl PyAsset {
         self.asset.name.clone()
     }
 
-    /// Where the stored copy is inside ``.gen``.
+    /// Repository-relative path used for this asset in the materialized workspace, including
+    /// parent directories. Unlike `name`, it identifies the checked-out file in the
+    /// workspace; `path` continues to identify the archived copy inside `.gen`.
+    #[getter]
+    fn logical_path(&self) -> Option<&str> {
+        self.asset.logical_path.as_deref()
+    }
+
+    /// Where the stored copy is inside .gen.
     ///
     /// The file name is a hash and the contents may be compressed, so use `save_as` for a copy you
     /// can read and share, and treat this copy as read-only.
