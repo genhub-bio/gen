@@ -98,7 +98,7 @@ function render({ model, el }) {
       let previousUrl = objectUrl;
       image.src = nextUrl, objectUrl = nextUrl, pendingObjectUrl = null;
       let scale = Math.max(1, model.get("scale") || 1);
-      image.style.width = `${decodedImage.naturalWidth / scale}px`, image.style.height = `${decodedImage.naturalHeight / scale}px`, resetPanPreview?.(), previousUrl && URL.revokeObjectURL(previousUrl);
+      image.style.width = `${decodedImage.naturalWidth / scale}px`, image.style.height = frozen ? "auto" : `${decodedImage.naturalHeight / scale}px`, resetPanPreview?.(), previousUrl && URL.revokeObjectURL(previousUrl);
     }).catch(() => {
       revision === imageRevision && (pendingObjectUrl = null), URL.revokeObjectURL(nextUrl);
     });
@@ -221,7 +221,7 @@ function render({ model, el }) {
   let onPngChange = () => updateImage();
   model.on("change:viewport_png", onPngChange);
   function doFreeze() {
-    frozen = !0, resizeObserver?.disconnect(), btnContainer.style.display = "none", scrollLeftBtn.style.display = "none", scrollRightBtn.style.display = "none", pageIndicator.style.display = "none", image.style.cursor = "default", model.send({ type: "freeze" });
+    frozen = !0, resizeObserver?.disconnect(), wrapper.style.maxWidth = "100%", image.style.maxWidth = "100%", image.style.height = "auto", btnContainer.style.display = "none", scrollLeftBtn.style.display = "none", scrollRightBtn.style.display = "none", pageIndicator.style.display = "none", image.style.cursor = "default", model.send({ type: "freeze" });
   }
   let onCustomMessage = (msg) => {
     msg.type === "freeze" && doFreeze(), msg.type === "pan_done" && (interaction.finishPan(), pendingObjectUrl || interaction.resetPreview());

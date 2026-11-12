@@ -105,7 +105,7 @@ function render({ model, el }: RenderContext): { destroy(): void } {
       // A scaled PNG has `scale` image pixels per CSS pixel; show it at its logical size.
       const scale = Math.max(1, model.get("scale") || 1);
       image.style.width = `${decodedImage.naturalWidth / scale}px`;
-      image.style.height = `${decodedImage.naturalHeight / scale}px`;
+      image.style.height = frozen ? "auto" : `${decodedImage.naturalHeight / scale}px`;
       resetPanPreview?.();
       if (previousUrl) URL.revokeObjectURL(previousUrl);
     }).catch(() => {
@@ -289,6 +289,9 @@ function render({ model, el }: RenderContext): { destroy(): void } {
   function doFreeze(): void {
     frozen = true;
     resizeObserver?.disconnect();
+    wrapper.style.maxWidth = "100%";
+    image.style.maxWidth = "100%";
+    image.style.height = "auto";
     btnContainer.style.display = "none";
     scrollLeftBtn.style.display = "none";
     scrollRightBtn.style.display = "none";

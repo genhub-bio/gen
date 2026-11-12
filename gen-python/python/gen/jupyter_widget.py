@@ -346,13 +346,13 @@ class GraphWidget(anywidget.AnyWidget):
             if self._display_handle is not None and data_url:
                 # The frozen image keeps its logical size, however many pixels draw it.
                 width = self.cell_width * self.cols // self.scale
-                height = self.cell_height * self.rows // self.scale
-                size = f";width:{width}px;height:{height}px"
+                size = f";width:{width}px"
                 self._display_handle.update(
                     {
                         "text/html": (
                             f'<img src="{data_url}" '
-                            f'style="display:block;font-family:monospace{size}" />'
+                            f'style="display:block;font-family:monospace{size};'
+                            'max-width:100%;height:auto" />'
                         ),
                         "text/plain": _FREEZE_TEXT_HINT + ascii_repr,
                     },
