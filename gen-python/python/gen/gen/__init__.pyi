@@ -940,6 +940,8 @@ class Repository:
         index: typing.Optional[builtins.str] = None,
         name: typing.Optional[builtins.str] = None,
         message: typing.Optional[builtins.str] = None,
+        *,
+        sample: str | Sample | None = None,
     ) -> typing.Optional[HashId]:
         r"""
         Record a GFF3, BED or GenBank annotation file in the repository.
@@ -962,6 +964,8 @@ class Repository:
             Name for the annotation track, used by plots and `Annotation.track`.
         message : str, optional
             Message for the recorded operation.
+        sample : str or Sample, optional
+            Sample whose paths define the annotation coordinates.
 
         Returns
         -------

@@ -1746,7 +1746,7 @@ mod tests {
                 },
             ],
         );
-        Path::create(conn, "chr2", &block_group.id, &[edge0.id, edge1.id], false)
+        Path::create(conn, "chr2", &block_group.id, &[edge0.id, edge1.id])
             .expect("should create current path");
         block_group.id
     }
