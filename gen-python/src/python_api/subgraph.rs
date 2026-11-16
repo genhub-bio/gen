@@ -137,7 +137,7 @@ fn create_subgraph_between(
                 .chain(internal.iter().map(|edge| edge.id))
                 .chain(core::iter::once(end_edge.edge.id))
                 .collect::<Vec<_>>();
-            Path::create(conn, &current_path.name, child_id, &edge_ids, false)?;
+            Path::create(conn, &current_path.name, child_id, &edge_ids)?;
         }
     }
     Ok(())
