@@ -964,7 +964,10 @@ mod tests {
 
     use gen_annotations::projection::AnnotationSegment;
     use gen_core::{HashId, Strand, range::Range, region::Region};
-    use gen_models::{annotation_file_source::AnnotationFileSource, annotations::{AnnotationFileAddOptions, AnnotationFileChecksumOverrides}};
+    use gen_models::{
+        annotation_file_source::AnnotationFileSource,
+        annotations::{AnnotationFileAddOptions, AnnotationFileChecksumOverrides},
+    };
     use gen_tui::{highlight_style::PathStyle, layout::VisualDetail};
     use ratatui::{
         buffer::Buffer,
@@ -1375,7 +1378,10 @@ mod tests {
         let full_span = span_for_match(&fixture, &selected_name_match);
         assert_eq!(full_span.segments.len(), 1);
         assert_eq!(
-            (full_span.segments[0].start, full_span.segments[0].end),
+            (
+                full_span.segments[0].range.start,
+                full_span.segments[0].range.end
+            ),
             (4, 20)
         );
         assert_eq!(

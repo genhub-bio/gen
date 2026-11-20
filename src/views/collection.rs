@@ -1051,6 +1051,8 @@ mod tests {
 
     fn annotation_file_entry(name: &str) -> AnnotationFileEntry {
         AnnotationFileEntry {
+            id: HashId::convert_str(&format!("attachment-{name}")),
+            source: None,
             file_addition: AnnotationAssetEntry {
                 id: HashId::convert_str(name),
                 asset_uri: name.to_string(),
@@ -1069,15 +1071,13 @@ mod tests {
         let first = annotation_file_entry("first.gff");
         let second = annotation_file_entry("second.gff");
         let mut state = CollectionExplorerState::new();
-        state.active_annotation_files.insert(first.file_addition.id);
-        state
-            .active_annotation_files
-            .insert(second.file_addition.id);
+        state.active_annotation_files.insert(first.id);
+        state.active_annotation_files.insert(second.id);
 
         state.retain_annotation_files(std::slice::from_ref(&second));
 
-        assert!(!state.is_annotation_file_active(&first.file_addition.id));
-        assert!(state.is_annotation_file_active(&second.file_addition.id));
+        assert!(!state.is_annotation_file_active(&first.id));
+        assert!(state.is_annotation_file_active(&second.id));
     }
 
     #[test]
