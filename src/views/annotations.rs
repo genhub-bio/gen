@@ -948,18 +948,18 @@ mod tests {
     use gen_models::{
         ForeignKeyCache,
         annotation_file_source::AnnotationFileSource,
-        block_group_edge::{BlockGroupEdge, BlockGroupEdgeData},
-        edge::Edge,
-        path::Path,
         annotations::{
-            Annotation, AnnotationExtra, AnnotationFileAddOptions, AnnotationFileChecksumOverrides, GenBankExtra, GffExtra,
-            add_annotation, add_annotation_file,
+            Annotation, AnnotationExtra, AnnotationFileAddOptions, AnnotationFileChecksumOverrides,
+            GenBankExtra, GffExtra, add_annotation, add_annotation_file,
         },
         block_group::BlockGroup,
+        block_group_edge::{BlockGroupEdge, BlockGroupEdgeData},
         db::GraphConnection,
+        edge::Edge,
         file_types::FileTypes,
         history::{HistoryStore, dolt::DoltHistoryStore},
         operations::commit_operation_summary,
+        path::Path,
         port_crawl::PortCrawler,
         sample::Sample,
     };
@@ -1132,7 +1132,7 @@ mod tests {
                         .annotations
                         .iter()
                         .flat_map(|annotation| &annotation.segments)
-                        .any(|segment| (segment.start, segment.end) == expected),
+                        .any(|segment| (segment.range.start, segment.range.end) == expected),
                     "{format} should use the {source} sample's path"
                 );
                 let unrelated = load_annotation_file_track(&AnnotationFileTrackRequest {
