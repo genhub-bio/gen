@@ -123,6 +123,16 @@ fn path_for_update(
     Ok(path)
 }
 
+/// Whether ALT repeats the first base of REF, the padding base VCF puts in front of insertions and
+/// deletions. A complex substitution such as `C` to `GA` has no such base, so all of it applies.
+fn shares_first_base(reference: &str, alternate: &str) -> bool {
+    reference
+        .bytes()
+        .zip(alternate.bytes())
+        .next()
+        .is_some_and(|(reference, alternate)| reference.eq_ignore_ascii_case(&alternate))
+}
+
 /// Identify incomplete, conflicting, or unsupported calls that prevent path inference.
 fn ambiguous_call(alleles: &[Option<usize>], alternates: &[&str], cnv: &Regex) -> bool {
     let Some(Some(allele)) = alleles.first() else {
@@ -840,7 +850,10 @@ pub fn update_with_vcf_options(
                         }
                         // If the alt sequence is a deletion or insertion, we want to remove the base in common in the VCF spec.
                         // So if VCF says ATC -> A or A -> ATTC, we don't want to include the `A` in the alt_seq.
-                        if !alt_seq.is_empty() && alt_seq != "*" && alt_seq.len() != ref_seq.len() {
+                        if alt_seq != "*"
+                            && alt_seq.len() != ref_seq.len()
+                            && shares_first_base(ref_seq, &alt_seq)
+                        {
                             if is_cnv {
                                 // move past the common regions
                                 // ref_start += ref_seq.len() as i64;
@@ -983,9 +996,9 @@ pub fn update_with_vcf_options(
                                             continue;
                                         }
                                     }
-                                    if !alt_seq.is_empty()
-                                        && alt_seq != "*"
+                                    if alt_seq != "*"
                                         && alt_seq.len() != ref_seq.len()
+                                        && shares_first_base(ref_seq, &alt_seq)
                                     {
                                         if is_cnv {
                                             // ref_start += ref_seq.len() as i64;
@@ -1622,6 +1635,24 @@ mod tests {
         assert_sample_path(records, "", "CTCGATCGATCGATCGATCGGGAACACACAGAGAT");
         assert_sample_path(records, "1/1", "CTCGATCGATCGATCGATCGGGAACACACAGAGAT");
         assert_sample_path(records, "0/1", "");
+    }
+
+    #[test]
+    fn test_vcf_alleles_are_trimmed_only_when_they_share_their_first_base() {
+        let cases = [
+            ("11\t.\tC\tGA", "ATCGATCGATGAGATCGATCGGGAACACACAGAGA"),
+            ("10\t.\tT\tAC", "ATCGATCGAACCGATCGATCGGGAACACACAGAGA"),
+            ("10\t.\tTC\tA", "ATCGATCGAAGATCGATCGGGAACACACAGAGA"),
+            ("10\t.\tTC\tTGA", "ATCGATCGATGAGATCGATCGGGAACACACAGAGA"),
+            ("10\t.\tT\tTG", "ATCGATCGATGCGATCGATCGGGAACACACAGAGA"),
+            ("10\t.\tT\ttG", "ATCGATCGATGCGATCGATCGGGAACACACAGAGA"),
+            ("10\t.\tTC\tT", "ATCGATCGATGATCGATCGGGAACACACAGAGA"),
+        ];
+        for (change, expected) in cases {
+            let record = format!("m123\t{change}\t.\t.\t.\tGT\t1/1\n");
+            assert_sample_path(&record, "", expected);
+            assert_sample_path(&record, "1/1", expected);
+        }
     }
 
     #[test]
