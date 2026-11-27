@@ -220,8 +220,13 @@ fn record_sample_path(
     let mut edits = changes.iter().collect::<Vec<_>>();
     edits.sort_by_key(|change| (change.region.start, change.region.end, change.block.node_id));
     edits.dedup_by_key(|change| (change.region.start, change.region.end, change.block.node_id));
+    // An insertion consumes no parent bases, so one change to the following bases may share its
+    // start. Sorting by end puts the insertion first.
     if edits.windows(2).any(|pair| {
-        pair[1].region.start < pair[0].region.end || pair[1].region.start == pair[0].region.start
+        let (first, second) = (&pair[0].region, &pair[1].region);
+        second.start < first.end
+            || (second.start == first.start
+                && (first.start < first.end || second.start == second.end))
     }) {
         return Err(VcfError::PathInference(
             "edits overlap or share a start coordinate".to_string(),
@@ -2697,8 +2702,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_vcf_insertion_and_adjacent_snp_stay_reachable_after_pruning() {
+    /// Imports records for one sample into `simple.fa` and returns every sequence of its graph.
+    fn adjacent_variant_sequences(records: &str) -> HashSet<String> {
         let context = setup_gen();
         let conn = context.graph().conn();
         let fasta_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/simple.fa");
@@ -2710,33 +2715,156 @@ mod tests {
             None,
             None,
         )
-        .unwrap();
-        let directory = tempfile::tempdir().unwrap();
+        .expect("should import reference");
+        let directory = tempfile::tempdir().expect("should create temporary directory");
         let vcf_path = directory.path().join("adjacent.vcf");
-        std::fs::write(&vcf_path, "##fileformat=VCFv4.3\n##contig=<ID=m123,length=34>\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample\nm123\t10\t.\tT\tTG\t.\t.\t.\tGT\t1/1\nm123\t11\t.\tC\tA\t.\t.\t.\tGT\t1/1\n").unwrap();
+        std::fs::write(&vcf_path, format!(
+            "##fileformat=VCFv4.3\n##contig=<ID=m123,length=34>\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample\n{records}"
+        ))
+        .expect("should write VCF");
         update_with_vcf_options(
             &context,
             &vcf_path.to_string_lossy().into_owned(),
             "test",
             VcfUpdateOptions {
-                fixed_genotype: "1/1".to_string(),
-                fixed_sample: Some("sample".to_string()),
                 parent_samples: vec![Sample::DEFAULT_NAME.to_string()],
                 ..VcfUpdateOptions::default()
             },
         )
-        .unwrap();
-
-        // Both variants leave the same junction with the same `created_on`; pruning must not drop
-        // the SNP's edge, or the sequence after it becomes unreachable.
+        .expect("should apply the records");
         let block_group = get_sample_bg(conn, "test", "sample");
-        let sequences =
-            BlockGroup::get_all_sequences(conn, context.workspace(), &block_group.id, true)
-                .unwrap();
-        assert!(
-            sequences.contains("ATCGATCGATGAGATCGATCGGGAACACACAGAGA"),
-            "{sequences:?}"
-        );
+        BlockGroup::get_all_sequences(conn, context.workspace(), &block_group.id, true)
+            .expect("should list sample sequences")
+    }
+
+    /// An insertion followed by a change to the next base, with every sequence the sample's graph
+    /// should spell. The graph does not track phase, so heterozygous calls also combine the edits.
+    #[test]
+    fn test_vcf_insertion_and_adjacent_variant_spell_exactly_the_called_sequences() {
+        let reference = "ATCGATCGATCGATCGATCGGGAACACACAGAGA";
+        let insertion = "ATCGATCGATGCGATCGATCGGGAACACACAGAGA";
+        let substitution = "ATCGATCGATAGATCGATCGGGAACACACAGAGA";
+        let insertion_substitution = "ATCGATCGATGAGATCGATCGGGAACACACAGAGA";
+        let deletion = "ATCGATCGATGATCGATCGGGAACACACAGAGA";
+        let insertion_deletion = "ATCGATCGATGGATCGATCGGGAACACACAGAGA";
+        let all_substitutions = [reference, insertion, substitution, insertion_substitution];
+        let all_deletions = [reference, insertion, deletion, insertion_deletion];
+        let substitution_record = "11\t.\tC\tA";
+        let deletion_record = "10\t.\tTC\tT";
+        let cases: [(&str, &str, &str, &[&str]); 10] = [
+            ("1/1", substitution_record, "1/1", &[insertion_substitution]),
+            (
+                "1|1",
+                substitution_record,
+                "0|1",
+                &[insertion, insertion_substitution],
+            ),
+            (
+                "1|0",
+                substitution_record,
+                "1|1",
+                &[substitution, insertion_substitution],
+            ),
+            (
+                "1|0",
+                substitution_record,
+                "0|1",
+                &[insertion, substitution, insertion_substitution],
+            ),
+            ("1|0", substitution_record, "1|0", &all_substitutions),
+            ("0|1", substitution_record, "0|1", &all_substitutions),
+            ("0/1", substitution_record, "0/1", &all_substitutions),
+            ("1/1", deletion_record, "1/1", &[insertion_deletion]),
+            ("1|0", deletion_record, "1|0", &all_deletions),
+            ("0|1", deletion_record, "0|1", &all_deletions),
+        ];
+        for (insertion_genotype, second_record, second_genotype, expected) in cases {
+            let records = format!(
+                "m123\t10\t.\tT\tTG\t.\t.\t.\tGT\t{insertion_genotype}\nm123\t{second_record}\t.\t.\t.\tGT\t{second_genotype}\n"
+            );
+            assert_eq!(
+                adjacent_variant_sequences(&records),
+                expected.iter().map(ToString::to_string).collect(),
+                "records: {records}"
+            );
+        }
+    }
+
+    /// A later import in reference coordinates can describe the same site again, replacing an
+    /// earlier insertion. Its edge looks like a substitution beside that insertion, so only its age
+    /// shows that it wins, which samples copying these edges must keep.
+    #[test]
+    fn test_vcf_later_replacement_of_an_insertion_wins_in_descendant_samples() {
+        let context = setup_gen();
+        let conn = context.graph().conn();
+        let fasta_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/simple.fa");
+        import_fasta(
+            &context,
+            &fasta_path.to_string_lossy().into_owned(),
+            "test",
+            Sample::DEFAULT_NAME,
+            None,
+            None,
+        )
+        .expect("should import reference");
+        let directory = tempfile::tempdir().expect("should create temporary directory");
+        let updates = [
+            (
+                Sample::DEFAULT_NAME,
+                "parent",
+                "10\t.\tT\tTG",
+                "ATCGATCGATGCGATCGATCGGGAACACACAGAGA",
+            ),
+            (
+                Sample::DEFAULT_NAME,
+                "parent",
+                "11\t.\tCG\tTT",
+                "ATCGATCGATTTATCGATCGGGAACACACAGAGA",
+            ),
+            (
+                "parent",
+                "child",
+                "31\t.\tG\tT",
+                "ATCGATCGATTTATCGATCGGGAACACACATAGA",
+            ),
+        ];
+        for (update, (parent, sample, change, expected)) in updates.into_iter().enumerate() {
+            let vcf_path = directory.path().join(format!("{update}.vcf"));
+            std::fs::write(&vcf_path, format!(
+                "##fileformat=VCFv4.3\n##contig=<ID=m123,length=34>\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample}\nm123\t{change}\t.\t.\t.\tGT\t1/1\n"
+            ))
+            .expect("should write VCF");
+            update_with_vcf_options(
+                &context,
+                &vcf_path.to_string_lossy().into_owned(),
+                "test",
+                VcfUpdateOptions {
+                    parent_samples: vec![parent.to_string()],
+                    ..VcfUpdateOptions::default()
+                },
+            )
+            .expect("should apply the change");
+            let block_group = get_sample_bg(conn, "test", sample);
+            assert_eq!(
+                BlockGroup::get_all_sequences(conn, context.workspace(), &block_group.id, true)
+                    .expect("should list sample sequences"),
+                HashSet::from([expected.to_string()]),
+                "update {update} of sample {sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_vcf_path_applies_an_insertion_before_the_substitution_after_it() {
+        for (substitution, expected) in [
+            ("11\t.\tC\tA", "ATCGATCGATGAGATCGATCGGGAACACACAGAGA"),
+            ("11\t.\tCG\tAA", "ATCGATCGATGAAATCGATCGGGAACACACAGAGA"),
+        ] {
+            let records = format!(
+                "m123\t10\t.\tT\tTG\t.\t.\t.\tGT\t1/1\nm123\t{substitution}\t.\t.\t.\tGT\t1/1\n"
+            );
+            assert_sample_path(&records, "", expected);
+        }
     }
 
     #[test]

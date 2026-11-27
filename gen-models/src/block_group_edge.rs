@@ -133,8 +133,8 @@ impl BlockGroupEdge {
 
     /// Inserts block group edges that all share one `created_on`.
     ///
-    /// Pruning keeps every edge tied for the newest `created_on` at a source, so edges of one edit
-    /// must share it however they are batched. Callers that write one edit in several calls, such
+    /// Pruning applies edges tied for the newest `created_on` at a source together, so edges of one
+    /// edit must share it however they are batched. Callers that write one edit in several calls, such
     /// as a VCF import applied in chunks, pass the same value to each call.
     pub fn bulk_create_at(
         conn: &GraphConnection,
