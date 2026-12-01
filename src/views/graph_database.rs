@@ -6,14 +6,21 @@
 //! to open a connection instead (the file, the branch the viewed graph lives on, and the
 //! workspace). The controller and lazy sources carry copies of that connection context and
 //! each open their own connection on first use.
+//!
+//! A browser repository opened directly from cloud storage names its graph with a VFS URI on
+//! the workspace. Its copies also hold the [`GraphVfsAnchor`] that keeps that VFS registered.
 
 use std::{error::Error, path::PathBuf, sync::Mutex};
 
 use gen_core::{HashId, Workspace, errors::ConnectionError};
-use gen_models::{block_group::BlockGroup, db::GraphConnection, history::dolt::active_branch};
+use gen_models::{
+    block_group::BlockGroup,
+    db::{GraphConnection, GraphVfsAnchor},
+    history::dolt::active_branch,
+};
 
 use crate::{
-    get_connection_for_branch,
+    get_connection_for_branch, get_workspace_graph_connection_for_branch,
     views::{
         gen_graph_widget::PathSequenceSource,
         junction_projection::{ProjectedGraph, project_junctions, project_seed},
@@ -27,6 +34,8 @@ pub(super) struct ViewerConnection {
     db_path: PathBuf,
     branch: Option<String>,
     workspace: Option<Workspace>,
+    /// Kept so the graph stays reachable after the repository that registered its VFS is dropped.
+    graph_anchor: Option<GraphVfsAnchor>,
 }
 
 impl ViewerConnection {
@@ -35,6 +44,7 @@ impl ViewerConnection {
             db_path,
             branch: None,
             workspace: None,
+            graph_anchor: None,
         }
     }
 
@@ -47,7 +57,13 @@ impl ViewerConnection {
     }
 
     pub(super) fn open(&self) -> Result<GraphConnection, ConnectionError> {
-        get_connection_for_branch(&self.db_path, self.branch.as_deref())
+        // A VFS URI must be opened as one, without creating a database or running migrations.
+        match &self.workspace {
+            Some(workspace) if workspace.has_graph_db_path_override() => {
+                get_workspace_graph_connection_for_branch(workspace, self.branch.as_deref())
+            }
+            _ => get_connection_for_branch(&self.db_path, self.branch.as_deref()),
+        }
     }
 }
 
@@ -76,8 +92,15 @@ impl GraphDatabase {
                 db_path,
                 branch,
                 workspace: Some(workspace),
+                graph_anchor: None,
             },
         }
+    }
+
+    /// Hold the owner of the graph's VFS for as long as this handle or any source made from it.
+    pub fn with_graph_anchor(mut self, graph_anchor: Option<GraphVfsAnchor>) -> Self {
+        self.viewer_connection.graph_anchor = graph_anchor;
+        self
     }
 
     /// A handle on the database `conn` is open on, pinned to the branch it has checked out.
@@ -172,4 +195,63 @@ pub(crate) fn load_block_group_graph(
         graph: project_seed(&seed_block_group_graph(conn, block_group_id)),
         source: EagerOrProjectedSource::Projected(Box::new(source)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        path::PathBuf,
+        sync::{Arc, Mutex},
+    };
+
+    use gen_core::HashId;
+    use rusqlite::Connection;
+
+    use super::GraphDatabase;
+    use crate::test_helpers::setup_gen_on_disk;
+
+    #[test]
+    fn test_connection_opens_the_workspace_graph_override() {
+        let context = setup_gen_on_disk();
+        let graph_path = PathBuf::from(
+            context
+                .graph()
+                .conn()
+                .path()
+                .expect("should have a graph database path"),
+        );
+        let workspace = context
+            .workspace()
+            .clone()
+            .with_graph_db_path_override(&graph_path);
+        let unused_path = graph_path.with_file_name("missing.db");
+        let mut database = GraphDatabase::new(unused_path.clone(), None, workspace);
+
+        let connection = database
+            .connection()
+            .expect("should open the overriding graph");
+
+        assert_eq!(connection.path().map(PathBuf::from), Some(graph_path));
+        assert!(!unused_path.exists());
+    }
+
+    #[test]
+    fn test_sources_keep_the_graph_anchor_alive() {
+        let context = setup_gen_on_disk();
+        let anchor = Arc::new(Mutex::new(
+            Connection::open_in_memory().expect("should open an anchor connection"),
+        ));
+        let database = GraphDatabase::for_connection(context.graph().conn(), context.workspace())
+            .expect("should describe the graph database")
+            .with_graph_anchor(Some(Arc::clone(&anchor)));
+        let graph_source = database.graph_source(HashId::convert_str("group"), false);
+        let sequence_source = database.sequence_source();
+
+        drop(database);
+        assert_eq!(Arc::strong_count(&anchor), 3);
+
+        drop(graph_source);
+        drop(sequence_source);
+        assert_eq!(Arc::strong_count(&anchor), 1);
+    }
 }
