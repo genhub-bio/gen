@@ -113,8 +113,9 @@ A `SequenceGraph` exposes `name`, `id`, `sample`, `collection`, and `annotations
   `Sequence(name, sequence)` also represents named library
   parts; sequence values compare and hash by bases, and support containment, indexing, and unit-step
   slicing.
-- `graph.to_dict()` returns nodes and edges. `graph.to_networkx()` and `graph.to_rustworkx()`
-  provide interoperability with the popular NetworkX and rustworkx graph libraries.
+- `graph.to_dict()` maps each node to the connections leaving it, as dicts with `target`,
+  `source_strand` and `target_strand`. `graph.to_networkx()` and `graph.to_rustworkx()` provide
+  interoperability with the popular NetworkX and rustworkx graph libraries.
 
 `Position` identifies one base by its node, offset, and strand. `position + n` and `position - n`
 walk forward and backward through the graph along that strand. If a step crosses a junction and

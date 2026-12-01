@@ -36,6 +36,9 @@ widget. It uses the plot dimensions as its render canvas, then trims blank space
 as the last expression in a notebook cell without writing a file or requiring IPython as a
 Gen dependency. For a sample, the static image shows its first graph.
 
+To check connectivity from code instead of reading a picture, use `graph.to_dict()` (see
+`design.md`).
+
 ## Which widget you get
 
 Terminals, scripts, and agent REPLs get `TextGraphWidget` (no Jupyter needed). A live Jupyter

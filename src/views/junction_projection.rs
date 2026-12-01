@@ -172,8 +172,8 @@ pub(crate) fn project_seed(graph: &GenGraph) -> ProjectedGraph {
     seed
 }
 
-pub(crate) struct DisplayProjection {
-    pub(crate) graph: ProjectedGraph,
+pub struct DisplayProjection {
+    pub graph: ProjectedGraph,
     pub(crate) surviving_routes: GenGraph,
 }
 
@@ -230,7 +230,7 @@ fn is_junction(node: &GraphNode) -> bool {
 }
 
 /// Project Cartesian endpoint pairs and retain their original pruning dependencies.
-pub(crate) fn project_junctions(graph: &GenGraph) -> DisplayProjection {
+pub fn project_junctions(graph: &GenGraph) -> DisplayProjection {
     let component_by_node: HashMap<_, _> = kosaraju_scc(graph)
         .into_iter()
         .enumerate()

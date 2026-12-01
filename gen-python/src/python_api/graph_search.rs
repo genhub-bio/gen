@@ -9,7 +9,10 @@ use pyo3::{
 };
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
-use super::{block_group::PySequenceGraph, locus::GraphLocusExt as _, position::PyPosition};
+use super::{
+    block_group::PySequenceGraph, graph_node::node_label, locus::GraphLocusExt as _,
+    position::PyPosition,
+};
 
 /// An ordered span in graph space, independent of how nodes are split for display.
 ///
@@ -266,19 +269,18 @@ impl PyGraphLocus {
             .slices
             .iter()
             .map(|s| {
-                let h = format!("{}", s.block.node_id);
-                let hash8 = &h[..8.min(h.len())];
+                let label = node_label(s.block.node_id);
                 let block_len = (s.block.sequence_end - s.block.sequence_start) as usize;
                 let full_width = s.start == 0 && s.end == block_len;
                 if full_width {
                     format!(
                         "{}[{}:{}][:]",
-                        hash8, s.block.sequence_start, s.block.sequence_end
+                        label, s.block.sequence_start, s.block.sequence_end
                     )
                 } else {
                     format!(
                         "{}[{}:{}][{}:{}]",
-                        hash8, s.block.sequence_start, s.block.sequence_end, s.start, s.end
+                        label, s.block.sequence_start, s.block.sequence_end, s.start, s.end
                     )
                 }
             })

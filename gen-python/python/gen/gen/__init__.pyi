@@ -1320,16 +1320,29 @@ class SequenceGraph:
         """
     def to_dict(self) -> typing.Any:
         r"""
-        Return the graph as a dict with `nodes` (a list of `Node`) and `edges` (edge keys are
-        `(source, target)` node pairs mapped to lists of edge-weight dicts).
+        Return the graph as a dict that maps each `Node` to a list of the connections leaving it.
+        Each connection is a dict with:
+
+        - `target`: the `Node` it leads to.
+        - `source_strand` and `target_strand`: the strand, `"+"` or `"-"`, on which the connection
+          leaves the source and enters the target.
+
+        Every node is a key, and two nodes that connect in more than one way have one entry per way.
+        Only the routes sequences are read through are included, so connections replaced by later
+        edits are left out. Routes begin at `Node(start)` and finish at `Node(end)`, which has no
+        connections of its own.
         """
     def to_rustworkx(self) -> typing.Any:
         r"""
-        Return the graph as a `rustworkx.PyDiGraph`. Requires the optional `rustworkx` package.
+        Return the graph as a `rustworkx.PyDiGraph`, with each edge's data being a list of dicts
+        holding the `source_strand` and `target_strand` described in `to_dict()`. Requires the
+        optional `rustworkx` package.
         """
     def to_networkx(self) -> typing.Any:
         r"""
-        Return the graph as a `networkx.DiGraph`. Requires the optional `networkx` package.
+        Return the graph as a `networkx.DiGraph`, with each edge's `attr_dict` being a list of dicts
+        holding the `source_strand` and `target_strand` described in `to_dict()`. Requires the
+        optional `networkx` package.
         """
     def export_fasta(
         self, filename: builtins.str, all_sequences: builtins.bool = False

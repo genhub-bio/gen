@@ -134,7 +134,8 @@ supports omitted/negative/clipped bounds; explicit `slice(start, end)` requires 
 nonempty span. Empty slices raise `IndexError` and steps other than one fail. Reverse
 complement changes strand and reading order; use `reverse_complement()`, not `[::-1]`.
 
-A `Node` is a stretch of stored sequence: `.sequence` (its bases) and `.length`.
+A `Node` is a stretch of stored sequence: `.sequence` (its bases) and `.length`. It prints as
+the last 8 characters of its ID and the slice it holds, such as `Node(2a448b45[0:3])`.
 `Position.offset` is relative to its node, not a path coordinate. Use typed endpoints rather
 than reconstructing targets from offsets.
 
@@ -171,8 +172,32 @@ match more than once. Build an index for repeated large-graph searches.
 graph's paths, sorted by bases (`str(sequence)` is the bases; they also compare, hash and slice
 like that string). It is built in full, and combinatorial enumeration can be exponential. `node.sequence` reads a `Node`'s bases.
 Repository and graph handles cannot cross threads; open a repository in the worker and
-retrieve the graph by its typed id instead. NetworkX/rustworkx conversions need their
-optional packages and return `DiGraph`/`PyDiGraph`, respectively.
+retrieve the graph by its typed id instead.
+
+## Inspecting how nodes connect
+
+`graph.to_dict()` maps every `Node` to a list of the connections leaving it. Each connection is
+a dict with `target` (a `Node`), `source_strand` and `target_strand` (`"+"` or `"-"`, the strand
+on which it leaves the source and enters the target). Two nodes that connect in more than one way
+have one entry per way. Connections replaced by later edits are left out.
+
+```python
+adjacency = graph.to_dict()
+for node, connections in adjacency.items():
+    print(node, node.sequence, [connection["target"] for connection in connections])
+
+start = next(node for node in adjacency if str(node) == "start")
+first_nodes = [connection["target"] for connection in adjacency[start]]
+```
+
+Routes begin at `Node(start)` and finish at `Node(end)`. Both are keys with an empty
+`.sequence`, and `end` has no connections. `node.sequence` is always the forward strand, so
+reverse complement it where a route reads the node on `"-"`.
+
+`graph.to_networkx()` returns a `DiGraph` whose nodes are `Node` objects; each edge's `attr_dict`
+is a list of `{"source_strand", "target_strand"}` dicts. `graph.to_rustworkx()` returns a
+`PyDiGraph` with node data `{"key": Node}` and that list as edge data. Each needs its optional
+package.
 
 ## Annotations
 

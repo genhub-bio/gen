@@ -21,6 +21,7 @@ use r#gen::{
         annotation_files::load_annotation_file_entries,
         annotation_track::annotation_segments_from_graph_locus,
         annotations::{AnnotationFileTrackRequest, load_annotation_file_track},
+        junction_projection::{ProjectedEdge, ProjectedGraph, project_junctions},
     },
 };
 use gen_annotations::projection::annotation_segments;
@@ -61,6 +62,38 @@ use super::{
     translation::build_translation_params,
     utils::{block_group_err_to_pyerr, distinct_sequences, export_all_sequences_fasta},
 };
+
+/// The edge data `to_dict()`, `to_networkx()` and `to_rustworkx()` attach to a pair of nodes: the
+/// strands on which the two connect, without the stored records behind them. Routes on the same
+/// strands collapse into one entry. `to_dict()` names the `target` in each entry, since its entries
+/// are grouped by source alone.
+fn edge_connection_dicts<'py>(
+    py: Python<'py>,
+    routes: &[ProjectedEdge],
+    target: Option<&PyGraphNode>,
+) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    let mut seen = HashSet::new();
+    routes
+        .iter()
+        .map(ProjectedEdge::strands)
+        .filter(|strands| seen.insert(*strands))
+        .map(|(source_strand, target_strand)| {
+            let dict = PyDict::new(py);
+            if let Some(target) = target {
+                dict.set_item("target", target.clone())?;
+            }
+            dict.set_item("source_strand", source_strand.to_string())?;
+            dict.set_item("target_strand", target_strand.to_string())?;
+            Ok(dict)
+        })
+        .collect()
+}
+
+/// The graph `to_dict()`, `to_networkx()` and `to_rustworkx()` describe: the routes sequences are
+/// read through, joined directly between the nodes that hold sequence, as the viewer draws them.
+fn exported_graph(context: &DbContext, block_group_id: &HashId) -> PyResult<ProjectedGraph> {
+    Ok(project_junctions(&current_graph(context, block_group_id)?).graph)
+}
 
 pub(crate) fn parse_sequence_kind(s: &str) -> PyResult<SequenceKind> {
     match s {
@@ -556,56 +589,42 @@ impl PySequenceGraph {
         Ok(())
     }
 
-    /// Return the graph as a dict with `nodes` (a list of `Node`) and `edges` (edge keys are
-    /// `(source, target)` node pairs mapped to lists of edge-weight dicts).
+    /// Return the graph as a dict that maps each `Node` to a list of the connections leaving it.
+    /// Each connection is a dict with:
+    ///
+    /// - `target`: the `Node` it leads to.
+    /// - `source_strand` and `target_strand`: the strand, `"+"` or `"-"`, on which the connection
+    ///   leaves the source and enters the target.
+    ///
+    /// Every node is a key, and two nodes that connect in more than one way have one entry per way.
+    /// Only the routes sequences are read through are included, so connections replaced by later
+    /// edits are left out. Routes begin at `Node(start)` and finish at `Node(end)`, which has no
+    /// connections of its own.
     fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let context = self.require_context("to_dict()")?;
-        let conn = context.graph().conn();
-        let graph = BlockGroup::get_graph(conn, context.workspace(), &self.id, None)
-            .map_err(block_group_err_to_pyerr)?;
-        let dict = PyDict::new(py);
-        let nodes: Vec<PyGraphNode> = graph
-            .nodes()
-            .map(|node| {
-                PyGraphNode::new(node.node_id, node.sequence_start, node.sequence_end)
-                    .with_context(self.context.clone())
-            })
-            .collect();
-        dict.set_item("nodes", nodes)?;
-        let edges = PyDict::new(py);
-        for (src, dst, edge_weights) in graph.all_edges() {
-            let weights: PyResult<Vec<_>> = edge_weights
-                .iter()
-                .map(|w| {
-                    let d = PyDict::new(py);
-                    d.set_item("edge_id", w.edge_id)?;
-                    d.set_item("source_strand", w.source_strand.to_string())?;
-                    d.set_item("target_strand", w.target_strand.to_string())?;
-                    d.set_item("chromosome_index", w.chromosome_index)?;
-                    d.set_item("phased", w.phased)?;
-                    Ok(d)
-                })
-                .collect();
-            edges.set_item(
-                (
-                    PyGraphNode::new(src.node_id, src.sequence_start, src.sequence_end)
-                        .with_context(self.context.clone()),
-                    PyGraphNode::new(dst.node_id, dst.sequence_start, dst.sequence_end)
-                        .with_context(self.context.clone()),
-                ),
-                weights?,
-            )?;
+        let graph = exported_graph(context, &self.id)?;
+        let python_node = |node: GraphNode| {
+            PyGraphNode::new(node.node_id, node.sequence_start, node.sequence_end)
+                .with_context(self.context.clone())
+        };
+        let adjacency = PyDict::new(py);
+        for source in graph.nodes() {
+            let mut connections = Vec::new();
+            for (_, target, routes) in graph.edges(source) {
+                let target = python_node(target);
+                connections.extend(edge_connection_dicts(py, routes, Some(&target))?);
+            }
+            adjacency.set_item(python_node(source), connections)?;
         }
-        dict.set_item("edges", edges)?;
-        Ok(dict.into_pyobject(py)?.into_any().unbind())
+        Ok(adjacency.into_any().unbind())
     }
 
-    /// Return the graph as a `rustworkx.PyDiGraph`. Requires the optional `rustworkx` package.
+    /// Return the graph as a `rustworkx.PyDiGraph`, with each edge's data being a list of dicts
+    /// holding the `source_strand` and `target_strand` described in `to_dict()`. Requires the
+    /// optional `rustworkx` package.
     fn to_rustworkx(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let context = self.require_context("to_rustworkx()")?;
-        let conn = context.graph().conn();
-        let graph = BlockGroup::get_graph(conn, context.workspace(), &self.id, None)
-            .map_err(block_group_err_to_pyerr)?;
+        let graph = exported_graph(context, &self.id)?;
         {
             let rustworkx = PyModule::import(py, "rustworkx").map_err(|_| {
                 pyo3::exceptions::PyModuleNotFoundError::new_err(
@@ -626,31 +645,21 @@ impl PySequenceGraph {
                     .extract()?;
                 node_map.insert(node, index);
             }
-            for (src, dst, edge_weights) in graph.all_edges() {
-                let weights: PyResult<Vec<_>> = edge_weights
-                    .iter()
-                    .map(|w| {
-                        let d = PyDict::new(py);
-                        d.set_item("edge_id", w.edge_id)?;
-                        d.set_item("source_strand", w.source_strand.to_string())?;
-                        d.set_item("target_strand", w.target_strand.to_string())?;
-                        d.set_item("chromosome_index", w.chromosome_index)?;
-                        d.set_item("phased", w.phased)?;
-                        Ok(d)
-                    })
-                    .collect();
-                py_digraph.call_method1("add_edge", (node_map[&src], node_map[&dst], weights?))?;
+            for (src, dst, routes) in graph.all_edges() {
+                let connections = edge_connection_dicts(py, routes, None)?;
+                py_digraph
+                    .call_method1("add_edge", (node_map[&src], node_map[&dst], connections))?;
             }
             Ok(py_digraph.into_pyobject(py)?.into_any().unbind())
         }
     }
 
-    /// Return the graph as a `networkx.DiGraph`. Requires the optional `networkx` package.
+    /// Return the graph as a `networkx.DiGraph`, with each edge's `attr_dict` being a list of dicts
+    /// holding the `source_strand` and `target_strand` described in `to_dict()`. Requires the
+    /// optional `networkx` package.
     fn to_networkx(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let context = self.require_context("to_networkx()")?;
-        let conn = context.graph().conn();
-        let graph = BlockGroup::get_graph(conn, context.workspace(), &self.id, None)
-            .map_err(block_group_err_to_pyerr)?;
+        let graph = exported_graph(context, &self.id)?;
         {
             let networkx = PyModule::import(py, "networkx").map_err(|_| {
                 pyo3::exceptions::PyModuleNotFoundError::new_err(
@@ -668,21 +677,9 @@ impl PySequenceGraph {
                     None,
                 )?;
             }
-            for (src, dst, edge_weights) in graph.all_edges() {
-                let weights: PyResult<Vec<_>> = edge_weights
-                    .iter()
-                    .map(|w| {
-                        let d = PyDict::new(py);
-                        d.set_item("edge_id", w.edge_id)?;
-                        d.set_item("source_strand", w.source_strand.to_string())?;
-                        d.set_item("target_strand", w.target_strand.to_string())?;
-                        d.set_item("chromosome_index", w.chromosome_index)?;
-                        d.set_item("phased", w.phased)?;
-                        Ok(d)
-                    })
-                    .collect();
+            for (src, dst, routes) in graph.all_edges() {
                 let kwargs = PyDict::new(py);
-                kwargs.set_item("attr_dict", weights?)?;
+                kwargs.set_item("attr_dict", edge_connection_dicts(py, routes, None)?)?;
                 nx_digraph.call_method(
                     "add_edge",
                     (

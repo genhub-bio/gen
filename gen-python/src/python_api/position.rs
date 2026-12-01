@@ -26,7 +26,7 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 use super::{
     block_group::PySequenceGraph,
-    graph_node::PyGraphNode,
+    graph_node::{PyGraphNode, node_label},
     graph_read::{current_graph, forward_edge},
 };
 
@@ -54,10 +54,9 @@ impl Position {
     }
 
     pub(crate) fn describe(&self) -> String {
-        let node_id = self.node_id.to_string();
         format!(
             "{}:{}{}",
-            &node_id[..8.min(node_id.len())],
+            node_label(self.node_id),
             self.coordinate,
             if self.is_reverse() { '-' } else { '+' }
         )
@@ -409,10 +408,9 @@ impl PyPosition {
     }
 
     fn __str__(&self) -> String {
-        let node_id = self.block.node_id.to_string();
         format!(
             "{}[{}:{}][{}]{}",
-            &node_id[..8.min(node_id.len())],
+            node_label(self.block.node_id),
             self.block.sequence_start,
             self.block.sequence_end,
             self.offset(),

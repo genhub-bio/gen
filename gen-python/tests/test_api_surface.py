@@ -1,6 +1,7 @@
 """The public names, types and hash handling that make the API predictable for agents."""
 
 import gzip
+import importlib.util
 import os
 
 import gen
@@ -101,6 +102,78 @@ class HashHandlingTests(RepositoryTestCase):
             self.assertEqual(by_asset[asset], 1)
 
 
+class GraphExportTests(RepositoryTestCase):
+    def setUp(self):
+        super().setUp()
+        self.graph = self.repository.import_fasta(str(FIXTURES / "simple.fa"))[0]
+        self.graph.delete(self.graph.locus(3, 6))
+        [self.graph] = self.repository.get_sequence_graphs()
+
+    def test_to_dict_maps_every_node_to_its_connections(self):
+        adjacency = self.graph.to_dict()
+        [end] = [node for node in adjacency if str(node) == "end"]
+        self.assertEqual(adjacency[end], [])
+        connections = [item for items in adjacency.values() for item in items]
+        self.assertTrue(connections)
+        for connection in connections:
+            self.assertEqual(
+                set(connection), {"target", "source_strand", "target_strand"}
+            )
+            self.assertIn(connection["target"], adjacency)
+
+    def test_exports_join_nodes_directly(self):
+        # Deleting the first bases leaves a zero-width routing point in the stored graph.
+        self.graph.delete(self.graph.locus(0, 2))
+        [graph] = self.repository.get_sequence_graphs()
+        for node in graph.to_dict():
+            if str(node) not in ("start", "end"):
+                self.assertGreater(node.length, 0)
+
+    def test_exports_leave_out_replaced_connections(self):
+        adjacency = self.graph.to_dict()
+        spelled = set()
+        [start] = [node for node in adjacency if str(node) == "start"]
+        routes = [(start, "")]
+        while routes:
+            node, sequence = routes.pop()
+            if str(node) == "end":
+                spelled.add(sequence)
+            for connection in adjacency[node]:
+                target = connection["target"]
+                routes.append((target, sequence + target.sequence))
+        self.assertEqual(spelled, {str(item) for item in self.graph.all_sequences()})
+
+    def test_node_reprs_label_the_ends_and_show_the_end_of_the_id(self):
+        nodes = list(self.graph.to_dict())
+        reprs = [repr(node) for node in nodes]
+        self.assertIn("Node(start)", reprs)
+        self.assertIn("Node(end)", reprs)
+        for node in nodes:
+            if str(node) not in ("start", "end"):
+                self.assertIn(f"Node({str(node._id)[-8:]}[", repr(node))
+        position = self.graph.locus(0, 1).start()
+        self.assertIn(str(position.node._id)[-8:], repr(position))
+        self.assertIn(position.node, nodes)
+
+    def test_exported_edges_describe_only_how_nodes_connect(self):
+        def check(edge_data):
+            edge_data = list(edge_data)
+            self.assertTrue(edge_data)
+            for connections in edge_data:
+                for connection in connections:
+                    self.assertEqual(
+                        set(connection), {"source_strand", "target_strand"}
+                    )
+                distinct = {tuple(sorted(item.items())) for item in connections}
+                self.assertEqual(len(distinct), len(connections))
+
+        if importlib.util.find_spec("networkx"):
+            networkx_edges = self.graph.to_networkx().edges(data="attr_dict")
+            check(data for _, _, data in networkx_edges)
+        if importlib.util.find_spec("rustworkx"):
+            check(self.graph.to_rustworkx().edges())
+
+
 class SampleAndGraphNamingTests(RepositoryTestCase):
     def setUp(self):
         super().setUp()
@@ -147,7 +220,7 @@ class NodeAndPositionTests(RepositoryTestCase):
         node = self.locus.start().node
         self.assertEqual(len(node.sequence), node.length)
         self.assertIn("GGAACACA", node.sequence)
-        for graph_node in self.graph.to_dict()["nodes"]:
+        for graph_node in self.graph.to_dict():
             self.assertEqual(len(graph_node.sequence), graph_node.length)
 
     def test_position_and_superposition_report_their_graph(self):

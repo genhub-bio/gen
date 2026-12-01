@@ -52,6 +52,7 @@ use pyo3::{
 use super::{
     annotation::PyAnnotation,
     block_group::PySequenceGraph,
+    graph_node::node_label,
     graph_read::{LocusTarget, current_graph, locus_from_region},
     graph_search::PyGraphLocus,
     locus::GraphLocusExt as _,
@@ -655,10 +656,9 @@ fn refuse_splits_other_routes_share(
 
 /// A block for an error message: a short node id and the slice of the node it holds.
 fn describe_block(block: &GraphNode) -> String {
-    let node_id = block.node_id.to_string();
     format!(
         "{}[{}:{}]",
-        &node_id[..8.min(node_id.len())],
+        node_label(block.node_id),
         block.sequence_start,
         block.sequence_end
     )
@@ -666,8 +666,7 @@ fn describe_block(block: &GraphNode) -> String {
 
 /// A point between two bases of a node for an error message, as a short node id and coordinate.
 fn describe_point(port: &Port) -> String {
-    let node_id = port.node_id.to_string();
-    format!("{}:{}", &node_id[..8.min(node_id.len())], port.coordinate)
+    format!("{}:{}", node_label(port.node_id), port.coordinate)
 }
 
 /// The block holding sequence that starts at `port` when `starting`, else the one ending there.

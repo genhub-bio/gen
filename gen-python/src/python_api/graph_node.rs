@@ -1,9 +1,24 @@
 use r#gen::core::HashId;
+use gen_core::{is_end_node, is_start_node, is_terminal};
 use gen_models::{db::DbContext, node::Node};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 use super::hash_id::PyHashId;
+
+/// The name a node goes by in reprs and error messages: `start` or `end` for the ends of a graph,
+/// else the last 8 characters of its ID. The first characters of time-based IDs, such as those of
+/// GFA imports, are shared between nodes.
+pub(crate) fn node_label(node_id: HashId) -> String {
+    if is_start_node(node_id) {
+        return "start".to_string();
+    }
+    if is_end_node(node_id) {
+        return "end".to_string();
+    }
+    let node_id = node_id.to_string();
+    node_id[node_id.len().saturating_sub(8)..].to_string()
+}
 
 /// A stretch of stored sequence in a sequence graph, usable as a dict key.
 ///
@@ -82,20 +97,24 @@ impl PyGraphNode {
     }
 
     fn __repr__(&self) -> PyResult<String> {
-        let h = format!("{}", self.node_id);
-        let hash8 = &h[..8.min(h.len())];
+        let label = node_label(self.node_id);
+        if is_terminal(self.node_id) {
+            return Ok(format!("Node({label})"));
+        }
         Ok(format!(
-            "Node({}[{}:{}])",
-            hash8, self.sequence_start, self.sequence_end
+            "Node({label}[{}:{}])",
+            self.sequence_start, self.sequence_end
         ))
     }
 
     fn __str__(&self) -> PyResult<String> {
-        let h = format!("{}", self.node_id);
-        let hash8 = &h[..8.min(h.len())];
+        let label = node_label(self.node_id);
+        if is_terminal(self.node_id) {
+            return Ok(label);
+        }
         Ok(format!(
-            "{}:{}-{}",
-            hash8, self.sequence_start, self.sequence_end
+            "{label}:{}-{}",
+            self.sequence_start, self.sequence_end
         ))
     }
 
