@@ -1,5 +1,6 @@
 """Test the plain-text graph viewer when Jupyter extras are unavailable."""
 
+import gc
 import json
 import os
 import pathlib
@@ -53,6 +54,14 @@ class FakeController:
 
 
 class TextGraphWidgetTests(unittest.TestCase):
+    def temporary_repository(self):
+        # Windows cannot delete an open database, so remove the directory in a cleanup, which
+        # runs after the test's locals are released. Cleanups run last-in, first-out.
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.addCleanup(gc.collect)
+        return gen.Repository(directory.name)
+
     def test_color_mapping_reads_sequence_graph_annotations_for_each_page(self):
         from gen import jupyter_widget
 
@@ -201,24 +210,23 @@ class TextGraphWidgetTests(unittest.TestCase):
         )
 
     def test_static_plot_scale_doubles_the_pixels_and_validates_the_range(self):
-        with tempfile.TemporaryDirectory() as directory:
-            repository = gen.Repository(directory)
-            graph = repository.import_sequence("ACGT" * 40, name="chain", sample="s")
+        repository = self.temporary_repository()
+        graph = repository.import_sequence("ACGT" * 40, name="chain", sample="s")
 
-            def size(image):
-                return struct.unpack(">II", image.data[16:24])
+        def size(image):
+            return struct.unpack(">II", image.data[16:24])
 
-            single = graph.plot(interactive=False, rows=8, cols=40, scale=1)
-            double = graph.plot(interactive=False, rows=8, cols=40, scale=2)
-            self.assertEqual(graph.plot(interactive=False, rows=8, cols=40).scale, 2)
-            self.assertEqual(double.scale, 2)
-            self.assertEqual(size(double), tuple(2 * value for value in size(single)))
-            image, metadata = double._repr_png_()
-            self.assertEqual(image, double.data)
-            self.assertEqual((metadata["width"], metadata["height"]), size(single))
-            for scale in (0, 9):
-                with self.assertRaises(ValueError):
-                    graph.plot(interactive=False, scale=scale)
+        single = graph.plot(interactive=False, rows=8, cols=40, scale=1)
+        double = graph.plot(interactive=False, rows=8, cols=40, scale=2)
+        self.assertEqual(graph.plot(interactive=False, rows=8, cols=40).scale, 2)
+        self.assertEqual(double.scale, 2)
+        self.assertEqual(size(double), tuple(2 * value for value in size(single)))
+        image, metadata = double._repr_png_()
+        self.assertEqual(image, double.data)
+        self.assertEqual((metadata["width"], metadata["height"]), size(single))
+        for scale in (0, 9):
+            with self.assertRaises(ValueError):
+                graph.plot(interactive=False, scale=scale)
 
     def test_jupyter_widget_syncs_native_png_as_bytes_with_rust_cell_geometry(self):
         from gen import jupyter_widget
@@ -237,35 +245,33 @@ class TextGraphWidgetTests(unittest.TestCase):
     def test_static_plot_returns_displayable_png(self):
         from IPython.core.formatters import PNGFormatter
 
-        with tempfile.TemporaryDirectory() as directory:
-            repository = gen.Repository(directory)
-            graph = repository.import_sequence("ACGT" * 40, name="chain", sample="s")
-            image = graph.plot(interactive=False, rows=8, cols=40, scale=1)
-            self.assertIsInstance(image, PngImage)
-            self.assertTrue(image.data.startswith(b"\x89PNG\r\n\x1a\n"))
-            self.assertEqual(image._repr_png_(), image.data)
-            self.assertEqual(PNGFormatter()(image), image.data)
-            sample_image = repository.samples[0].plot(interactive=False)
-            self.assertIsInstance(sample_image, PngImage)
-            self.assertTrue(sample_image.data.startswith(b"\x89PNG\r\n\x1a\n"))
+        repository = self.temporary_repository()
+        graph = repository.import_sequence("ACGT" * 40, name="chain", sample="s")
+        image = graph.plot(interactive=False, rows=8, cols=40, scale=1)
+        self.assertIsInstance(image, PngImage)
+        self.assertTrue(image.data.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(image._repr_png_(), image.data)
+        self.assertEqual(PNGFormatter()(image), image.data)
+        sample_image = repository.samples[0].plot(interactive=False)
+        self.assertIsInstance(sample_image, PngImage)
+        self.assertTrue(sample_image.data.startswith(b"\x89PNG\r\n\x1a\n"))
 
     def test_plot_go_to_matches_widget_navigation_for_all_target_types(self):
-        with tempfile.TemporaryDirectory() as directory:
-            repository = gen.Repository(directory)
-            graph = repository.import_sequence("ACGT" * 400, name="chain", sample="s")
-            locus = graph.region("chain:900-920")
-            annotation = gen.Annotation(locus, "target")
-            targets = [locus, locus.start(), locus.start() | locus.end(), annotation]
-            for plot_source in [graph, repository.samples[0]]:
-                for target in targets:
-                    with self.subTest(source=type(plot_source), target=type(target)):
-                        expected = plot_source.plot(rows=12, cols=60).go_to(target)
-                        widget = plot_source.plot(rows=12, cols=60, go_to=target)
-                        self.assertEqual(widget.frame, expected.frame)
-                        image = plot_source.plot(
-                            rows=12, cols=60, interactive=False, go_to=target
-                        )
-                        self.assertEqual(image.data, expected._render_png().data)
+        repository = self.temporary_repository()
+        graph = repository.import_sequence("ACGT" * 400, name="chain", sample="s")
+        locus = graph.region("chain:900-920")
+        annotation = gen.Annotation(locus, "target")
+        targets = [locus, locus.start(), locus.start() | locus.end(), annotation]
+        for plot_source in [graph, repository.samples[0]]:
+            for target in targets:
+                with self.subTest(source=type(plot_source), target=type(target)):
+                    expected = plot_source.plot(rows=12, cols=60).go_to(target)
+                    widget = plot_source.plot(rows=12, cols=60, go_to=target)
+                    self.assertEqual(widget.frame, expected.frame)
+                    image = plot_source.plot(
+                        rows=12, cols=60, interactive=False, go_to=target
+                    )
+                    self.assertEqual(image.data, expected._render_png().data)
 
     def setUp(self):
         self.original_hint_shown = text_widget._text_fallback_hint_shown
