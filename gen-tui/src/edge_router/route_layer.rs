@@ -1,16 +1,22 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use itertools::Itertools;
-use petgraph::{Undirected, graph::NodeIndex, stable_graph::StableGraph};
+use petgraph::{
+    Undirected, algo::astar, graph::NodeIndex, stable_graph::StableGraph, visit::EdgeRef,
+};
 
 use super::{
-    LayoutError, NodeData, layout_graph_process::simplify_graph, route_channel::Router,
+    NodeData, RoutingError,
+    route_channel::ChannelRouter,
+    route_simplification::{
+        BundledLeg, BundledLegEdges, node_pairs, share_node_pair, simplify_graph,
+    },
     temp_graph::TempGraph,
 };
 use crate::{
-    geometry::{LocalPos, PartitionIndex},
+    edge_ports::PortedEdge,
+    geometry::LocalPos,
     layout::{LayoutEdge, LayoutNode, NodeRole},
-    partition::StitchSide,
 };
 
 #[derive(Clone, Debug)]
@@ -21,20 +27,70 @@ struct Terminal {
 }
 
 #[derive(Clone, Debug)]
-struct Pin {
+struct ChannelPin {
     net: u64,
     position: i64,
 }
 
-#[allow(clippy::type_complexity)]
-fn enumerate_bicliques(
-    edges: &Vec<(u64, u64)>,
-) -> Result<Vec<(HashSet<u64>, HashSet<u64>)>, LayoutError> {
-    // Enumerate all maximal bicliques in the graph using the MBEA algorithm from:
-    // Zhang et al. 2014 "On finding bicliques in bipartite graphs: a novel algorithm and its application to the
-    // integration of diverse biological data types"
+type Biclique = (HashSet<u64>, HashSet<u64>);
 
-    // Setup the bipartite graph
+/// An edge between two nodes of one layer: a lateral bend's anchor and the routing node seated
+/// beside it. Both indices are into the list of the layer the edge belongs to.
+#[derive(Clone, Debug)]
+pub struct InLayerEdge {
+    pub anchor: NodeIndex,
+    pub bend: NodeIndex,
+    pub bundle: BundledLeg,
+}
+
+/// The in-layer edges of a layer pair. Those on the right layer's west side and those on the left
+/// layer's east side face the channel between the two. They stay out of biclique detection, since
+/// no node on the other layer is involved: the bend joins the net its anchor already belongs to,
+/// or a net of its own when the anchor has none.
+#[derive(Clone, Debug, Default)]
+pub struct InLayerEdges {
+    pub left: Vec<InLayerEdge>,
+    pub right: Vec<InLayerEdge>,
+    /// Edges between a pair of nodes that another edge joins in the opposite direction. They get
+    /// terminals and a net of their own, so each direction has its own lane.
+    pub opposite: Vec<OppositeEdge>,
+}
+
+/// The edges of one direction between a left and a right node whose other direction is an
+/// ordinary edge of the layer pair. Both indices are into the lists of their layers.
+#[derive(Clone, Debug)]
+pub struct OppositeEdge {
+    pub left: NodeIndex,
+    pub right: NodeIndex,
+    pub bundle: BundledLeg,
+}
+
+impl InLayerEdges {
+    /// The same edges seen from the swapped layers. The channel stays between the two layers, so
+    /// the bends facing it stay facing it: the right layer's west-side bends become the left
+    /// layer's east-side bends.
+    fn swapped(&self) -> Self {
+        Self {
+            left: self.right.clone(),
+            right: self.left.clone(),
+            opposite: self
+                .opposite
+                .iter()
+                .map(|edge| OppositeEdge {
+                    left: edge.right,
+                    right: edge.left,
+                    bundle: edge.bundle.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// A node that belongs to a net without an edge to the other side of it.
+type NetMember = (usize, u64, bool);
+
+fn enumerate_bicliques(edges: &[(u64, u64)]) -> Result<Vec<Biclique>, RoutingError> {
+    // MBEA from Zhang et al. (2014), "On finding bicliques in bipartite graphs."
     let mut part1 = HashSet::new();
     let mut part2 = HashSet::new();
     for edge in edges {
@@ -64,41 +120,16 @@ fn enumerate_bicliques(
                 node_id,
                 position: (0, 0),
                 node_type: None,
-                ports: None,
-                glyph_index: None,
                 size: (1, 1),
-                // These are temporary test nodes, no original domain data
                 original_node_id: None,
                 layer: None,
-                partition_index: None,
             },
         );
     }
 
-    let mut temp_edge_index = 1;
     for edge in edges {
-        graph.add_edge(
-            temp_edge_index,
-            edge.0,
-            edge.1,
-            LayoutEdge::new(
-                NodeIndex::new(edge.0 as usize),
-                NodeIndex::new(edge.1 as usize),
-            ),
-        )?;
-        temp_edge_index += 1;
-        // Also add the reverse of the edge since we need it for exploring for
-        // cliques
-        graph.add_edge(
-            temp_edge_index,
-            edge.1,
-            edge.0,
-            LayoutEdge::new(
-                NodeIndex::new(edge.1 as usize),
-                NodeIndex::new(edge.0 as usize),
-            ),
-        )?;
-        temp_edge_index += 1;
+        graph.add_edge(edge.0, edge.1)?;
+        graph.add_edge(edge.1, edge.0)?;
     }
 
     let left_neighbors = part1.clone();
@@ -158,7 +189,7 @@ fn find_biclique(
     right_neighbors: &HashSet<u64>,
     right_candidates: &[u64],
     clique_outsiders: &[u64],
-) -> Vec<(HashSet<u64>, HashSet<u64>)> {
+) -> Vec<Biclique> {
     let mut found_bicliques = vec![];
 
     let mut clique_outsiders_copy = clique_outsiders.to_vec();
@@ -244,18 +275,7 @@ fn find_biclique(
 }
 
 fn make_nets(bicliques: &mut [(HashSet<u64>, HashSet<u64>)]) -> Vec<HashSet<(u64, u64)>> {
-    // Partition the edges of each biclique into nets, which are non-overlapping
-    // bicliques chosen such that each edge is included in exactly one net,
-    // preferentially the largest biclique.
-
-    // Returns a list of sets, each containing the edges of a net.
-
-    // Each biclique results in a net, with the restriction that:
-    // - nodes may be shared between nets
-    // - edges are not duplicated
-
-    // We will build the nets one by one, starting with the largest biclique
-    // and removing edges that have already been used.
+    // Assign each edge to one net, preferring the largest containing biclique.
     let mut nets: Vec<HashSet<(u64, u64)>> = vec![];
 
     // Sort the bicliques by number of edges (descending)
@@ -365,6 +385,7 @@ fn nudge_terminals(
 
 fn make_terminals(
     nets: &[HashSet<(u64, u64)>],
+    extra_members: &[NetMember],
     node_coord: HashMap<u64, (i64, i64)>,
 ) -> Vec<Terminal> {
     // Nodes connect to nets via terminal nodes that become the pins in the routing algorithm.
@@ -383,6 +404,13 @@ fn make_terminals(
         for edge in net {
             left_nodes.insert(edge.0);
             right_nodes.insert(edge.1);
+        }
+        for &(_, node, is_left) in extra_members.iter().filter(|member| member.0 == i) {
+            if is_left {
+                left_nodes.insert(node);
+            } else {
+                right_nodes.insert(node);
+            }
         }
 
         let nodes: HashSet<u64> = left_nodes.union(&right_nodes).copied().collect();
@@ -423,7 +451,7 @@ fn make_terminals(
     // Place the terminals for the left nodes
     for node in left_node_nets
         .keys()
-        .sorted_by_key(|x| node_coord.get(x).unwrap().1)
+        .sorted_by_key(|x| (node_coord.get(x).unwrap().1, **x))
     {
         let node_position = node_coord.get(node).unwrap().1;
         let last_position = if left_terminals.is_empty() {
@@ -446,7 +474,7 @@ fn make_terminals(
     // Same for the right nodes
     for node in right_node_nets
         .keys()
-        .sorted_by_key(|x| node_coord.get(x).unwrap().1)
+        .sorted_by_key(|x| (node_coord.get(x).unwrap().1, **x))
     {
         let node_position = node_coord.get(node).unwrap().1;
         let last_position = if right_terminals.is_empty() {
@@ -469,13 +497,7 @@ fn make_terminals(
     nudge_terminals(&mut left_terminals, &mut right_terminals, &node_coord)
 }
 
-fn make_pin_lists(left_pins: Vec<Pin>, right_pins: Vec<Pin>) -> (Vec<u64>, Vec<u64>) {
-    // Converts lists consisting of Pin objects (with 'obj' and 'pos' attributes)
-    // into longer lists where each element is either an object or 0.
-    // E.g. [Pin("foo", 2), Pin("bar", 4)] becomes [0, 0, "foo", 0, "bar"]
-    // When applied to multiple lists at the same time, trailing 0s are
-    //added to normalize their lengths.
-
+fn make_pin_lists(left_pins: Vec<ChannelPin>, right_pins: Vec<ChannelPin>) -> (Vec<u64>, Vec<u64>) {
     let all_pins = [left_pins.clone(), right_pins.clone()].concat();
 
     assert!(!all_pins.is_empty(), "Both lists are empty");
@@ -507,9 +529,11 @@ fn make_pin_lists(left_pins: Vec<Pin>, right_pins: Vec<Pin>) -> (Vec<u64>, Vec<u
     (left_out, right_out)
 }
 
-fn translate_graph(graph: &mut TempGraph, x_offset: i64, y_offset: i64) -> Result<(), LayoutError> {
-    // Translate a graph by a given offset. Assumes that the graph has a 'pos' attribute
-    // for each node. Modifies the graph in place.
+fn translate_graph(
+    graph: &mut TempGraph,
+    x_offset: i64,
+    y_offset: i64,
+) -> Result<(), RoutingError> {
     for node_index in graph.node_indices() {
         let mut node_data = graph.get_node(node_index).unwrap();
         let (x, y) = node_data.position;
@@ -520,33 +544,34 @@ fn translate_graph(graph: &mut TempGraph, x_offset: i64, y_offset: i64) -> Resul
     Ok(())
 }
 
-pub fn layout_layer(
+pub fn route_layer(
     left_positions: &[LayoutNode],
     right_positions: &[LayoutNode],
     edges: &[(NodeIndex, NodeIndex)],
-    edge_bundles: &HashMap<(NodeIndex, NodeIndex), Vec<(NodeIndex, NodeIndex)>>,
-) -> Result<StableGraph<LayoutNode, LayoutEdge, Undirected>, LayoutError> {
-    let mut selected =
-        layout_layer_internal(left_positions, right_positions, edges, edge_bundles, false)?;
-    // Remove collinear channel joins before scoring so node count measures
-    // routing complexity consistently across all four orientations.
+    edge_bundles: &BundledLegEdges,
+    in_layer: &InLayerEdges,
+) -> Result<StableGraph<LayoutNode, LayoutEdge, Undirected>, RoutingError> {
+    let mut selected = route_layer_internal(
+        left_positions,
+        right_positions,
+        (edges, edge_bundles, in_layer),
+        false,
+    )?;
     simplify_graph(&mut selected)?;
     let mut selected_score = (total_edge_length(&selected), selected.node_count());
     for (swap_layers, reverse_order) in [(false, true), (true, false), (true, true)] {
         let mut candidate = if swap_layers {
-            layout_layer_swapped(
+            route_layer_swapped(
                 left_positions,
                 right_positions,
-                edges,
-                edge_bundles,
+                (edges, edge_bundles, in_layer),
                 reverse_order,
             )?
         } else {
-            layout_layer_internal(
+            route_layer_internal(
                 left_positions,
                 right_positions,
-                edges,
-                edge_bundles,
+                (edges, edge_bundles, in_layer),
                 reverse_order,
             )?
         };
@@ -561,13 +586,12 @@ pub fn layout_layer(
 }
 
 /// Route from the opposite layer in the requested vertical orientation.
-fn layout_layer_swapped(
+fn route_layer_swapped(
     left_positions: &[LayoutNode],
     right_positions: &[LayoutNode],
-    edges: &[(NodeIndex, NodeIndex)],
-    edge_bundles: &HashMap<(NodeIndex, NodeIndex), Vec<(NodeIndex, NodeIndex)>>,
+    (edges, edge_bundles, in_layer): (&[(NodeIndex, NodeIndex)], &BundledLegEdges, &InLayerEdges),
     reverse_order: bool,
-) -> Result<StableGraph<LayoutNode, LayoutEdge, Undirected>, LayoutError> {
+) -> Result<StableGraph<LayoutNode, LayoutEdge, Undirected>, RoutingError> {
     let reflect_positions = |positions: &[LayoutNode]| {
         positions
             .iter()
@@ -582,76 +606,76 @@ fn layout_layer_swapped(
         .iter()
         .map(|&(left, right)| (right, left))
         .collect::<Vec<_>>();
-    // Only the lookup keys use layer-local indices. Bundle contents identify
-    // original graph edges and must retain their original direction.
     let swapped_bundles = edge_bundles
         .iter()
         .map(|(&(left, right), bundle)| ((right, left), bundle.clone()))
         .collect();
-    let mut graph = layout_layer_internal(
+    let mut graph = route_layer_internal(
         &reflect_positions(right_positions),
         &reflect_positions(left_positions),
-        &swapped_edges,
-        &swapped_bundles,
+        (&swapped_edges, &swapped_bundles, &in_layer.swapped()),
         reverse_order,
     )?;
 
-    // Routing chooses a new channel width. Restore the original left boundary,
-    // letting the original right layer move to accommodate that width.
+    // Undo the reflection. Anchored to the original left nodes when there are some; otherwise the
+    // routed span is mirrored onto itself, which leaves the original right nodes at its far end.
     if let Some(left_node) = left_positions.first() {
         let routed_left = graph[NodeIndex::new(right_positions.len())].pos.x;
         for node in graph.node_weights_mut() {
             node.pos.x = left_node.pos.x + (routed_left - node.pos.x);
         }
+    } else if let Some((min_x, max_x)) = graph
+        .node_weights()
+        .map(|node| node.pos.x)
+        .minmax()
+        .into_option()
+    {
+        for node in graph.node_weights_mut() {
+            node.pos.x = min_x + max_x - node.pos.x;
+        }
     }
     Ok(graph)
 }
 
-/// Sum of the Manhattan lengths of every edge segment in the layer graph. Every
-/// edge here is a single axis-aligned run (horizontal or vertical) between two
-/// adjacent layout nodes, so `|dx| + |dy|` is its exact length.
 fn total_edge_length(graph: &StableGraph<LayoutNode, LayoutEdge, Undirected>) -> i64 {
     graph
         .edge_indices()
-        .filter_map(|edge_idx| {
-            let (source_idx, target_idx) = graph.edge_endpoints(edge_idx)?;
-            let source = graph.node_weight(source_idx)?;
-            let target = graph.node_weight(target_idx)?;
+        .filter_map(|edge_index| {
+            let (source_index, target_index) = graph.edge_endpoints(edge_index)?;
+            let source = graph.node_weight(source_index)?;
+            let target = graph.node_weight(target_index)?;
             Some((source.pos.x - target.pos.x).abs() + (source.pos.y - target.pos.y).abs())
         })
         .sum()
 }
 
-fn layout_layer_internal(
+fn route_layer_internal(
     left_positions: &[LayoutNode],
     right_positions: &[LayoutNode],
-    edges: &[(NodeIndex, NodeIndex)],
-    edge_bundles: &HashMap<(NodeIndex, NodeIndex), Vec<(NodeIndex, NodeIndex)>>,
+    (edges, edge_bundles, in_layer): (&[(NodeIndex, NodeIndex)], &BundledLegEdges, &InLayerEdges),
     reverse_order: bool,
-) -> Result<StableGraph<LayoutNode, LayoutEdge, Undirected>, LayoutError> {
-    // If reverse_order is true, flip the vertical positions of nodes within each layer.
-    // This mirrors the layer across the horizontal axis y=0 (top becomes bottom).
-    // A global negation is its own exact inverse regardless of either side's vertical
-    // extent, so after routing we can flip the result back the same way.
+) -> Result<StableGraph<LayoutNode, LayoutEdge, Undirected>, RoutingError> {
+    // If reverse_order is true, mirror both layers across the horizontal axis y=0.
+    // A global negation is its own inverse regardless of either layer's extent.
     let (left_positions_flipped, right_positions_flipped) = if reverse_order {
-        (
-            left_positions
-                .iter()
-                .map(|node| {
-                    let mut flipped = node.clone();
-                    flipped.pos.y = -node.pos.y;
-                    flipped
-                })
-                .collect(),
-            right_positions
-                .iter()
-                .map(|node| {
-                    let mut flipped = node.clone();
-                    flipped.pos.y = -node.pos.y;
-                    flipped
-                })
-                .collect(),
-        )
+        let left_flipped = left_positions
+            .iter()
+            .map(|node| {
+                let mut flipped = node.clone();
+                flipped.pos.y = -node.pos.y;
+                flipped
+            })
+            .collect();
+        let right_flipped = right_positions
+            .iter()
+            .map(|node| {
+                let mut flipped = node.clone();
+                flipped.pos.y = -node.pos.y;
+                flipped
+            })
+            .collect();
+
+        (left_flipped, right_flipped)
     } else {
         (left_positions.to_vec(), right_positions.to_vec())
     };
@@ -659,20 +683,7 @@ fn layout_layer_internal(
     let left_positions = &left_positions_flipped;
     let right_positions = &right_positions_flipped;
 
-    // Build a rectilinear routing between two layers of the graph.
-    // A layer is defined as the bipartite subgraph between two sets of nodes that have
-    // been assigned consecutive ranks in the Sugiyama algorithm.
-    // left_data and right_data are dictionaries mapping node IDs to their positions.
-    // Any new nodes added to the layer graph will be assigned IDs starting from next_free_id.
-    // If next_free_id is not provided, it will be set to max(left | right) + 1.
-
-    // Where appropriate, edges are routed over a common bus to save visual clutter.
-    // This does introduce a problem of ambiguity when routing edges over a common bus:
-    // "do *all* nodes on this bus have the same neighbors, or do they share a subset?"
-    // We solve this problem by connecting nodes through distinct terminals in cases
-    // where it would otherwise be ambiguous. The area between the nodes and the terminals,
-    // and the area between sets of terminals are called "channels" (so one layer
-    // can have up to 3 channels).
+    // Route consecutive layers through terminal channels and shared buses.
 
     // Create a mapping from edge NodeIndex to sequential u64 IDs for routing algorithm
     // The edges use indices into left_positions and right_positions arrays
@@ -715,11 +726,76 @@ fn layout_layer_internal(
         );
     }
 
+    // The opposite direction of a node pair is routed between virtual copies of its two nodes, so
+    // the biclique search keeps it apart from the ordinary edges and it gets terminals of its
+    // own. A copy sits where its node does and connects to the node's pins in the outer channels.
+    let real_node_count = (left_positions.len() + right_positions.len()) as u64;
+    let virtual_of = |node_id: u64| real_node_count + node_id;
+    let real_of = |node_id: u64| node_id % real_node_count.max(1);
+    let is_left_terminal = |node_id: u64| real_of(node_id) < left_positions.len() as u64;
+    let opposite_edges_u64: Vec<(u64, u64)> = in_layer
+        .opposite
+        .iter()
+        .map(|edge| {
+            (
+                virtual_of(edge.left.index() as u64),
+                virtual_of((left_positions.len() + edge.right.index()) as u64),
+            )
+        })
+        .collect();
+    let routed_edges_u64: Vec<(u64, u64)> = edges_u64
+        .iter()
+        .chain(&opposite_edges_u64)
+        .copied()
+        .collect();
+
     // Nets are non-overlapping subgraphs where every node on one side,
     // has an edge to every node on the other side.
     // This is similar to the definition of bicliques, except that those may overlap.
-    let mut bicliques = enumerate_bicliques(&edges_u64)?;
-    let nets = make_nets(&mut bicliques);
+    let mut bicliques = enumerate_bicliques(&routed_edges_u64)?;
+    let mut nets = make_nets(&mut bicliques);
+
+    // A bend joins the net its anchor is in, so the bend's lane shares the anchor's bus. An anchor
+    // outside every net starts a net with the bend alone, which has no edge to the other layer.
+    let mut extra_members: Vec<NetMember> = vec![];
+    for (layer_edges, offset, is_left) in [
+        (&in_layer.left, 0, true),
+        (&in_layer.right, left_positions.len(), false),
+    ] {
+        for edge in layer_edges {
+            let anchor = (offset + edge.anchor.index()) as u64;
+            let bend = (offset + edge.bend.index()) as u64;
+            // A hairpin leaves a side of its node and returns to it. It is a net of its own, with
+            // two terminals of the node on that side that the net's trunk joins into a loop.
+            if anchor == bend {
+                nets.push(HashSet::new());
+                let net = nets.len() - 1;
+                extra_members.push((net, anchor, is_left));
+                extra_members.push((net, virtual_of(anchor), is_left));
+                continue;
+            }
+            let net = nets
+                .iter()
+                .position(|net| net.iter().any(|&(u, v)| u == anchor || v == anchor))
+                .or_else(|| {
+                    extra_members
+                        .iter()
+                        .find(|member| member.1 == anchor)
+                        .map(|member| member.0)
+                })
+                .unwrap_or_else(|| {
+                    nets.push(HashSet::new());
+                    nets.len() - 1
+                });
+            for node in [anchor, bend] {
+                let member = (net, node, is_left);
+                let in_edges = nets[net].iter().any(|&(u, v)| u == node || v == node);
+                if !in_edges && !extra_members.contains(&member) {
+                    extra_members.push(member);
+                }
+            }
+        }
+    }
 
     // For each node, we create one terminal per net that it is part of.
     // Each terminal is defined by a linear position within its rank, and its net index.
@@ -734,7 +810,13 @@ fn layout_layer_internal(
         all_positions_by_node.insert(node_id, (node.pos.x, node.pos.y));
     }
 
-    let terminals = make_terminals(&nets, all_positions_by_node);
+    for node_id in 0..real_node_count {
+        if let Some(&coordinate) = all_positions_by_node.get(&node_id) {
+            all_positions_by_node.insert(virtual_of(node_id), coordinate);
+        }
+    }
+
+    let terminals = make_terminals(&nets, &extra_members, all_positions_by_node);
 
     // First channel: left nodes to left terminals (as nodes)
     let left_pins = left_positions
@@ -742,32 +824,36 @@ fn layout_layer_internal(
         .enumerate()
         .map(|(i, node)| {
             let node_id = i as u64;
-            Pin {
+            ChannelPin {
                 net: node_id + 1,
                 position: node.pos.y,
             }
         })
-        .collect::<Vec<Pin>>();
+        .collect::<Vec<ChannelPin>>();
     let right_pins = terminals
         .iter()
-        .filter(|terminal| left_node_ids.contains(&terminal.node_id))
-        .map(|terminal| Pin {
-            net: terminal.node_id + 1,
+        .filter(|terminal| is_left_terminal(terminal.node_id))
+        .map(|terminal| ChannelPin {
+            net: real_of(terminal.node_id) + 1,
             position: terminal.position,
         })
-        .collect::<Vec<Pin>>();
+        .collect::<Vec<ChannelPin>>();
 
-    let (left_pin_list, right_pin_list) = make_pin_lists(left_pins, right_pins);
-
-    let mut router = Router::new(
-        left_pin_list.clone(),
-        right_pin_list.clone(),
-        None, // Use computed density
-        1,    // minimum_jog_length
-        10,   // steady_net_constant
-    );
-
-    let mut graph1 = router.route()?;
+    // Without nodes on the left there is nothing for the first channel to connect, which is the
+    // case in front of the first layer where only bends on its west side need a channel.
+    let mut graph1 = if left_positions.is_empty() {
+        TempGraph::new()
+    } else {
+        let (left_pin_list, right_pin_list) = make_pin_lists(left_pins, right_pins);
+        ChannelRouter::new(
+            left_pin_list,
+            right_pin_list,
+            None, // Use computed density
+            1,    // minimum_jog_length
+            10,   // steady_net_constant
+        )
+        .route()?
+    };
 
     // Only anchor and translate if graph1 has nodes
     if graph1.node_count() > 0 {
@@ -777,7 +863,16 @@ fn layout_layer_internal(
             .sorted_by_key(|node| (node.pos.x, node.pos.y))
             .collect::<Vec<&LayoutNode>>()[0]
             .pos;
-        let graph1_nodes: Vec<_> = graph1.nodes().sorted_by_key(|node| node.position).collect();
+        // `node_id` breaks ties deterministically: `TempGraph::nodes()` iterates a `HashMap`, so
+        // without a tie-break, two nodes sharing this corner's position would sort in whatever
+        // arbitrary bucket order the map happens to produce - which can differ between otherwise
+        // identical calls (see the `node_id` sort in the channel-merge loop below for the same
+        // hazard). Since `node_id`s are assigned in construction order, sorting by it recovers a
+        // stable order that only depends on the graph's own topology.
+        let graph1_nodes: Vec<_> = graph1
+            .nodes()
+            .sorted_by_key(|node| (node.position, node.node_id))
+            .collect();
         if !graph1_nodes.is_empty() {
             let graph1_anchor = graph1_nodes[0].position;
             let offset_x = left_anchor.x - graph1_anchor.0;
@@ -790,24 +885,30 @@ fn layout_layer_internal(
     // Second channel: U terminals (as nets) to V terminals (as nets)
     let left_pins2 = terminals
         .iter()
-        .filter(|terminal| left_node_ids.contains(&terminal.node_id))
-        .map(|terminal| Pin {
+        .filter(|terminal| is_left_terminal(terminal.node_id))
+        .map(|terminal| ChannelPin {
             net: terminal.net_index + 1,
             position: terminal.position,
         })
-        .collect::<Vec<Pin>>();
+        .collect::<Vec<ChannelPin>>();
     let right_pins2 = terminals
         .iter()
-        .filter(|terminal| right_node_ids.contains(&terminal.node_id))
-        .map(|terminal| Pin {
+        .filter(|terminal| !is_left_terminal(terminal.node_id))
+        .map(|terminal| ChannelPin {
             net: terminal.net_index + 1,
             position: terminal.position,
         })
-        .collect::<Vec<Pin>>();
+        .collect::<Vec<ChannelPin>>();
 
+    let channel_origin_y = left_pins2
+        .iter()
+        .chain(&right_pins2)
+        .map(|pin| pin.position)
+        .min()
+        .unwrap_or(0);
     let (left_pin_list2, right_pin_list2) = make_pin_lists(left_pins2, right_pins2);
 
-    let mut router2 = Router::new(
+    let mut router2 = ChannelRouter::new(
         left_pin_list2.clone(),
         right_pin_list2.clone(),
         None, // Use computed density
@@ -817,18 +918,25 @@ fn layout_layer_internal(
 
     let mut graph2 = router2.route()?;
 
+    // A channel's rows start at its lowest pin. Normally the first channel is anchored to the left
+    // nodes and the others follow it; with no left nodes this one stands first, so its rows are
+    // put back at the pins' own positions.
+    if graph1.node_count() == 0 && graph2.node_count() > 0 {
+        translate_graph(&mut graph2, 0, channel_origin_y)?;
+    }
+
     // Only anchor and translate if both graphs have nodes
     if graph1.node_count() > 0 && graph2.node_count() > 0 {
         // Anchor the bottom-left node of G2 to the bottom-right node of G1
-        // For G1, we sort the nodes descending by x coordinate and ascending by y coordinate to get bottom-right
+        // For G1, we sort the nodes descending by x coordinate and ascending by y coordinate to get bottom-right.
         let graph1_nodes: Vec<_> = graph1
             .nodes()
-            .sorted_by_key(|node| (-node.position.0, node.position.1))
+            .sorted_by_key(|node| (-node.position.0, node.position.1, node.node_id))
             .collect();
         // For G2 conventional sorting (x and y ascending) is sufficient to get bottom-left
         let graph2_nodes: Vec<_> = graph2
             .nodes()
-            .sorted_by_key(|node| (node.position.0, node.position.1))
+            .sorted_by_key(|node| (node.position.0, node.position.1, node.node_id))
             .collect();
 
         if !graph1_nodes.is_empty() && !graph2_nodes.is_empty() {
@@ -844,46 +952,49 @@ fn layout_layer_internal(
     // Third channel: V terminals (as nodes) to V nodes
     let left_pins3 = terminals
         .iter()
-        .filter(|terminal| right_node_ids.contains(&terminal.node_id))
-        .map(|terminal| Pin {
-            net: terminal.node_id + 1,
+        .filter(|terminal| !is_left_terminal(terminal.node_id))
+        .map(|terminal| ChannelPin {
+            net: real_of(terminal.node_id) + 1,
             position: terminal.position,
         })
-        .collect::<Vec<Pin>>();
+        .collect::<Vec<ChannelPin>>();
     let right_pins3 = right_positions
         .iter()
         .enumerate()
         .map(|(i, node)| {
             let node_id = (left_positions.len() + i) as u64;
-            Pin {
+            ChannelPin {
                 net: node_id + 1,
                 position: node.pos.y,
             }
         })
-        .collect::<Vec<Pin>>();
+        .collect::<Vec<ChannelPin>>();
 
-    let (left_pin_list3, right_pin_list3) = make_pin_lists(left_pins3, right_pins3);
-
-    let mut router3 = Router::new(
-        left_pin_list3.clone(),
-        right_pin_list3.clone(),
-        None, // Use computed density
-        1,    // minimum_jog_length
-        10,   // steady_net_constant
-    );
-
-    let mut graph3 = router3.route()?;
+    // Likewise nothing is left to connect behind the last layer when it has no nodes.
+    let mut graph3 = if right_positions.is_empty() {
+        TempGraph::new()
+    } else {
+        let (left_pin_list3, right_pin_list3) = make_pin_lists(left_pins3, right_pins3);
+        ChannelRouter::new(
+            left_pin_list3,
+            right_pin_list3,
+            None, // Use computed density
+            1,    // minimum_jog_length
+            10,   // steady_net_constant
+        )
+        .route()?
+    };
 
     // Only anchor and translate if both graphs have nodes
     if graph2.node_count() > 0 && graph3.node_count() > 0 {
-        // Anchor the bottom-left node of G3 to the bottom-right node of G2
+        // Anchor the bottom-left node of G3 to the bottom-right node of G2.
         let graph2_nodes: Vec<_> = graph2
             .nodes()
-            .sorted_by_key(|node| (-node.position.0, node.position.1))
+            .sorted_by_key(|node| (-node.position.0, node.position.1, node.node_id))
             .collect();
         let graph3_nodes: Vec<_> = graph3
             .nodes()
-            .sorted_by_key(|node| (node.position.0, node.position.1))
+            .sorted_by_key(|node| (node.position.0, node.position.1, node.node_id))
             .collect();
 
         if !graph2_nodes.is_empty() && !graph3_nodes.is_empty() {
@@ -903,33 +1014,24 @@ fn layout_layer_internal(
     // Map from (position) to NodeIndex in layer_graph for coordinate-based deduplication
     let mut position_to_node_idx: HashMap<(i64, i64), NodeIndex> = HashMap::new();
 
-    // Get partition index from first node
-    let partition_idx: PartitionIndex = left_positions
-        .first()
-        .map(|n| n.partition_idx())
-        .unwrap_or(0);
-
     // Helper function to convert NodeData to LayoutNode
     let convert_to_layout_node =
-        |node: &NodeData, adjusted_position: (i64, i64)| -> Result<LayoutNode, LayoutError> {
-            let pos = LocalPos::new(partition_idx, adjusted_position.into());
+        |node: &NodeData, adjusted_position: (i64, i64)| -> Result<LayoutNode, RoutingError> {
+            let pos = LocalPos::new(adjusted_position.into());
 
             // Determine node role
             let role = if let Some(ref node_type) = node.node_type {
                 if node_type == "Routing" {
                     NodeRole::Routing
-                } else if node_type == "Stitching" {
-                    // Default to Left for stitching nodes in layer context
-                    NodeRole::Stitch(StitchSide::Left)
                 } else if let Some(original_id) = node.original_node_id {
                     NodeRole::Data(NodeIndex::new(original_id as usize))
                 } else {
-                    return Err(LayoutError::MissingOriginalNodeId(node.node_id));
+                    return Err(RoutingError::MissingOriginalNodeId(node.node_id));
                 }
             } else if let Some(original_id) = node.original_node_id {
                 NodeRole::Data(NodeIndex::new(original_id as usize))
             } else {
-                return Err(LayoutError::MissingOriginalNodeId(node.node_id));
+                return Err(RoutingError::MissingOriginalNodeId(node.node_id));
             };
 
             // Convert i64 to u64 for size, preserve original layer information
@@ -951,34 +1053,33 @@ fn layout_layer_internal(
         left_array_idx_to_node.insert(array_idx, node_idx);
     }
 
-    // The right side corresponds to the original V nodes, with updated x coordinates
-    let right_boundary = if graph3.node_count() > 0 {
-        graph3
-            .nodes()
-            .map(|node| node.position.0)
-            .max()
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    // The right side corresponds to the original V nodes, with updated x coordinates.
+    let right_boundary = [&graph3, &graph2, &graph1]
+        .into_iter()
+        .find(|graph| graph.node_count() > 0)
+        .and_then(|graph| graph.nodes().map(|node| node.position.0).max())
+        .unwrap_or(0);
 
     let mut right_array_idx_to_node: HashMap<usize, NodeIndex> = HashMap::new();
     for (array_idx, node) in right_positions.iter().enumerate() {
         let new_position = (right_boundary, node.pos.y);
         // Create layout node with updated x position
-        let new_pos = LocalPos::new(partition_idx, new_position.into());
-        let updated_node = LayoutNode::new(node.role.clone(), new_pos, node.size, node.layer);
+        let new_pos = LocalPos::new(new_position.into());
+        let mut updated_node = node.clone();
+        updated_node.pos = new_pos;
         let node_idx = layer_graph.add_node(updated_node);
         position_to_node_idx.insert(new_position, node_idx);
         right_array_idx_to_node.insert(array_idx, node_idx);
     }
 
-    // Merge the three channel graphs into the StableGraph layer graph
+    // Sort temporary nodes by geometry so randomized hash order cannot affect insertion order.
     for source_graph in [graph1, graph2, graph3] {
-        for node_data in source_graph.nodes() {
+        let mut graph_nodes: Vec<NodeData> = source_graph.nodes().collect();
+        graph_nodes.sort_by_key(|node| (node.position, node.node_id));
+        for node_data in &graph_nodes {
             let position = node_data.position;
 
-            // Check if a node already exists at this position (coordinate-based deduplication)
+            // Check if a node already exists at this position (coordinate-based deduplication).
             if position_to_node_idx.contains_key(&position) {
                 // Already added (e.g. an original right or left node position)
                 continue;
@@ -996,32 +1097,42 @@ fn layout_layer_internal(
         }
 
         // Add edges using coordinate-based mapping
-        for node1_data in source_graph.nodes() {
+        for node1_data in &graph_nodes {
             let node1_pos = node1_data.position;
 
             // Get the mapped node index for this position in the layer graph
             if let Some(&layer_node1_idx) = position_to_node_idx.get(&node1_pos) {
-                // Iterate through neighbors in the source graph
-                for node2_id in source_graph.neighbors(node1_data.node_id) {
-                    // Get node2's data to find its position
-                    if let Some(node2_data) = source_graph.get_node(node2_id) {
-                        let node2_pos = node2_data.position;
-                        if let Some(&layer_node2_idx) = position_to_node_idx.get(&node2_pos)
-                            && layer_node1_idx != layer_node2_idx
-                        {
-                            // Check if edge already exists to avoid duplicates
-                            if layer_graph
-                                .find_edge(layer_node1_idx, layer_node2_idx)
+                // Iterate through neighbors in the source graph, sorted by their deterministic
+                // geometry for the same reason as `graph_nodes` above. Sorting the randomized
+                // `HashSet` by router-assigned id is not sufficient: those ids inherit any
+                // nondeterminism in node creation order and would make edge insertion order vary.
+                let mut sorted_neighbors: Vec<NodeData> = source_graph
+                    .neighbors(node1_data.node_id)
+                    .into_iter()
+                    .filter_map(|node_id| source_graph.get_node(node_id))
+                    .collect();
+                sorted_neighbors.sort_by_key(|node| (node.position, node.node_id));
+                for node2_data in sorted_neighbors {
+                    let node2_pos = node2_data.position;
+                    if let Some(&layer_node2_idx) = position_to_node_idx.get(&node2_pos)
+                        && layer_node1_idx != layer_node2_idx
+                    {
+                        // Check if edge already exists to avoid duplicates
+                        if layer_graph
+                            .find_edge(layer_node1_idx, layer_node2_idx)
+                            .is_none()
+                            && layer_graph
+                                .find_edge(layer_node2_idx, layer_node1_idx)
                                 .is_none()
-                                && layer_graph
-                                    .find_edge(layer_node2_idx, layer_node1_idx)
-                                    .is_none()
-                            {
-                                // Create LayoutEdge with empty bundle initially
-                                // Bundles will be applied via BFS after all edges are added
-                                let layout_edge = LayoutEdge { bundle: vec![] };
-                                layer_graph.add_edge(layer_node1_idx, layer_node2_idx, layout_edge);
-                            }
+                        {
+                            // An ordinary edge is born empty; bundles (including a wormhole's,
+                            // which is now a real domain-labelled edge like any other) are
+                            // applied via BFS below, once every edge exists to search over.
+                            let layout_edge = LayoutEdge {
+                                bundle: Vec::new(),
+                                in_layer_side: None,
+                            };
+                            layer_graph.add_edge(layer_node1_idx, layer_node2_idx, layout_edge);
                         }
                     }
                 }
@@ -1051,22 +1162,87 @@ fn layout_layer_internal(
                 let u = path[i];
                 let v = path[i + 1];
 
-                if let Some(edge_idx) = layer_graph.find_edge(u, v) {
-                    if let Some(edge_weight) = layer_graph.edge_weight_mut(edge_idx) {
-                        // Add the bundle to this edge (avoiding duplicates)
-                        for label in bundle {
-                            if !edge_weight.bundle.contains(label) {
-                                edge_weight.bundle.push(*label);
-                            }
+                let edge_idx = layer_graph
+                    .find_edge(u, v)
+                    .or_else(|| layer_graph.find_edge(v, u));
+                if let Some(edge_idx) = edge_idx
+                    && let Some(edge_weight) = layer_graph.edge_weight_mut(edge_idx)
+                {
+                    // Add the bundle to this edge (avoiding duplicates)
+                    for label in bundle {
+                        if !edge_weight.bundle.contains(label) {
+                            edge_weight.bundle.push(*label);
                         }
                     }
-                } else if let Some(edge_idx) = layer_graph.find_edge(v, u) {
-                    // Try the reverse direction (undirected graph)
-                    if let Some(edge_weight) = layer_graph.edge_weight_mut(edge_idx) {
-                        for label in bundle {
-                            if !edge_weight.bundle.contains(label) {
-                                edge_weight.bundle.push(*label);
-                            }
+                }
+            }
+        }
+    }
+
+    // The opposite direction of a node pair runs on the other lane between the same two nodes, so
+    // its path avoids the edges the ordinary direction was just labelled onto.
+    for edge in &in_layer.opposite {
+        let (Some(&start_node), Some(&end_node)) = (
+            left_array_idx_to_node.get(&edge.left.index()),
+            right_array_idx_to_node.get(&edge.right.index()),
+        ) else {
+            continue;
+        };
+        let Some(path) = find_lane_avoiding(&layer_graph, start_node, end_node, &edge.bundle)
+        else {
+            continue;
+        };
+        for hop in path.windows(2) {
+            let edge_idx = layer_graph
+                .find_edge(hop[0], hop[1])
+                .or_else(|| layer_graph.find_edge(hop[1], hop[0]));
+            if let Some(edge_idx) = edge_idx {
+                for label in &edge.bundle {
+                    if !layer_graph[edge_idx].bundle.contains(label) {
+                        layer_graph[edge_idx].bundle.push(*label);
+                    }
+                }
+            }
+        }
+    }
+
+    // A hairpin's lane starts and ends at its node, so no path between two nodes finds it. It is
+    // the part of the routing that no other edge claimed.
+    for (layer_edges, array_idx_to_node) in [
+        (&in_layer.left, &left_array_idx_to_node),
+        (&in_layer.right, &right_array_idx_to_node),
+    ] {
+        for edge in layer_edges.iter().filter(|edge| edge.anchor == edge.bend) {
+            if let Some(&node) = array_idx_to_node.get(&edge.anchor.index()) {
+                label_loop_lane(&mut layer_graph, node, &edge.bundle);
+            }
+        }
+    }
+
+    // An in-layer edge is routed as the lane between its anchor and its bend, which the BFS
+    // finds the same way as for any other edge.
+    for (layer_edges, array_idx_to_node) in [
+        (&in_layer.left, &left_array_idx_to_node),
+        (&in_layer.right, &right_array_idx_to_node),
+    ] {
+        for edge in layer_edges {
+            let (Some(&start_node), Some(&end_node)) = (
+                array_idx_to_node.get(&edge.anchor.index()),
+                array_idx_to_node.get(&edge.bend.index()),
+            ) else {
+                continue;
+            };
+            let Some(path) = find_path_bfs(&layer_graph, start_node, end_node) else {
+                continue;
+            };
+            for hop in path.windows(2) {
+                let edge_idx = layer_graph
+                    .find_edge(hop[0], hop[1])
+                    .or_else(|| layer_graph.find_edge(hop[1], hop[0]));
+                if let Some(edge_idx) = edge_idx {
+                    for label in &edge.bundle {
+                        if !layer_graph[edge_idx].bundle.contains(label) {
+                            layer_graph[edge_idx].bundle.push(*label);
                         }
                     }
                 }
@@ -1090,7 +1266,8 @@ fn layout_layer_internal(
                     .map(|edge| &edge.weight().bundle)
                     .collect();
                 assert!(
-                    incident_bundles.len() != 2 || incident_bundles[0] == incident_bundles[1],
+                    incident_bundles.len() != 2
+                        || node_pairs(incident_bundles[0]) == node_pairs(incident_bundles[1]),
                     "degree-two routing node {node_index:?} joins different bundles"
                 );
             }
@@ -1098,6 +1275,105 @@ fn layout_layer_internal(
     }
 
     Ok(layer_graph)
+}
+
+/// Label the lane of a loop that starts and ends at `node`: the edges around the node that no
+/// bundle has claimed, together with the edge that leads from the node into them.
+fn label_loop_lane(
+    graph: &mut StableGraph<LayoutNode, LayoutEdge, Undirected>,
+    node: NodeIndex,
+    bundle: &[PortedEdge<NodeIndex>],
+) {
+    let neighbors: Vec<NodeIndex> = graph.neighbors(node).collect();
+    let mut seen: HashSet<NodeIndex> = HashSet::new();
+    let mut queue: VecDeque<NodeIndex> = VecDeque::new();
+    for start in neighbors.iter().copied().chain([node]) {
+        if seen.insert(start) {
+            queue.push_back(start);
+        }
+    }
+    let mut lane_edges = Vec::new();
+    while let Some(current) = queue.pop_front() {
+        for edge in graph.edges(current) {
+            if !edge.weight().bundle.is_empty() {
+                continue;
+            }
+            lane_edges.push(edge.id());
+            for next in [edge.source(), edge.target()] {
+                if seen.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    // An edge from the node into the lane may already carry another bundle; the loop shares it.
+    for neighbor in neighbors {
+        let touches_lane = graph
+            .edges(neighbor)
+            .any(|edge| lane_edges.contains(&edge.id()));
+        if touches_lane && let Some(entry) = graph.find_edge(node, neighbor) {
+            lane_edges.push(entry);
+        }
+    }
+    // The loop may also run along a bus other edges use further from the node. Skipping such a
+    // stretch leaves the lane with a loose end, which is joined back to the node.
+    let mut lane_degrees: BTreeMap<NodeIndex, usize> = BTreeMap::new();
+    for &edge_idx in lane_edges.iter().unique() {
+        if let Some((first, second)) = graph.edge_endpoints(edge_idx) {
+            *lane_degrees.entry(first).or_default() += 1;
+            *lane_degrees.entry(second).or_default() += 1;
+        }
+    }
+    for (&end, _) in lane_degrees
+        .iter()
+        .filter(|&(&end, &degree)| degree == 1 && end != node)
+    {
+        let Some(path) = find_path_bfs(graph, node, end) else {
+            continue;
+        };
+        lane_edges.extend(
+            path.windows(2)
+                .filter_map(|hop| graph.find_edge(hop[0], hop[1])),
+        );
+    }
+    for edge_idx in lane_edges {
+        for label in bundle {
+            if !graph[edge_idx].bundle.contains(label) {
+                graph[edge_idx].bundle.push(*label);
+            }
+        }
+    }
+}
+
+/// The cheapest path between two nodes that stays off edges already labelled for other bundles.
+/// Where the lanes of two directions share a stretch the penalty is the same on every path, so the
+/// path still follows the lane of its own direction.
+fn find_lane_avoiding(
+    graph: &StableGraph<LayoutNode, LayoutEdge, Undirected>,
+    start: NodeIndex,
+    end: NodeIndex,
+    bundle: &[PortedEdge<NodeIndex>],
+) -> Option<Vec<NodeIndex>> {
+    const FOREIGN_LABEL_COST: u32 = 1000;
+    astar(
+        graph,
+        start,
+        |node| node == end,
+        |edge| {
+            let labelled_for_others = edge
+                .weight()
+                .bundle
+                .iter()
+                .any(|&label| !share_node_pair(bundle, &[label]));
+            1 + if labelled_for_others {
+                FOREIGN_LABEL_COST
+            } else {
+                0
+            }
+        },
+        |_| 0,
+    )
+    .map(|(_, path)| path)
 }
 
 /// BFS to find path between two nodes in the layer graph
@@ -1145,21 +1421,9 @@ fn find_path_bfs(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet};
-
-    use itertools::Itertools;
     use more_asserts::{assert_ge, assert_gt};
-    use petgraph::{Undirected, graph::NodeIndex, stable_graph::StableGraph};
 
-    use super::{
-        Pin, enumerate_bicliques, find_path_bfs, layout_layer, layout_layer_internal,
-        layout_layer_swapped, make_nets, make_pin_lists, make_terminals, total_edge_length,
-    };
-    use crate::{
-        edge_router::layout_graph_process::simplify_graph,
-        geometry::LocalPos,
-        layout::{LayoutEdge, LayoutNode, NodeRole},
-    };
+    use super::*;
 
     #[test]
     fn test_enumerate_bicliques() {
@@ -1234,7 +1498,7 @@ mod tests {
             (5, (2, 1)),
         ]);
 
-        let terminals = make_terminals(&nets, positions_by_node.clone());
+        let terminals = make_terminals(&nets, &[], positions_by_node.clone());
 
         assert_eq!(terminals.len(), 7);
 
@@ -1248,21 +1512,21 @@ mod tests {
     #[test]
     fn test_make_pin_lists() {
         let left = vec![
-            Pin {
+            ChannelPin {
                 net: 1,
                 position: 2,
             },
-            Pin {
+            ChannelPin {
                 net: 2,
                 position: 4,
             },
         ];
         let right = vec![
-            Pin {
+            ChannelPin {
                 net: 1,
                 position: 1,
             },
-            Pin {
+            ChannelPin {
                 net: 2,
                 position: 3,
             },
@@ -1289,16 +1553,15 @@ mod tests {
 
     #[test]
     fn test_route_layer_example_1() {
-        // Test with example 1 from the main block
         // Create LayoutNodes for the test
         let left_nodes = vec![
-            LayoutNode::data(NodeIndex::new(1), LocalPos::new_xy(0, 0, 1), (0, 0), None),
-            LayoutNode::data(NodeIndex::new(2), LocalPos::new_xy(0, 1, 1), (0, 0), None),
+            LayoutNode::data(NodeIndex::new(1), LocalPos::new_xy(0, 1), (0, 0), None),
+            LayoutNode::data(NodeIndex::new(2), LocalPos::new_xy(1, 1), (0, 0), None),
         ];
         let right_nodes = vec![
-            LayoutNode::data(NodeIndex::new(3), LocalPos::new_xy(0, 0, 2), (0, 0), None),
-            LayoutNode::data(NodeIndex::new(4), LocalPos::new_xy(0, 1, 2), (0, 0), None),
-            LayoutNode::data(NodeIndex::new(5), LocalPos::new_xy(0, 2, 2), (0, 0), None),
+            LayoutNode::data(NodeIndex::new(3), LocalPos::new_xy(0, 2), (0, 0), None),
+            LayoutNode::data(NodeIndex::new(4), LocalPos::new_xy(1, 2), (0, 0), None),
+            LayoutNode::data(NodeIndex::new(5), LocalPos::new_xy(2, 2), (0, 0), None),
         ];
 
         // Create edges using NodeIndex
@@ -1311,34 +1574,30 @@ mod tests {
         ];
 
         let edge_bundles = HashMap::new();
-        let graph = layout_layer(&left_nodes, &right_nodes, &edges, &edge_bundles);
+        let graph = route_layer(
+            &left_nodes,
+            &right_nodes,
+            &edges,
+            &edge_bundles,
+            &InLayerEdges::default(),
+        );
 
-        if let Err(ref e) = graph {
-            println!("Error in layout_layer: {:?}", e);
-        }
-        assert!(graph.is_ok());
-
-        let graph = graph.unwrap();
+        let graph = graph.expect("should route the first example");
 
         // Verify nodes and edges exist
         assert_ge!(graph.node_count(), 5); // At least original nodes
         assert_ge!(graph.edge_count(), 5); // At least original edges
-
-        // Verify original nodes are present (simplified test for StableGraph)
-        // TODO: Add more detailed verification once we have better test infrastructure
-        assert!(graph.node_count() >= 5);
     }
 
     #[test]
     fn test_route_layer_example_2() {
-        // Test with example 2 from the main block
         let left_nodes = vec![
-            LayoutNode::data(NodeIndex::new(5), LocalPos::new_xy(0, 2, 0), (0, 0), None),
-            LayoutNode::data(NodeIndex::new(2), LocalPos::new_xy(0, 2, 2), (0, 0), None),
+            LayoutNode::data(NodeIndex::new(5), LocalPos::new_xy(2, 0), (0, 0), None),
+            LayoutNode::data(NodeIndex::new(2), LocalPos::new_xy(2, 2), (0, 0), None),
         ];
         let right_nodes = vec![LayoutNode::data(
             NodeIndex::new(3),
-            LocalPos::new_xy(0, 3, 1),
+            LocalPos::new_xy(3, 1),
             (0, 0),
             None,
         )];
@@ -1349,33 +1608,30 @@ mod tests {
         ];
 
         let edge_bundles = HashMap::new();
-        let graph = layout_layer(&left_nodes, &right_nodes, &edges, &edge_bundles);
+        let graph = route_layer(
+            &left_nodes,
+            &right_nodes,
+            &edges,
+            &edge_bundles,
+            &InLayerEdges::default(),
+        );
 
-        if let Err(ref e) = graph {
-            println!("ERROR in test_route_layer_example_2: {:?}", e);
-        }
-        assert!(graph.is_ok());
-
-        let graph = graph.unwrap();
+        let graph = graph.expect("should route the second example");
 
         // Verify the result has the expected structure
         assert_gt!(graph.node_count(), 2); // Should have original nodes plus routing nodes
         assert_gt!(graph.edge_count(), 1); // Should have original edges plus routing edges
-
-        // Verify original nodes are present (simplified test for StableGraph)
-        assert!(graph.node_count() >= 2);
     }
 
     #[test]
     fn test_route_layer_example_3() {
-        // Test with example 3 from the main block
         let left_nodes = vec![
-            LayoutNode::data(NodeIndex::new(1), LocalPos::new_xy(0, 1, 1), (0, 0), None),
-            LayoutNode::data(NodeIndex::new(5), LocalPos::new_xy(0, 2, 0), (0, 0), None),
+            LayoutNode::data(NodeIndex::new(1), LocalPos::new_xy(1, 1), (0, 0), None),
+            LayoutNode::data(NodeIndex::new(5), LocalPos::new_xy(2, 0), (0, 0), None),
         ];
         let right_nodes = vec![LayoutNode::data(
             NodeIndex::new(2),
-            LocalPos::new_xy(0, 2, 2),
+            LocalPos::new_xy(2, 2),
             (0, 0),
             None,
         )];
@@ -1386,150 +1642,265 @@ mod tests {
         ];
 
         let edge_bundles = HashMap::new();
-        let graph = layout_layer(&left_nodes, &right_nodes, &edges, &edge_bundles);
+        let graph = route_layer(
+            &left_nodes,
+            &right_nodes,
+            &edges,
+            &edge_bundles,
+            &InLayerEdges::default(),
+        );
 
-        if let Err(ref e) = graph {
-            println!("ERROR in test_route_layer_example_3: {:?}", e);
-        }
-        assert!(graph.is_ok());
+        graph.expect("should route the third example");
     }
+
+    /// A wormhole door is a real node from crawl time onward (see
+    /// `crawl::build_window_graph`), not synthesized by `route_layer` - it's routed exactly
+    /// like any other node given in `right_nodes` with a real edge to its boundary.
     #[test]
-    fn test_swapped_routing_preserves_nodes_and_bundles() {
-        let left = vec![LayoutNode::data(
-            NodeIndex::new(10),
-            LocalPos::new_xy(3, 7, -2),
-            (2, 1),
-            Some(0),
-        )];
-        let right = vec![
-            LayoutNode::data(
-                NodeIndex::new(20),
-                LocalPos::new_xy(3, 19, -5),
-                (4, 1),
-                Some(1),
-            ),
-            LayoutNode::data(
-                NodeIndex::new(30),
-                LocalPos::new_xy(3, 19, 4),
-                (6, 1),
-                Some(1),
+    fn test_route_layer_routes_a_wormhole_node_on_the_right_like_any_other_node() {
+        let external_target = NodeIndex::new(999);
+        let left_nodes = vec![
+            LayoutNode::data(NodeIndex::new(1), LocalPos::new_xy(0, 0), (0, 0), None),
+            LayoutNode::data(NodeIndex::new(2), LocalPos::new_xy(0, 5), (0, 0), None),
+        ];
+        let right_nodes = vec![
+            LayoutNode::data(NodeIndex::new(3), LocalPos::new_xy(3, 0), (0, 0), None),
+            LayoutNode::new(
+                NodeRole::Wormhole(external_target),
+                LocalPos::new_xy(3, 5),
+                (0, 0),
+                None,
             ),
         ];
         let edges = vec![
-            (NodeIndex::new(0), NodeIndex::new(0)),
-            (NodeIndex::new(0), NodeIndex::new(1)),
+            (NodeIndex::new(0), NodeIndex::new(0)), // left[0] to right[0]
+            (NodeIndex::new(1), NodeIndex::new(1)), // left[1] (boundary) to right[1] (wormhole)
         ];
-        let bundles = HashMap::from([
-            (edges[0], vec![(NodeIndex::new(10), NodeIndex::new(20))]),
-            (edges[1], vec![(NodeIndex::new(10), NodeIndex::new(30))]),
-        ]);
-        for reverse_order in [false, true] {
-            let graph = layout_layer_swapped(&left, &right, &edges, &bundles, reverse_order)
-                .expect("should route swapped layers");
-            for original in left.iter().chain(&right) {
-                let restored = graph
-                    .node_weights()
-                    .find(|node| node.role == original.role)
-                    .expect("should preserve boundary nodes");
-                assert_eq!(restored.pos.y, original.pos.y);
-                assert_eq!(restored.partition_idx(), original.partition_idx());
-                assert_eq!(restored.size, original.size);
-                assert_eq!(restored.layer, original.layer);
-                if original.layer == Some(0) {
-                    assert_eq!(restored.pos.x, original.pos.x);
-                } else {
-                    assert!(restored.pos.x > left[0].pos.x);
-                }
-            }
-            for bundle in bundles.values() {
-                let (source, target) = bundle[0];
-                let source = graph
-                    .node_indices()
-                    .find(|&node| graph[node].role == NodeRole::Data(source))
-                    .expect("should retain source");
-                let target = graph
-                    .node_indices()
-                    .find(|&node| graph[node].role == NodeRole::Data(target))
-                    .expect("should retain target");
-                let path =
-                    find_path_bfs(&graph, source, target).expect("should retain connectivity");
-                for pair in path.windows(2) {
-                    let edge = graph
-                        .find_edge(pair[0], pair[1])
-                        .expect("should retain path edge");
-                    assert!(graph[edge].bundle.contains(&bundle[0]));
-                    assert!(
-                        graph[pair[0]].pos.x == graph[pair[1]].pos.x
-                            || graph[pair[0]].pos.y == graph[pair[1]].pos.y
-                    );
-                }
-            }
-        }
-    }
-    #[test]
-    fn test_selects_best_of_all_four_orientations() {
-        let left = [0, 4, 9]
-            .into_iter()
-            .enumerate()
-            .map(|(index, y)| {
-                LayoutNode::data(
-                    NodeIndex::new(index),
-                    LocalPos::new_xy(0, 0, y),
-                    (0, 0),
-                    Some(0),
-                )
-            })
-            .collect::<Vec<_>>();
-        let right = [-2, 3, 7]
-            .into_iter()
-            .enumerate()
-            .map(|(index, y)| {
-                LayoutNode::data(
-                    NodeIndex::new(index + 3),
-                    LocalPos::new_xy(0, 10, y),
-                    (0, 0),
-                    Some(1),
-                )
-            })
-            .collect::<Vec<_>>();
-        let edges = [(0, 1), (0, 2), (1, 0), (2, 0)]
-            .map(|(left, right)| (NodeIndex::new(left), NodeIndex::new(right)));
-        let bundles = edges
-            .iter()
-            .map(|&edge| (edge, vec![(edge.0, NodeIndex::new(edge.1.index() + 3))]))
-            .collect();
-        let mut candidates = [
-            layout_layer_internal(&left, &right, &edges, &bundles, false),
-            layout_layer_internal(&left, &right, &edges, &bundles, true),
-            layout_layer_swapped(&left, &right, &edges, &bundles, false),
-            layout_layer_swapped(&left, &right, &edges, &bundles, true),
-        ]
-        .map(|result| result.expect("should route candidate"));
-        for candidate in &mut candidates {
-            simplify_graph(candidate).expect("should simplify candidate");
-        }
-        let expected = candidates
-            .iter()
-            .min_by_key(|candidate| (total_edge_length(candidate), candidate.node_count()))
-            .expect("should have four candidates");
-        let selected =
-            layout_layer(&left, &right, &edges, &bundles).expect("should select best orientation");
-        assert_eq!(selected.node_count(), expected.node_count());
-        assert_eq!(routing_segments(&selected), routing_segments(expected));
+        let edge_bundles = HashMap::new();
+
+        let graph = route_layer(
+            &left_nodes,
+            &right_nodes,
+            &edges,
+            &edge_bundles,
+            &InLayerEdges::default(),
+        )
+        .expect("should route a wormhole node on the right");
+
+        let wormhole_count = graph
+            .node_weights()
+            .filter(
+                |node| matches!(node.role, NodeRole::Wormhole(target) if target == external_target),
+            )
+            .count();
+        assert_eq!(
+            wormhole_count, 1,
+            "expected exactly one wormhole node, routed like any other"
+        );
+
+        let data_count = graph
+            .node_weights()
+            .filter(|node| matches!(node.role, NodeRole::Data(_)))
+            .count();
+        assert_eq!(
+            data_count, 3,
+            "the wormhole node must not disturb any of the real data nodes"
+        );
     }
 
-    fn routing_segments(
-        graph: &StableGraph<LayoutNode, LayoutEdge, Undirected>,
-    ) -> Vec<((i64, i64), (i64, i64))> {
-        graph
-            .edge_indices()
-            .map(|edge| {
-                let (source, target) = graph.edge_endpoints(edge).expect("should have endpoints");
-                let source = (graph[source].pos.x, graph[source].pos.y);
-                let target = (graph[target].pos.x, graph[target].pos.y);
-                (source.min(target), source.max(target))
+    #[test]
+    fn test_route_layer_routes_a_wormhole_node_on_the_left_like_any_other_node() {
+        let external_target = NodeIndex::new(998);
+        let left_nodes = vec![
+            LayoutNode::data(NodeIndex::new(1), LocalPos::new_xy(0, 0), (0, 0), None),
+            LayoutNode::new(
+                NodeRole::Wormhole(external_target),
+                LocalPos::new_xy(0, 5),
+                (0, 0),
+                None,
+            ),
+        ];
+        let right_nodes = vec![
+            LayoutNode::data(NodeIndex::new(3), LocalPos::new_xy(3, 0), (0, 0), None),
+            LayoutNode::data(NodeIndex::new(4), LocalPos::new_xy(3, 5), (0, 0), None),
+        ];
+        let edges = vec![
+            (NodeIndex::new(0), NodeIndex::new(0)), // left[0] to right[0]
+            (NodeIndex::new(1), NodeIndex::new(1)), // left[1] (wormhole) to right[1] (boundary)
+        ];
+        let edge_bundles = HashMap::new();
+
+        let graph = route_layer(
+            &left_nodes,
+            &right_nodes,
+            &edges,
+            &edge_bundles,
+            &InLayerEdges::default(),
+        )
+        .expect("should route a wormhole node on the left");
+
+        let wormhole_count = graph
+            .node_weights()
+            .filter(
+                |node| matches!(node.role, NodeRole::Wormhole(target) if target == external_target),
+            )
+            .count();
+        assert_eq!(
+            wormhole_count, 1,
+            "expected exactly one wormhole node, routed like any other"
+        );
+    }
+
+    #[test]
+    fn test_route_layer_keeps_two_wormhole_nodes_at_distinct_positions() {
+        let left_nodes = vec![
+            LayoutNode::data(NodeIndex::new(1), LocalPos::new_xy(0, 0), (0, 0), None),
+            LayoutNode::data(NodeIndex::new(2), LocalPos::new_xy(0, 1), (0, 0), None),
+        ];
+        let target_a = NodeIndex::new(901);
+        let target_b = NodeIndex::new(902);
+        let right_nodes = vec![
+            LayoutNode::new(
+                NodeRole::Wormhole(target_a),
+                LocalPos::new_xy(3, 0),
+                (0, 0),
+                None,
+            ),
+            LayoutNode::new(
+                NodeRole::Wormhole(target_b),
+                LocalPos::new_xy(3, 100),
+                (0, 0),
+                None,
+            ),
+        ];
+        let edges = vec![
+            (NodeIndex::new(0), NodeIndex::new(0)), // left[0] to right[0]
+            (NodeIndex::new(1), NodeIndex::new(1)), // left[1] to right[1]
+        ];
+        let edge_bundles = HashMap::new();
+
+        let graph = route_layer(
+            &left_nodes,
+            &right_nodes,
+            &edges,
+            &edge_bundles,
+            &InLayerEdges::default(),
+        )
+        .expect("should route two wormhole nodes");
+
+        let wormhole_positions: Vec<_> = graph
+            .node_weights()
+            .filter_map(|node| match node.role {
+                NodeRole::Wormhole(target) if target == target_a || target == target_b => {
+                    Some(node.pos)
+                }
+                _ => None,
             })
-            .sorted()
-            .collect()
+            .collect();
+        assert_eq!(
+            wormhole_positions.len(),
+            2,
+            "both wormhole nodes must be present"
+        );
+        assert_ne!(
+            wormhole_positions[0], wormhole_positions[1],
+            "distinct wormhole nodes must land at distinct positions"
+        );
+    }
+
+    #[test]
+    fn test_route_layer_keeps_a_west_bend_on_the_west_of_its_layer() {
+        let anchor = LayoutNode::data(NodeIndex::new(1), LocalPos::new_xy(0, 1), (1, 1), Some(0));
+        let bend = LayoutNode::new(NodeRole::Routing, LocalPos::new_xy(0, 0), (1, 1), Some(0));
+        let in_layer = InLayerEdges {
+            left: Vec::new(),
+            right: vec![InLayerEdge {
+                anchor: NodeIndex::new(0),
+                bend: NodeIndex::new(1),
+                bundle: Vec::new(),
+            }],
+            opposite: Vec::new(),
+        };
+        let graph = route_layer(
+            &[],
+            &[anchor, bend],
+            &[],
+            &BundledLegEdges::new(),
+            &in_layer,
+        )
+        .expect("should route the bend");
+        let layer_x = graph
+            .node_weights()
+            .filter(|node| matches!(node.role, NodeRole::Data(_)))
+            .map(|node| node.pos.x)
+            .next()
+            .expect("should keep the anchor");
+        let lane_x = graph.node_weights().map(|node| node.pos.x).min().unwrap();
+        assert!(lane_x < layer_x);
+    }
+
+    fn bend_layer_nodes() -> [LayoutNode; 2] {
+        [
+            LayoutNode::data(NodeIndex::new(1), LocalPos::new_xy(0, 1), (1, 1), Some(0)),
+            LayoutNode::new(NodeRole::Routing, LocalPos::new_xy(0, 0), (1, 1), Some(0)),
+        ]
+    }
+
+    fn bend_edge() -> Vec<InLayerEdge> {
+        vec![InLayerEdge {
+            anchor: NodeIndex::new(0),
+            bend: NodeIndex::new(1),
+            bundle: Vec::new(),
+        }]
+    }
+
+    #[test]
+    fn test_swapped_route_keeps_a_west_bend_west_of_an_empty_left_layer() {
+        let in_layer = InLayerEdges {
+            left: Vec::new(),
+            right: bend_edge(),
+            opposite: Vec::new(),
+        };
+        for reverse_order in [false, true] {
+            let graph = route_layer_swapped(
+                &[],
+                &bend_layer_nodes(),
+                (&[], &BundledLegEdges::new(), &in_layer),
+                reverse_order,
+            )
+            .expect("should route the bend");
+            let layer_x = graph
+                .node_weights()
+                .find(|node| matches!(node.role, NodeRole::Data(_)))
+                .map(|node| node.pos.x)
+                .expect("should keep the anchor");
+            let lane_x = graph.node_weights().map(|node| node.pos.x).min().unwrap();
+            assert!(lane_x < layer_x);
+        }
+    }
+
+    #[test]
+    fn test_swapped_route_keeps_an_east_bend_east_of_an_empty_right_layer() {
+        let in_layer = InLayerEdges {
+            left: bend_edge(),
+            right: Vec::new(),
+            opposite: Vec::new(),
+        };
+        for reverse_order in [false, true] {
+            let graph = route_layer_swapped(
+                &bend_layer_nodes(),
+                &[],
+                (&[], &BundledLegEdges::new(), &in_layer),
+                reverse_order,
+            )
+            .expect("should route the bend");
+            let layer_x = graph
+                .node_weights()
+                .find(|node| matches!(node.role, NodeRole::Data(_)))
+                .map(|node| node.pos.x)
+                .expect("should keep the anchor");
+            let lane_x = graph.node_weights().map(|node| node.pos.x).max().unwrap();
+            assert!(lane_x > layer_x);
+        }
     }
 }

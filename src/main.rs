@@ -2,7 +2,7 @@
 use std::{
     fmt::Debug,
     fs::File,
-    io::{self, BufReader, IsTerminal},
+    io::{self, BufReader, BufWriter, IsTerminal},
     ops::Deref,
     path::PathBuf,
     str,
@@ -28,9 +28,15 @@ use r#gen::{
     theme::init_theme,
     updates::gaf::transform_csv_to_fasta,
     views::{
-        block_group::view_block_group,
-        block_group_inline::{show_inline_block_group_widget, show_inline_diff_graph_widget},
+        block_group::{
+            BlockGroupLookup, BlockGroupViewOptions, find_block_group, view_block_group,
+        },
+        block_group_inline::{
+            InlineOutcome, PlotSize, show_inline_block_group_widget, show_inline_diff_graph_widget,
+            write_block_group_png, write_diff_graph_png,
+        },
         diff::{view_diff, view_diff_graph},
+        diff_graph::DiffLegend,
         operations::view_operations,
         patch::view_patch,
         tui_runtime::install_global_panic_hook,
@@ -294,6 +300,10 @@ fn call_cli() -> Result<(), Box<dyn std::error::Error>> {
             position,
             full,
             height,
+            png,
+            png_columns,
+            png_rows,
+            png_scale,
         }) => {
             let collection_name = &resolve_initial_collection(
                 graph_conn,
@@ -315,17 +325,35 @@ fn call_cli() -> Result<(), Box<dyn std::error::Error>> {
                     history_ref.as_deref(),
                 )?;
                 let title = format!("{graph_name}: query {query_name} against base {base_name}");
+                if let Some(png_path) = png {
+                    let mut file = BufWriter::new(File::create(&png_path)?);
+                    write_diff_graph_png(
+                        graph_conn,
+                        &workspace,
+                        &diff.graph,
+                        PlotSize {
+                            columns: png_columns,
+                            rows: png_rows,
+                            scale: usize::from(png_scale),
+                        },
+                        &mut file,
+                    )?;
+                    println!("Wrote {}", png_path.display());
+                    return Ok(());
+                }
+                let legend = DiffLegend::between(&query_name, &base_name);
                 if full {
-                    view_diff_graph(graph_conn, db_context.workspace(), &diff.graph, title)?;
+                    view_diff_graph(graph_conn, &workspace, &diff.graph, title, &legend)?;
                 } else {
                     match show_inline_diff_graph_widget(
                         graph_conn,
-                        db_context.workspace(),
+                        &workspace,
                         &diff.graph,
+                        &legend,
                         clamp_inline_view_height(height),
                     ) {
                         Ok(true) => {
-                            view_diff_graph(graph_conn, db_context.workspace(), &diff.graph, title)?
+                            view_diff_graph(graph_conn, &workspace, &diff.graph, title, &legend)?
                         }
                         Ok(false) => {}
                         Err(error) => eprintln!("Error showing inline widget: {error}"),
@@ -334,55 +362,81 @@ fn call_cli() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
 
+            if let Some(png_path) = png {
+                let (Some(name), Some(sample_name)) = (graph.as_ref(), sample.as_ref()) else {
+                    return Err(anyhow!("--png needs a graph name and --sample").into());
+                };
+                let block_group = find_block_group(
+                    graph_conn,
+                    &BlockGroupLookup {
+                        collection_name,
+                        sample_name,
+                        name,
+                        history_ref: history_ref.as_deref(),
+                    },
+                )?;
+                let mut file = BufWriter::new(File::create(&png_path)?);
+                write_block_group_png(
+                    graph_conn,
+                    &workspace,
+                    block_group.id,
+                    history_ref.as_deref(),
+                    PlotSize {
+                        columns: png_columns,
+                        rows: png_rows,
+                        scale: usize::from(png_scale),
+                    },
+                    &mut file,
+                )?;
+                println!("Wrote {}", png_path.display());
+                return Ok(());
+            }
+
             if !full && let (Some(name), Some(sample_name)) = (graph.as_ref(), sample.as_ref()) {
                 // Use the inline widget by default if a graph is specified
-                let block_group = BlockGroup::get_by_name(
+                let block_group = find_block_group(
                     graph_conn,
-                    collection_name,
-                    sample_name,
-                    name,
-                    history_ref.as_deref(),
-                );
+                    &BlockGroupLookup {
+                        collection_name,
+                        sample_name,
+                        name,
+                        history_ref: history_ref.as_deref(),
+                    },
+                )?;
 
-                match block_group {
-                    Ok(bg) => {
-                        let current_path = BlockGroup::get_current_path(
+                let current_path = BlockGroup::get_current_path(
+                    graph_conn,
+                    &block_group.id,
+                    history_ref.as_deref(),
+                )?;
+                match show_inline_block_group_widget(
+                    graph_conn,
+                    &workspace,
+                    block_group.id,
+                    vec![current_path],
+                    clamp_inline_view_height(height),
+                    history_ref.as_deref(),
+                ) {
+                    Ok(InlineOutcome::OpenFullViewer(controller)) => {
+                        // User requested upgrade to full TUI, which keeps drawing the
+                        // inline widget's graph
+                        view_block_group(
                             graph_conn,
-                            &bg.id,
-                            history_ref.as_deref(),
+                            config_conn,
+                            &workspace,
+                            BlockGroupViewOptions {
+                                name: graph,
+                                sample_name: sample,
+                                collection_name,
+                                position,
+                                history_ref: history_ref.as_deref(),
+                                controller: Some(controller),
+                            },
                         )?;
-                        match show_inline_block_group_widget(
-                            graph_conn,
-                            db_context.workspace(),
-                            bg.id,
-                            vec![current_path],
-                            clamp_inline_view_height(height),
-                            history_ref.as_deref(),
-                        ) {
-                            Ok(true) => {
-                                // User requested upgrade to full TUI
-                                view_block_group(
-                                    graph_conn,
-                                    config_conn,
-                                    &workspace,
-                                    graph,
-                                    sample,
-                                    collection_name,
-                                    position,
-                                    history_ref.as_deref(),
-                                )?;
-                            }
-                            Ok(false) => {}
-                            Err(e) => {
-                                eprintln!("Error showing inline widget: {}", e);
-                            }
-                        }
                     }
-                    Err(_) => {
-                        eprintln!(
-                            "No block group found with name {:?} and sample {:?} in collection {}",
-                            name, sample_name, collection_name
-                        );
+                    Ok(InlineOutcome::Closed) => {}
+                    Err(e) => {
+                        eprintln!("Error showing inline widget: {}", e);
                     }
                 }
             } else {
@@ -391,11 +445,14 @@ fn call_cli() -> Result<(), Box<dyn std::error::Error>> {
                     graph_conn,
                     config_conn,
                     &workspace,
-                    graph,
-                    sample,
-                    collection_name,
-                    position,
-                    history_ref.as_deref(),
+                    BlockGroupViewOptions {
+                        name: graph,
+                        sample_name: sample,
+                        collection_name,
+                        position,
+                        history_ref: history_ref.as_deref(),
+                        controller: None,
+                    },
                 )?;
             }
             Ok(())

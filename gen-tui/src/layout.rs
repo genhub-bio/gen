@@ -1,23 +1,22 @@
-use std::{collections::HashMap, hash::Hash};
-
-use gen_sugiyama::{Config, Edge, Vertex, assign_coordinates, run_sugiyama_algorithm};
-use itertools::Itertools;
-use log::warn;
-use petgraph::{
-    Undirected,
-    graph::NodeIndex,
-    stable_graph::{StableDiGraph, StableGraph},
-    visit::{EdgeRef, IntoEdgeReferences, NodeIndexable},
+use std::{
+    collections::{HashMap, HashSet},
+    hash::Hash,
 };
-use rstar::{AABB, RTree};
+
+use petgraph::{
+    Direction,
+    graph::{EdgeIndex, NodeIndex},
+    stable_graph::StableDiGraph,
+    visit::EdgeRef,
+};
+use rust_sugiyama::{LayoutVertex, configure::Config, from_edges_with_dummies};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    distribute_nodes::{compress_dead_space, redistribute_horizontal_chains},
-    edge_router::route_graph::make_rectilinear,
-    geometry::{BigRect, LayoutObject, LayoutPos, LocalPos, PartitionIndex},
-    partition::{PartitionEdge, PartitionNode, StitchSide},
-    plotter::NodeSizer,
+    edge_ports::{NodeSide, PortedEdge},
+    geometry::{LocalPos, WorldPos, WorldRect},
+    layout_compaction::base_step,
+    window_graph::{WindowEdge, WindowGraph, WindowNode},
 };
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum VisualDetail {
@@ -26,19 +25,8 @@ pub enum VisualDetail {
     Truncated,
 }
 
-impl VisualDetail {
-    /// Convert VisualDetail enum to array index for layout storage
-    pub fn as_index(self) -> usize {
-        match self {
-            VisualDetail::Minimal => 0,
-            VisualDetail::Full => 1,
-            VisualDetail::Truncated => 2,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct JunctionSymbol {
+pub(crate) struct JunctionSymbol {
     pub index: u8,
 }
 
@@ -113,7 +101,7 @@ impl JunctionSymbol {
     }
 
     /// Get the heavy routing glyph character for this index
-    pub fn heavy_glyph(&self) -> char {
+    pub(crate) fn heavy_glyph(&self) -> char {
         Self::HEAVY_ROUTING_GLYPHS
             .get(self.index as usize)
             .copied()
@@ -121,7 +109,7 @@ impl JunctionSymbol {
     }
 
     /// Get the dashed routing glyph character for this index
-    pub fn dashed_glyph(&self) -> char {
+    pub(crate) fn dashed_glyph(&self) -> char {
         Self::DASHED_ROUTING_GLYPHS
             .get(self.index as usize)
             .copied()
@@ -141,7 +129,42 @@ impl JunctionSymbol {
 pub enum NodeRole {
     Data(NodeIndex),
     Routing, // No stored data - glyph computed on-the-fly from connectivity
-    Stitch(StitchSide),
+    /// Layered boundary door whose payload is its off-window navigation target.
+    Wormhole(NodeIndex),
+    /// Virtual node upstream of every pure source of a window, which gives the layering a single
+    /// entry point. It and its edges are removed from the structure before assembly, so no
+    /// assembled layout contains one.
+    Source,
+    /// The mirror of [`Self::Source`], downstream of every pure sink of a window.
+    Sink,
+}
+
+/// The row used for vertical alignment and edge attachment. World Y increases upward.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerticalAnchor {
+    /// Center the node around its connection row (the historical layout).
+    #[default]
+    Center,
+    /// Place the top row on the connection row, with all remaining rows below it.
+    Top,
+}
+
+impl VerticalAnchor {
+    /// Offset from the connection row to the discrete rectangle center.
+    pub(crate) fn center_offset(self, height: u64) -> i64 {
+        match self {
+            Self::Center => 0,
+            Self::Top => -(height as i64 / 2),
+        }
+    }
+
+    /// The occupied rectangle around an attachment point; X remains centered.
+    pub fn rect(self, position: WorldPos, size: (u64, u64)) -> WorldRect {
+        WorldRect::from_center_and_size(
+            WorldPos::new(position.x, position.y + self.center_offset(size.1)),
+            size,
+        )
+    }
 }
 
 /// Layout graphs contain two types of nodes: nodes that represent the input nodes,
@@ -150,19 +173,67 @@ pub enum NodeRole {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayoutNode {
     pub role: NodeRole,
+    /// Edge attachment point: horizontal center and the selected vertical anchor.
     pub pos: LocalPos,
+    /// The row positioned at `pos.y`; remaining rows follow this anchor.
+    #[serde(default)]
+    pub vertical_anchor: VerticalAnchor,
     pub size: (u64, u64),
-    /// Layer information from Sugiyama algorithm. Only valid for Data nodes.
+    /// The Sugiyama layer column this node was assembled into. Every node assembled from a
+    /// window's structure has one - data, routing and wormhole nodes alike. Junctions reset it to
+    /// `None`, nodes the edge router adds never have one, and compaction re-snaps the layer of
+    /// Data nodes to the nearest anchor column.
     pub layer: Option<i32>,
+    /// Fixed horizontal offset of a curved side port from its layer's center column.
+    #[serde(default)]
+    pub(crate) side_port_offset: i64,
+    /// Data node whose row and column this side port follows during compaction.
+    #[serde(default)]
+    pub(crate) side_port_anchor: Option<NodeIndex<u32>>,
+    /// Sides with curved self-edges, used to reserve room beyond the visible node border.
+    #[serde(default)]
+    pub(crate) hairpin_west: bool,
+    #[serde(default)]
+    pub(crate) hairpin_east: bool,
+    /// A node this one stays a fixed number of rows from during vertical compaction, and that
+    /// number of rows (negative above it).
+    #[serde(default)]
+    pub(crate) row_tether: Option<(NodeIndex<u32>, i64)>,
+    /// A copy of a node shown once per neighbor (see `LayoutEngine::set_replicate_nodes`). It
+    /// is drawn and can be selected through the domain node it represents.
+    #[serde(default)]
+    pub is_replica: bool,
 }
 
 impl LayoutNode {
+    /// The occupied rectangle, translated by a world offset.
+    pub fn rect(&self, offset: WorldPos) -> WorldRect {
+        self.vertical_anchor.rect(
+            WorldPos::new(self.pos.x + offset.x, self.pos.y + offset.y),
+            self.size,
+        )
+    }
+
+    /// Minimum distance to the next node in increasing world Y, before any blank rows.
+    pub(crate) fn vertical_separation(&self, next: &Self) -> i64 {
+        base_step(self.size.1 as i64, next.size.1 as i64)
+            + self.vertical_anchor.center_offset(self.size.1)
+            - next.vertical_anchor.center_offset(next.size.1)
+    }
+
     pub fn new(role: NodeRole, pos: LocalPos, size: (u64, u64), layer: Option<i32>) -> Self {
         Self {
             role,
+            vertical_anchor: VerticalAnchor::Center,
             pos,
             size,
             layer,
+            side_port_offset: 0,
+            side_port_anchor: None,
+            hairpin_west: false,
+            hairpin_east: false,
+            row_tether: None,
+            is_replica: false,
         }
     }
 
@@ -178,40 +249,33 @@ impl LayoutNode {
     pub fn routing(pos: LocalPos, size: (u64, u64)) -> Self {
         Self::new(NodeRole::Routing, pos, size, None)
     }
-
-    pub fn stitch(side: StitchSide, pos: LocalPos, size: (u64, u64)) -> Self {
-        Self::new(NodeRole::Stitch(side), pos, size, None)
-    }
-
-    /// Get the partition index for this node
-    pub fn partition_idx(&self) -> PartitionIndex {
-        self.pos.partition_idx
-    }
 }
 
-/// LayoutEdge represents a bundle of edges as a vector of node index pairs.
-/// During layout, multiple edges may be bundled together for simplified visualization
-/// and routing purposes.
+/// One segment of a layout with the domain edges that run along it, its bundle. During layout,
+/// multiple edges may be bundled together for simplified visualization and routing purposes.
+/// Each entry names one domain edge in full, so membership alone says whether an edge uses the
+/// segment.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LayoutEdge {
-    pub bundle: Vec<(NodeIndex, NodeIndex)>,
+    pub bundle: Vec<PortedEdge<NodeIndex>>,
+    /// The side of its anchor that an edge between two nodes of one layer leaves from, for a
+    /// lateral bend: the vertical edge from a node to the routing node seated beside it. `None`
+    /// for an edge between layers. A curved layout draws it as a loop that bulges toward the side.
+    pub(crate) in_layer_side: Option<NodeSide>,
 }
 
 impl LayoutEdge {
-    pub fn new(source: NodeIndex, target: NodeIndex) -> Self {
+    pub fn new(domain_edge: PortedEdge<NodeIndex>) -> Self {
         Self {
-            bundle: vec![(source, target)],
+            bundle: vec![domain_edge],
+            in_layer_side: None,
         }
     }
 
     pub fn empty() -> Self {
-        Self { bundle: Vec::new() }
-    }
-
-    pub fn append(&mut self, source: NodeIndex, target: NodeIndex) {
-        let pair = (source, target);
-        if !self.bundle.contains(&pair) {
-            self.bundle.push(pair);
+        Self {
+            bundle: Vec::new(),
+            in_layer_side: None,
         }
     }
 }
@@ -222,502 +286,142 @@ impl Default for LayoutEdge {
     }
 }
 
-/// A single coordinate layout for a specific zoom level,
-/// has its own graph (undirected to allow for bidirectional edge routing),
-/// coordinates mapped to nodes, and a spatial index for all objects.
-#[derive(Clone, Serialize)]
-pub struct PartitionLayout {
-    pub graph: StableGraph<LayoutNode, LayoutEdge, Undirected, u32>,
-    /// Single spatial index that holds both domain and layout indices
-    #[serde(skip)]
-    pub spatial_index: RTree<LayoutObject>,
-    pub width: i64,
-    pub height: i64,
+/// Which window-graph node this vertex stands for. `None` marks a routing dummy: every dummy
+/// vertex here comes straight from `rust_sugiyama::from_edges_with_dummies`'s own
+/// crossing-minimized placement, not something gen-tui synthesizes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct StructureVertex {
+    pub(crate) input_node_idx: Option<NodeIndex<u32>>,
 }
 
-impl PartitionLayout {
-    /// Create a PartitionLayout for a regular partition (section)
-    pub fn for_section(
-        mut layout_graph: StableGraph<LayoutNode, LayoutEdge, Undirected, u32>,
-        vertex_spacing: f64,
-    ) -> Self {
-        log::trace!(
-            "for_section: input layout_graph has {} nodes, {} edges",
-            layout_graph.node_count(),
-            layout_graph.edge_count()
-        );
+/// Which window-graph edge (if any) this hop belongs to, so a dummy chain traces back to the
+/// domain edge it routes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StructureEdge {
+    pub(crate) domain_edge: WindowEdge,
+}
 
-        if let Err(e) = make_rectilinear(&mut layout_graph, vertex_spacing) {
-            log::warn!("Edge routing failed: {:?}", e);
-        }
+/// Cached, size-independent Sugiyama layers and routing vertices for one window.
+#[derive(Debug, Clone)]
+pub struct WindowStructure {
+    /// Post-layering vertex graph. Dummy routing vertices are present; each data vertex
+    /// carries the window-graph node index it stands for in `StructureVertex::input_node_idx`.
+    pub(crate) vertex_graph: StableDiGraph<StructureVertex, StructureEdge, u32>,
+    /// Per-layer vertex ordering from crossing minimization. The outer index is the layer;
+    /// the inner order is the within-layer ordering. Entries index `vertex_graph`.
+    pub(crate) vertex_layers: Vec<Vec<NodeIndex<u32>>>,
+}
 
-        // Remove dead space left behind by the Brandes-Köpf averaging step and
-        // by raw routing channel positions. This must happen before
-        // redistribution: once nodes are re-centered along their chains they
-        // straddle inter-column gaps and block compression.
-        compress_dead_space(&mut layout_graph, vertex_spacing);
-
-        // Redistribute nodes along horizontal chains after edge routing
-        redistribute_horizontal_chains(&mut layout_graph, vertex_spacing);
-
-        // Compress again: redistribution can vacate bands (e.g. a wide node
-        // moving out of an inflated column), reopening dead space.
-        compress_dead_space(&mut layout_graph, vertex_spacing);
-
-        let (dx, dy) = align_partition_to_origin(&mut layout_graph);
-
-        let spatial_index = Self::build_spatial_index(&layout_graph);
-
-        log::trace!(
-            "for_section: final layout_graph has {} nodes, {} edges, width: {}, height: {}",
-            layout_graph.node_count(),
-            layout_graph.edge_count(),
-            dx,
-            dy
-        );
-
-        Self {
-            graph: layout_graph,
-            spatial_index,
-            width: dx,
-            height: dy,
-        }
-    }
-
-    /// Create a PartitionLayout for an inter-partition space (bridge)
-    pub fn for_bridge(
-        mut layout_graph: StableGraph<LayoutNode, LayoutEdge, Undirected, u32>,
-        vertex_spacing: f64,
-    ) -> Self {
-        log::trace!("for_bridge: entering function");
-        log::trace!(
-            "for_bridge: input layout_graph has {} nodes, {} edges",
-            layout_graph.node_count(),
-            layout_graph.edge_count()
-        );
-
-        if let Err(e) = make_rectilinear(&mut layout_graph, vertex_spacing) {
-            log::warn!("Edge routing failed: {:?}", e);
-        }
-
-        let spatial_index = Self::build_spatial_index(&layout_graph);
-
-        let (min_x, max_x) = layout_graph
-            .node_weights()
-            .map(|node| node.pos.x)
-            .minmax()
-            .into_option()
-            .unwrap_or((0, 0));
-
-        log::trace!(
-            "for_bridge: final layout_graph has {} nodes, {} edges, width: {}, height: {}",
-            layout_graph.node_count(),
-            layout_graph.edge_count(),
-            max_x - min_x,
-            0
-        );
-
-        Self {
-            graph: layout_graph,
-            spatial_index,
-            width: max_x - min_x,
-            height: 0,
-        }
-    }
-
-    pub fn build_spatial_index(
-        graph: &StableGraph<LayoutNode, LayoutEdge, Undirected, u32>,
-    ) -> RTree<LayoutObject> {
-        log::debug!(
-            "build_spatial_index: layout_graph has {} nodes",
-            graph.node_count()
-        );
-
-        // Debug: Check for duplicate domain nodes in the layout graph
-        let mut domain_node_counts = std::collections::HashMap::new();
-        for node_idx in graph.node_indices() {
-            if let Some(node_data) = graph.node_weight(node_idx)
-                && let NodeRole::Data(domain_idx) = &node_data.role
-            {
-                *domain_node_counts.entry(*domain_idx).or_insert(0) += 1;
-                log::debug!(
-                    "build_spatial_index: found domain node {:?} at layout_pos({}, {}) layout_idx={:?}",
-                    domain_idx,
-                    node_data.pos.x,
-                    node_data.pos.y,
-                    node_idx
-                );
-            }
-        }
-
-        // Report duplicates
-        for (domain_idx, count) in &domain_node_counts {
-            if *count > 1 {
-                log::debug!(
-                    "build_spatial_index: WARNING - domain node {:?} appears {} times in layout graph!",
-                    domain_idx,
-                    count
-                );
-            }
-        }
-        let node_index_mapping: HashMap<NodeIndex<u32>, NodeIndex<u32>> = graph
-            .node_indices()
-            .map(|node_idx| (node_idx, node_idx))
-            .collect();
-
-        let mut objects = graph
-            .node_indices()
-            .map(|local_node_idx| {
-                let node_data = graph
-                    .node_weight(local_node_idx)
-                    .expect("Node data not found");
-                let new_idx = node_index_mapping
-                    .get(&local_node_idx)
-                    .expect("Provided mapping not complete");
-                match &node_data.role {
-                    NodeRole::Data(original_node_idx) => LayoutObject::node(
-                        LayoutPos::new(node_data.pos.x, node_data.pos.y),
-                        node_data.size,
-                        *new_idx,
-                        *original_node_idx,
-                    ),
-                    NodeRole::Routing => LayoutObject::routing_node(
-                        LayoutPos::new(node_data.pos.x, node_data.pos.y),
-                        *new_idx,
-                    ),
-                    NodeRole::Stitch(stitch_side) => LayoutObject::stitch_node(
-                        LayoutPos::new(node_data.pos.x, node_data.pos.y),
-                        *new_idx,
-                        *stitch_side,
-                    ),
-                }
+impl WindowStructure {
+    /// Locate the window-graph node `window_node` in the layered structure, returning its
+    /// `(layer index, within-layer order)`. Both are indices into `vertex_layers`. Returns
+    /// `None` when no vertex carries that window-graph node (for example a dummy routing
+    /// vertex, which has no `input_node_idx`).
+    pub fn locate(&self, window_node: NodeIndex<u32>) -> Option<(usize, usize)> {
+        self.vertex_layers
+            .iter()
+            .enumerate()
+            .find_map(|(layer_index, layer)| {
+                layer
+                    .iter()
+                    .position(|&vertex_idx| {
+                        self.vertex_graph
+                            .node_weight(vertex_idx)
+                            .and_then(|vertex| vertex.input_node_idx)
+                            == Some(window_node)
+                    })
+                    .map(|order| (layer_index, order))
             })
-            .collect::<Vec<_>>();
-
-        objects.extend(graph.edge_references().map(|edge_ref| {
-            let source_id = edge_ref.source();
-            let source_node = graph.node_weight(source_id).expect("Source node not found");
-            let target_id = edge_ref.target();
-            let target_node = graph.node_weight(target_id).expect("Target node not found");
-
-            LayoutObject::line(
-                LayoutPos::new(source_node.pos.x, source_node.pos.y),
-                LayoutPos::new(target_node.pos.x, target_node.pos.y),
-                source_id,
-                target_id,
-            )
-        }));
-
-        RTree::bulk_load(objects)
-    }
-
-    /// Find all nodes that overlap a Rect given in local coordinates
-    pub fn find_nodes_in_rect(&self, rect: BigRect<i64>) -> Vec<LayoutObject> {
-        let envelope = AABB::from_corners(rect.min.into(), rect.max.into());
-        self.spatial_index
-            .locate_in_envelope_intersecting(&envelope)
-            .filter(|rect| rect.is_node())
-            .cloned()
-            .collect()
-    }
-
-    /// Find all edges overlapping a viewport rectangle
-    pub fn find_edges_in_rect(&self, viewport: BigRect<i64>) -> Vec<LayoutObject> {
-        let envelope = AABB::from_corners(viewport.min.into(), viewport.max.into());
-
-        let all_objects: Vec<_> = self
-            .spatial_index
-            .locate_in_envelope_intersecting(&envelope)
-            .cloned()
-            .collect();
-
-        let edge_objects: Vec<_> = all_objects
-            .into_iter()
-            .filter(|rect| rect.is_edge())
-            .collect();
-
-        edge_objects
-    }
-
-    /// Check if the layout and/or flower is empty (no nodes)
-    pub fn is_empty(&self) -> bool {
-        self.graph.node_count() == 0
-    }
-
-    /// Check if the layout contains a specific node
-    pub fn contains_key(&self, node_idx: &NodeIndex<u32>) -> bool {
-        self.graph.node_weight(*node_idx).is_some()
-    }
-
-    /// Get the position of a node in the layout's coordinate system
-    pub fn get_node_position(&self, node_idx: NodeIndex<u32>) -> Option<LocalPos> {
-        self.graph.node_weight(node_idx).map(|node| node.pos)
-    }
-
-    /// Set the position of a node and update the spatial index
-    pub fn set_node_position(&mut self, node_idx: NodeIndex<u32>, pos: LocalPos) -> bool {
-        if let Some(node) = self.graph.node_weight_mut(node_idx) {
-            node.pos = pos;
-
-            // Update the spatial index by removing and re-adding the object
-            // First, find and remove the old object
-            let objects_to_remove: Vec<_> = self
-                .spatial_index
-                .iter()
-                .filter(|obj| obj.primary_node.layout == node_idx)
-                .cloned()
-                .collect();
-
-            for old_obj in objects_to_remove {
-                self.spatial_index.remove(&old_obj);
-
-                // Create new object with updated position
-                let new_obj = match old_obj.object_type {
-                    crate::geometry::SpatialObjectType::DataNode(original_idx) => {
-                        crate::geometry::LayoutObject::node(
-                            pos.pos(),
-                            node.size,
-                            node_idx,
-                            original_idx,
-                        )
-                    }
-                    crate::geometry::SpatialObjectType::RoutingNode(node_idx) => {
-                        crate::geometry::LayoutObject::routing_node(pos.pos(), node_idx)
-                    }
-                    crate::geometry::SpatialObjectType::StitchNode(side) => {
-                        crate::geometry::LayoutObject::stitch_node(pos.pos(), node_idx, side)
-                    }
-                    _ => continue, // Skip edges
-                };
-
-                self.spatial_index.insert(new_obj);
-            }
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Get the size of a node
-    pub fn get_node_size(&self, node_idx: NodeIndex<u32>) -> Option<(u64, u64)> {
-        self.graph.node_weight(node_idx).map(|node| node.size)
-    }
-
-    /// Get all node positions as an iterator
-    pub fn get_all_positions(&self) -> impl Iterator<Item = (NodeIndex<u32>, LocalPos)> + '_ {
-        self.graph
-            .node_indices()
-            .filter_map(move |idx| self.graph.node_weight(idx).map(|node| (idx, node.pos)))
-    }
-
-    /// Find the left and right stitch nodes in the layout, if they exist.
-    /// Returns a tuple of (left_stitch, right_stitch) where each element is an Option<NodeIndex>.
-    pub fn find_stitch_nodes(&self) -> (Option<NodeIndex>, Option<NodeIndex>) {
-        let left_stitch = self.graph.node_indices().find(|&idx| {
-            self.graph
-                .node_weight(idx)
-                .is_some_and(|node| matches!(node.role, NodeRole::Stitch(StitchSide::Left)))
-        });
-
-        let right_stitch = self.graph.node_indices().find(|&idx| {
-            self.graph
-                .node_weight(idx)
-                .is_some_and(|node| matches!(node.role, NodeRole::Stitch(StitchSide::Right)))
-        });
-        (left_stitch, right_stitch)
     }
 }
 
-impl std::fmt::Debug for PartitionLayout {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut debug_struct = f.debug_struct("PartitionLayout");
-
-        debug_struct
-            .field("width", &self.width)
-            .field("height", &self.height)
-            .field("node_count", &self.graph.node_count())
-            .field("edge_count", &self.graph.edge_count());
-
-        // Add positions for all nodes
-        let mut positions = Vec::new();
-        for node_idx in self.graph.node_indices() {
-            if let Some(node) = self.graph.node_weight(node_idx) {
-                positions.push((node_idx, node.pos, &node.role));
-            }
-        }
-        debug_struct.field("node_positions", &positions);
-
-        // Add edge bundle information
-        let mut edge_bundles = Vec::new();
-        for edge_idx in self.graph.edge_indices() {
-            if let Some(edge) = self.graph.edge_weight(edge_idx)
-                && let Some((source, target)) = self.graph.edge_endpoints(edge_idx)
-            {
-                edge_bundles.push((source, target, &edge.bundle));
-            }
-        }
-        debug_struct.field("edge_bundles", &edge_bundles);
-
-        debug_struct.finish()
-    }
-}
-
-/// A builder for creating a PartitionLayout from a StableDiGraph<PartitionNode, PartitionEdge, u32>.
-/// Generate multiple PartitionLayouts (e.g. zoom levels) on a common layer framework,
-/// by reusing intermediate data from the Sugiyama algorithm. This ensures
-/// that the relative orientation of nodes now and later is preserved.
+/// A builder for the size-independent Sugiyama structure of a crawled window's layout graph.
+///
+/// The cached layer framework is reused across zoom levels so the relative orientation of nodes
+/// remains stable while `WindowGeometry::new` computes window geometry at the current detail.
 #[derive(Debug)]
-pub struct LayoutEngine<'a> {
-    partition_graph: &'a StableDiGraph<PartitionNode, PartitionEdge, u32>,
-    partition_idx: PartitionIndex,
-    vertex_graph: StableDiGraph<Vertex, Edge, u32>,
+pub(crate) struct WindowStructureBuilder<'a> {
+    window_graph: &'a StableDiGraph<WindowNode, WindowEdge, u32>,
+    /// Pairs of data nodes that Sugiyama must layer in order. See `with_ordering_edges`.
+    ordering_edges: Vec<(NodeIndex<u32>, NodeIndex<u32>)>,
+    vertex_graph: StableDiGraph<StructureVertex, StructureEdge, u32>,
     vertex_layers: Option<Vec<Vec<NodeIndex<u32>>>>,
     config: Config,
+    /// Copied from `WindowGraph::tie_sources_and_sinks` at construction.
+    tie_sources_and_sinks: bool,
 }
 
-impl<'a> LayoutEngine<'a> {
-    /// Create a new LayoutEngine for the given partition graph.
-    pub fn new(
-        partition_graph: &'a StableDiGraph<PartitionNode, PartitionEdge, u32>,
-        partition_idx: PartitionIndex,
-    ) -> Self {
-        // Make a vertex graph for the sugiyama algorithm
-        let mut vertex_graph = StableDiGraph::<Vertex, Edge, u32>::with_capacity(
-            partition_graph.node_count(),
-            partition_graph.edge_count(),
-        );
+/// One slot in a recovered layer: a real window-graph node, or a routing dummy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LayerEntry {
+    Real(NodeIndex<u32>),
+    Dummy(u32),
+}
 
-        // Add all nodes and store mapping from partition indices to vertex indices
-        let node_map: HashMap<NodeIndex<u32>, NodeIndex<u32>> = partition_graph
-            .node_indices()
-            .map(|partition_idx| {
-                let mut vertex = Vertex::new(partition_idx);
-                let sort_bias = match &partition_graph[partition_idx] {
-                    PartitionNode::Data(domain_idx) => {
-                        let d: i32 = i32::try_from(domain_idx.index()).unwrap_or(i32::MAX);
-                        i32::MAX.saturating_sub(d)
-                    }
-                    PartitionNode::Stitch(_) => 0,
-                };
-                vertex.set_sort_bias(sort_bias);
-                let new_vertex_idx = vertex_graph.add_node(vertex);
-                (partition_idx, new_vertex_idx)
-            })
-            .collect();
+/// Per-layer slot ordering: outer index is the layer, inner is `(layer entry, x)` sorted by x.
+type LayerSlots = Vec<Vec<(LayerEntry, f64)>>;
+/// Each multi-layer window-graph edge's routing-dummy chain, as returned by
+/// `from_edges_with_dummies`, keyed by the edge's position among the window graph's edges so that
+/// parallel edges between the same two nodes keep chains of their own.
+type DummyChains = HashMap<usize, Vec<u32>>;
+/// One dense edge fed to `from_edges_with_dummies`, paired with the window-graph endpoints it
+/// came from so a returned `LayoutVertex::Dummy(edge_id)` can be traced back to them.
+type DenseEdgeWithEndpoints = ((u32, u32), (NodeIndex<u32>, NodeIndex<u32>));
+/// Raw per-vertex output from `from_edges_with_dummies`, grouped by layer before dummy ids are
+/// minted (see `WindowStructureBuilder::build_layers`).
+type RawLayerGroups = HashMap<u64, Vec<(LayoutVertex<usize, usize>, f64)>>;
 
-        // Add all edges using the map
-        for edge_idx in partition_graph.edge_indices() {
-            if let Some((src_partition_idx, dst_partition_idx)) =
-                partition_graph.edge_endpoints(edge_idx)
-            {
-                let src_vertex_idx = node_map[&src_partition_idx];
-                let dst_vertex_idx = node_map[&dst_partition_idx];
-
-                // Get the edge weight to determine if this edge should have a label
-                let partition_edge = partition_graph
-                    .edge_weight(edge_idx)
-                    .expect("Edge weight not found for edge");
-
-                // Use the edge weight to determine Edge construction
-                let edge = match partition_edge {
-                    Some((src_domain_idx, dst_domain_idx)) => {
-                        // Edge has domain node information, use it as label
-                        Edge::default().with_label((*src_domain_idx, *dst_domain_idx))
-                    }
-                    None => {
-                        // Edge has no domain information (e.g., the initial stitch edges at the
-                        // beginning and end of the graph (TODO: think about omitting those
-                        // entirely)
-                        Edge::default()
-                    }
-                };
-
-                vertex_graph.add_edge(src_vertex_idx, dst_vertex_idx, edge);
-            }
-        }
-
+impl<'a> WindowStructureBuilder<'a> {
+    /// Create a new WindowStructureBuilder for the given window graph.
+    pub fn new(window: &'a WindowGraph) -> Self {
         Self {
-            partition_graph,
-            partition_idx,
-            vertex_graph,
+            window_graph: &window.graph,
+            ordering_edges: Vec::new(),
+            vertex_graph: StableDiGraph::new(),
             vertex_layers: None,
             config: Config::default(),
+            tie_sources_and_sinks: window.tie_sources_and_sinks,
         }
     }
 
-    pub fn set_sugiyama_config(&mut self, config: Config) {
-        self.config = config;
+    /// Supply pairs of data nodes whose layers must stay in the given order while Sugiyama runs.
+    /// Edges carried around their nodes by lateral bend nodes use them to keep their endpoints'
+    /// layers in order; the pairs add no edge to the structure, and the dummies Sugiyama routes
+    /// along them are dropped from the layers.
+    pub(crate) fn with_ordering_edges(
+        mut self,
+        ordering_edges: Vec<(NodeIndex<u32>, NodeIndex<u32>)>,
+    ) -> Self {
+        self.ordering_edges = ordering_edges;
+        self
     }
 
-    /// Set the vertex spacing for this layout engine
-    pub fn set_vertex_spacing(&mut self, spacing: f64) {
-        self.config.vertex_spacing = spacing;
-    }
-
-    /// Get the current vertex spacing
-    pub fn get_vertex_spacing(&self) -> f64 {
-        self.config.vertex_spacing
-    }
-
-    pub fn compute_layout<S>(
-        &mut self,
-        node_sizer: &S,
-        detail_level: VisualDetail,
-    ) -> Result<PartitionLayout, String>
-    where
-        S: for<'g> NodeSizer<&'g StableDiGraph<PartitionNode, PartitionEdge, u32>>,
-    {
-        // Check for empty graph
-        if self.partition_graph.node_count() == 0 {
+    /// Establish the detail-independent structure of the window: validate the graph, then layer
+    /// and order every vertex - real and dummy alike - via
+    /// `rust_sugiyama::from_edges_with_dummies` (see `StructureVertex`). Idempotent; a single-node
+    /// window needs no layering.
+    pub(crate) fn build_structure(&mut self) -> Result<(), String> {
+        if self.window_graph.node_count() == 0 {
             return Err("Cannot compute layout for empty graph".to_string());
         }
 
-        // Special case: Single node graph
-        // Bypass Sugiyama algorithm and edge routing entirely
-        if self.partition_graph.node_count() == 1 {
-            let node_idx = self.partition_graph.node_indices().next().unwrap();
-            let partition_node = &self.partition_graph[node_idx];
-
-            // Calculate size
-            let size = if let PartitionNode::Data(_domain_idx) = partition_node {
-                // For Data nodes, use the node sizer
-                node_sizer.get_node_size(&node_idx, detail_level)
-            } else {
-                // For Stitch nodes, use dummy size
-                node_sizer.get_dummy_size()
-            };
-
-            let (width, height) = (
-                (size.0 as f64 + self.config.vertex_spacing).round() as u64,
-                (size.1 as f64 + self.config.vertex_spacing).round() as u64,
-            );
-
-            // Create LayoutNode at (0,0)
-            let pos = LocalPos::new(self.partition_idx, LayoutPos::ZERO);
-            let role = match partition_node {
-                PartitionNode::Data(d) => NodeRole::Data(*d),
-                PartitionNode::Stitch(s) => NodeRole::Stitch(*s),
-            };
-            let layout_node = LayoutNode::new(role, pos, (width, height), Some(0));
-
-            let mut layout_graph = StableGraph::default();
-            layout_graph.add_node(layout_node);
-
-            let spatial_index = PartitionLayout::build_spatial_index(&layout_graph);
-
-            return Ok(PartitionLayout {
-                graph: layout_graph,
-                spatial_index,
-                width: width as i64,
-                height: height as i64,
-            });
+        // Single node graph: bypasses Sugiyama and edge routing entirely, so there is no
+        // structure to build.
+        if self.window_graph.node_count() == 1 {
+            return Ok(());
         }
 
-        // Check for disconnected graph (multiple components)
-        // A graph with multiple nodes must be connected to be laid out
-        // The sugiyama algorithm (phase 1: ranking) will panic if the graph is disconnected
-        // because it expects to be able to build a spanning tree.
-        let components = count_connected_components(&self.vertex_graph);
+        // A virtual source and sink give the layering a single entry and exit; they exist for the
+        // layering alone and are dropped from the structure below.
+        let mut working_graph = self.window_graph.clone();
+        let virtual_elements = if self.tie_sources_and_sinks {
+            add_virtual_source_and_sink(&mut working_graph)
+        } else {
+            VirtualElements::default()
+        };
+
+        // Sugiyama layering requires a connected graph.
+        let components = count_connected_components(&working_graph);
         if components > 1 {
             return Err(format!(
                 "Graph is disconnected ({} components). Layout requires a connected graph.",
@@ -725,139 +429,363 @@ impl<'a> LayoutEngine<'a> {
             ));
         }
 
-        // Phases 1 & 2 of the Sugiyama algorithm organize the nodes into layers
-        // and add dummy nodes to the graph. We do this only once and store the result
-        // in the LayoutEngine.
-        if self.vertex_layers.is_none() {
-            self.vertex_layers = Some(run_sugiyama_algorithm(&mut self.vertex_graph, &self.config));
+        if self.vertex_layers.is_some() {
+            return Ok(());
         }
 
-        // Make a fresh copy for this specific layout computation
-        // (if memory ends up being an issue, we can probably figure out
-        // which variables to reset instead)
-        let mut working_layers = self.vertex_layers.clone().expect("Could not derive layers");
-        let mut working_graph = self.vertex_graph.clone();
+        // Dense id map: window-graph `NodeIndex` -> contiguous u32 id fed to `from_edges`.
+        // Dummy nodes get fresh ids past the end of this range (see below).
+        let window_ids: Vec<NodeIndex<u32>> = working_graph.node_indices().collect();
+        let dense_id: HashMap<NodeIndex<u32>, u32> = window_ids
+            .iter()
+            .enumerate()
+            .map(|(dense, &window_idx)| (window_idx, dense as u32))
+            .collect();
 
-        for vertex_idx in working_graph.node_indices().collect::<Vec<_>>() {
-            let size = if let Some(partition_idx) = working_graph[vertex_idx].input_node_idx {
-                // Use partition index to get node size from partition graph
-                let partition_node_id = self.partition_graph.from_index(partition_idx.index());
-                node_sizer.get_node_size(&partition_node_id, detail_level)
-            } else {
-                node_sizer.get_dummy_size()
+        let (layers_full, dummy_chains): (LayerSlots, DummyChains) =
+            self.build_layers(&working_graph, &virtual_elements, &window_ids, &dense_id);
+
+        // Build `vertex_graph`: one vertex per real/dummy layer entry, then wire each
+        // window-graph edge through its dummy chain (if any).
+        let mut vertex_graph = StableDiGraph::<StructureVertex, StructureEdge, u32>::new();
+        let mut window_to_vertex: HashMap<NodeIndex<u32>, NodeIndex<u32>> = HashMap::new();
+        let mut dummy_to_vertex: HashMap<u32, NodeIndex<u32>> = HashMap::new();
+        let mut vertex_layers: Vec<Vec<NodeIndex<u32>>> = Vec::with_capacity(layers_full.len());
+        for layer in &layers_full {
+            let mut vertex_layer = Vec::with_capacity(layer.len());
+            for &(entry, _) in layer {
+                let vertex_idx = match entry {
+                    LayerEntry::Real(window_idx) => {
+                        let v = vertex_graph.add_node(StructureVertex {
+                            input_node_idx: Some(window_idx),
+                        });
+                        window_to_vertex.insert(window_idx, v);
+                        v
+                    }
+                    LayerEntry::Dummy(dummy_id) => {
+                        let v = vertex_graph.add_node(StructureVertex {
+                            input_node_idx: None,
+                        });
+                        dummy_to_vertex.insert(dummy_id, v);
+                        v
+                    }
+                };
+                vertex_layer.push(vertex_idx);
+            }
+            vertex_layers.push(vertex_layer);
+        }
+
+        for (edge_position, edge_idx) in working_graph.edge_indices().enumerate() {
+            // The virtual nodes only shaped the layering: they and every edge touching them,
+            // dummy chains included, are dropped before anything is assembled.
+            if virtual_elements.edges.contains(&edge_idx) {
+                continue;
+            }
+            let Some((tail_w, head_w)) = working_graph.edge_endpoints(edge_idx) else {
+                continue;
             };
-            working_graph[vertex_idx].set_size(size, self.config.vertex_spacing);
+            let window_edge: WindowEdge = *working_graph
+                .edge_weight(edge_idx)
+                .expect("should find an edge weight");
+
+            let mut tail_vertex = window_to_vertex[&tail_w];
+            if let Some(chain) = dummy_chains.get(&edge_position) {
+                for &dummy_id in chain {
+                    let dummy_vertex = dummy_to_vertex[&dummy_id];
+                    vertex_graph.add_edge(
+                        tail_vertex,
+                        dummy_vertex,
+                        StructureEdge {
+                            domain_edge: window_edge,
+                        },
+                    );
+                    tail_vertex = dummy_vertex;
+                }
+            }
+            let head_vertex = window_to_vertex[&head_w];
+            vertex_graph.add_edge(
+                tail_vertex,
+                head_vertex,
+                StructureEdge {
+                    domain_edge: window_edge,
+                },
+            );
         }
 
-        // Phase 3 of the algorithm assigns provisional coordinates to each node,
-        // based on how much space each label will take up once rendered.
-        // If no dimensions are provided, 1x1 dimensions are assumed and a standard marker
-        // is used as label instead.
-        let vertex_coords_map = assign_coordinates(&mut working_layers, &mut working_graph)
-            .into_iter()
-            .collect::<HashMap<NodeIndex<u32>, (i64, i64)>>();
+        self.vertex_graph = vertex_graph;
+        self.vertex_layers = Some(vertex_layers);
 
-        let layout_graph = self.build_layout_graph(&working_graph, vertex_coords_map);
-
-        // Save the layout and associated data using the section constructor
-        // todo: move more of this logic into partitionlayout constructor
-        let layout = PartitionLayout::for_section(layout_graph, self.config.vertex_spacing);
-
-        Ok(layout)
+        Ok(())
     }
 
-    /// Converts output of Sugiyama algorithm into a layout graph that holds:
-    /// - layoutnodes which refer to the original input node or dummy nodes
-    ///   to route edges around other nodes and each other.
-    /// - node positions in LocalPos format (referenced to the partition)
-    /// - node sizes
-    ///
-    ///   Layout graphs are undirected because in rectilinear routing one vertical edge
-    ///   may carry signals in both directions.
-    pub fn build_layout_graph(
-        &mut self,
-        sugiyama_graph: &StableDiGraph<Vertex, Edge, u32>,
-        vertex_coords_map: HashMap<NodeIndex<u32>, (i64, i64)>,
-    ) -> StableGraph<LayoutNode, LayoutEdge, Undirected, u32> {
-        let mut layout_graph: StableGraph<LayoutNode, LayoutEdge, Undirected, u32> =
-            StableGraph::with_capacity(sugiyama_graph.node_count(), sugiyama_graph.edge_count());
+    /// Call `from_edges_with_dummies` once, which layers and orders every vertex - real and
+    /// dummy alike - via full-graph crossing minimization. Every multi-layer edge's dummy chain
+    /// comes straight from that single call; nothing is reconstructed or moved. The ordering edges
+    /// (see `with_ordering_edges`) take part in the layering and crossing minimization, then their
+    /// dummies are dropped, so they leave no trace in the layers.
+    fn build_layers(
+        &self,
+        working_graph: &StableDiGraph<WindowNode, WindowEdge, u32>,
+        virtual_elements: &VirtualElements,
+        window_ids: &[NodeIndex<u32>],
+        dense_id: &HashMap<NodeIndex<u32>, u32>,
+    ) -> (LayerSlots, DummyChains) {
+        // Build the dense edge list `from_edges_with_dummies` needs alongside a parallel list of
+        // window-graph endpoints, in lockstep, so `edge_endpoints[edge_id]` always names the
+        // input edge a returned `LayoutVertex::Dummy(edge_id)` subdivides.
+        let dense_edges_with_endpoints: Vec<DenseEdgeWithEndpoints> = working_graph
+            .edge_indices()
+            .filter_map(|edge_idx| working_graph.edge_endpoints(edge_idx))
+            .map(|(tail_w, head_w)| ((dense_id[&tail_w], dense_id[&head_w]), (tail_w, head_w)))
+            .collect();
+        let virtual_edge_ids: HashSet<usize> = working_graph
+            .edge_indices()
+            .enumerate()
+            .filter(|(_, edge_idx)| virtual_elements.edges.contains(edge_idx))
+            .map(|(position, _)| position)
+            .collect();
+        let mut dense_edges: Vec<(u32, u32)> =
+            dense_edges_with_endpoints.iter().map(|&(e, _)| e).collect();
+        let real_edges: HashSet<_> = dense_edges.iter().copied().collect();
+        let mut edge_endpoints: Vec<(NodeIndex<u32>, NodeIndex<u32>)> =
+            dense_edges_with_endpoints.iter().map(|&(_, w)| w).collect();
+        // A pair already joined by a real edge is ordered by that edge and needs no extra one.
+        let first_ordering_edge = dense_edges.len();
+        let mut added_ordering_edges = Vec::new();
+        for &(earlier, later) in &self.ordering_edges {
+            let pair = (dense_id[&earlier], dense_id[&later]);
+            if !real_edges.contains(&pair) && !added_ordering_edges.contains(&(earlier, later)) {
+                dense_edges.push(pair);
+                edge_endpoints.push((earlier, later));
+                added_ordering_edges.push((earlier, later));
+            }
+        }
 
-        log::debug!(
-            "build_layout_graph: starting with working_graph {} nodes, {} edges",
-            sugiyama_graph.node_count(),
-            sugiyama_graph.edge_count()
+        let mut layouts = from_edges_with_dummies(&dense_edges, &self.config);
+        let (positions, _width, _height) = layouts
+            .pop()
+            .expect("a connected, non-empty graph produces exactly one subgraph layout");
+        debug_assert!(
+            layouts.is_empty(),
+            "window graph connectivity is validated above"
         );
 
-        // Map node indices from working graph to layout graph.
-        let mut node_map = HashMap::new();
+        // Group by layer (y), keeping each vertex's raw `LayoutVertex` for now - the crate's
+        // output order has no relationship to layer order, so dummy ids can only be minted once
+        // layers are sorted low to high below; minting them here would scramble each edge's
+        // chain into an arbitrary order instead of tail-to-head.
+        let mut groups: RawLayerGroups = HashMap::new();
+        for (vertex, (x, y)) in positions {
+            groups.entry(y.to_bits()).or_default().push((vertex, x));
+        }
+        let mut layer_ys: Vec<f64> = groups.keys().map(|&bits| f64::from_bits(bits)).collect();
+        layer_ys.sort_by(f64::total_cmp);
 
-        for node_idx in sugiyama_graph.node_indices() {
-            if let Some(node) = sugiyama_graph.node_weight(node_idx) {
-                let layout_pos = vertex_coords_map
-                    .get(&node_idx)
-                    .map(|&(x, y)| LayoutPos::new(x, y))
-                    .unwrap_or_else(|| {
-                        warn!(
-                            "Could not find coordinates for vertex {:?}, using (0,0)",
-                            node_idx
-                        );
-                        LayoutPos::ZERO
-                    });
-                let pos = LocalPos::new(self.partition_idx, layout_pos);
-                let (width, height) = node.get_size(self.config.vertex_spacing);
-                let layer = Some(node.get_rank());
+        // Now walk layers low to high, sorting each by x, minting a fresh globally-unique id for
+        // each dummy vertex and appending it to its edge's chain accumulator - both in true layer
+        // order, since that's the order this loop visits them in.
+        let mut layers_full: LayerSlots = Vec::with_capacity(layer_ys.len());
+        let mut chains_by_edge: HashMap<usize, Vec<u32>> = HashMap::new();
+        let mut next_id: u32 = 0;
+        for y in &layer_ys {
+            let mut layer = groups.remove(&y.to_bits()).unwrap();
+            layer.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let layer: Vec<(LayerEntry, f64)> = layer
+                .into_iter()
+                .filter_map(|(vertex, x)| {
+                    let entry = match vertex {
+                        LayoutVertex::Node(dense)
+                            if virtual_elements.nodes.contains(&window_ids[dense]) =>
+                        {
+                            return None;
+                        }
+                        LayoutVertex::Node(dense) => LayerEntry::Real(window_ids[dense]),
+                        LayoutVertex::Dummy(edge_id)
+                            if edge_id >= first_ordering_edge
+                                || virtual_edge_ids.contains(&edge_id) =>
+                        {
+                            return None;
+                        }
+                        LayoutVertex::Dummy(edge_id) => {
+                            let id = next_id;
+                            next_id += 1;
+                            chains_by_edge.entry(edge_id).or_default().push(id);
+                            LayerEntry::Dummy(id)
+                        }
+                    };
+                    Some((entry, x))
+                })
+                .collect();
+            if !layer.is_empty() {
+                layers_full.push(layer);
+            }
+        }
 
-                // If the Vertex was labeled with the input node index,
-                // we obtain its role from the partition graph. If it wasn't
-                // labeled, we know it's a routing node added by the sugiyama algorithm.
-                let role = if let Some(pidx) = node.input_node_idx {
-                    match &self.partition_graph[pidx] {
-                        PartitionNode::Data(domain_idx) => NodeRole::Data(*domain_idx),
-                        PartitionNode::Stitch(side) => NodeRole::Stitch(*side),
-                    }
+        absorb_virtual_chains(
+            &mut layers_full,
+            &mut chains_by_edge,
+            working_graph,
+            virtual_elements,
+        );
+        layers_full.retain(|layer| !layer.is_empty());
+
+        let dummy_chains: DummyChains = chains_by_edge.into_iter().collect();
+
+        (layers_full, dummy_chains)
+    }
+
+    /// Clone out the size-independent structure established by `build_structure`, or `None`
+    /// if no layering was built (an empty or single-node window). The caller caches this
+    /// on the window so later detail switches can reuse the layering without re-running
+    /// Sugiyama.
+    pub fn structure(&self) -> Option<WindowStructure> {
+        self.vertex_layers
+            .as_ref()
+            .map(|vertex_layers| WindowStructure {
+                vertex_graph: self.vertex_graph.clone(),
+                vertex_layers: vertex_layers.clone(),
+            })
+    }
+}
+
+/// The virtual nodes and edges `add_virtual_source_and_sink` put in a working copy of a window
+/// graph. Positions in the working copy's edge list identify them again after layering.
+#[derive(Debug, Default)]
+struct VirtualElements {
+    nodes: HashSet<NodeIndex<u32>>,
+    edges: HashSet<EdgeIndex<u32>>,
+}
+
+/// Give a window that has several pure sources (nodes with no incoming edge) one shared virtual
+/// source upstream of all of them, and likewise one virtual sink downstream of all its pure
+/// sinks, so the graph is connected through them and its sources and sinks are layered together.
+/// A single source or sink needs no partner, so a window with one of each is left as it is. The working copy's added nodes and edges are returned so
+/// `build_structure` can remove them again once the layers are known.
+fn add_virtual_source_and_sink(
+    graph: &mut StableDiGraph<WindowNode, WindowEdge, u32>,
+) -> VirtualElements {
+    let pure_sources: Vec<NodeIndex<u32>> = graph
+        .node_indices()
+        .filter(|&node| {
+            graph
+                .neighbors_directed(node, Direction::Incoming)
+                .next()
+                .is_none()
+        })
+        .collect();
+    let pure_sinks: Vec<NodeIndex<u32>> = graph
+        .node_indices()
+        .filter(|&node| {
+            graph
+                .neighbors_directed(node, Direction::Outgoing)
+                .next()
+                .is_none()
+        })
+        .collect();
+
+    let mut virtual_elements = VirtualElements::default();
+    if pure_sources.len() > 1 {
+        let source = graph.add_node(WindowNode::Source);
+        virtual_elements.nodes.insert(source);
+        for node in pure_sources {
+            virtual_elements
+                .edges
+                .insert(graph.add_edge(source, node, None));
+        }
+    }
+    if pure_sinks.len() > 1 {
+        let sink = graph.add_node(WindowNode::Sink);
+        virtual_elements.nodes.insert(sink);
+        for node in pure_sinks {
+            virtual_elements
+                .edges
+                .insert(graph.add_edge(node, sink, None));
+        }
+    }
+    virtual_elements
+}
+
+/// Undo the long dummy chains that tying sources and sinks together leaves behind. The virtual
+/// source pins every pure source to the first layer, so a source with a single neighbor ends up
+/// with a dummy chain running all the way to that neighbor. The source takes the place of the last
+/// dummy in that chain, directly upstream of its neighbor, and the rest of the chain and the
+/// source's old slot are removed. A sink with a single neighbor is handled the other way round,
+/// taking the first dummy of the chain that reaches it. Sources and sinks with several neighbors
+/// stay where the tie put them.
+fn absorb_virtual_chains(
+    layers: &mut LayerSlots,
+    chains_by_edge: &mut HashMap<usize, Vec<u32>>,
+    working_graph: &StableDiGraph<WindowNode, WindowEdge, u32>,
+    virtual_elements: &VirtualElements,
+) {
+    let edge_positions: HashMap<EdgeIndex<u32>, usize> = working_graph
+        .edge_indices()
+        .enumerate()
+        .map(|(position, edge_idx)| (edge_idx, position))
+        .collect();
+
+    for direction in [Direction::Outgoing, Direction::Incoming] {
+        let is_source_pass = direction == Direction::Outgoing;
+        let mut tied_nodes: Vec<NodeIndex<u32>> = virtual_elements
+            .edges
+            .iter()
+            .filter_map(|&edge_idx| {
+                let (tail, head) = working_graph.edge_endpoints(edge_idx)?;
+                let (virtual_node, real_node) = if is_source_pass {
+                    (tail, head)
                 } else {
-                    NodeRole::Routing
+                    (head, tail)
                 };
+                let expected = if is_source_pass {
+                    matches!(
+                        working_graph.node_weight(virtual_node),
+                        Some(WindowNode::Source)
+                    )
+                } else {
+                    matches!(
+                        working_graph.node_weight(virtual_node),
+                        Some(WindowNode::Sink)
+                    )
+                };
+                expected.then_some(real_node)
+            })
+            .collect();
+        tied_nodes.sort();
 
-                let layout_node = LayoutNode::new(role, pos, (width, height), layer);
-                let new_idx = layout_graph.add_node(layout_node);
-                node_map.insert(node_idx, new_idx);
+        for node in tied_nodes {
+            let mut real_edges = working_graph
+                .edges_directed(node, direction)
+                .filter(|edge_ref| !virtual_elements.edges.contains(&edge_ref.id()));
+            let (Some(only_edge), None) = (real_edges.next(), real_edges.next()) else {
+                continue;
+            };
+            let Some(chain) = chains_by_edge.remove(&edge_positions[&only_edge.id()]) else {
+                continue;
+            };
+            if chain.is_empty() {
+                continue;
             }
-        }
-
-        // Collect and aggregate edges by their endpoints to combine bundles
-        #[allow(clippy::type_complexity)]
-        let mut edge_bundles: HashMap<
-            (NodeIndex<u32>, NodeIndex<u32>),
-            Vec<(NodeIndex, NodeIndex)>,
-        > = HashMap::new();
-
-        for edge_ref in sugiyama_graph.edge_references() {
-            let vertex_source_idx = edge_ref.source();
-            let vertex_target_idx = edge_ref.target();
-            let layout_source_idx = node_map[&vertex_source_idx];
-            let layout_target_idx = node_map[&vertex_target_idx];
-
-            if let Some(edge_bundle) = edge_ref.weight().input_node_idx_pair {
-                edge_bundles
-                    .entry((layout_source_idx, layout_target_idx))
-                    .or_default()
-                    .push(edge_bundle);
+            // The node keeps the dummy slot touching its neighbor; the others are dropped.
+            let kept = if is_source_pass {
+                chain[chain.len() - 1]
             } else {
-                // Ensure edges without bundles still get created
-                edge_bundles
-                    .entry((layout_source_idx, layout_target_idx))
-                    .or_default();
+                chain[0]
+            };
+            let removed: HashSet<LayerEntry> = chain
+                .iter()
+                .filter(|&&dummy_id| dummy_id != kept)
+                .map(|&dummy_id| LayerEntry::Dummy(dummy_id))
+                .chain([LayerEntry::Real(node)])
+                .collect();
+            for layer in layers.iter_mut() {
+                layer.retain(|(entry, _)| !removed.contains(entry));
+                for (entry, _) in layer.iter_mut() {
+                    if *entry == LayerEntry::Dummy(kept) {
+                        *entry = LayerEntry::Real(node);
+                    }
+                }
             }
         }
-
-        // Create layout edges with aggregated bundles
-        for ((layout_source_idx, layout_target_idx), bundles) in edge_bundles {
-            let layout_edge = LayoutEdge { bundle: bundles };
-            layout_graph.add_edge(layout_source_idx, layout_target_idx, layout_edge);
-        }
-
-        layout_graph
     }
 }
 
@@ -885,103 +813,4 @@ fn count_connected_components<N, E>(graph: &StableDiGraph<N, E, u32>) -> usize {
         }
     }
     components
-}
-
-fn mean_y_for_x(
-    layout_graph: &StableGraph<LayoutNode, LayoutEdge, Undirected, u32>,
-    x: i64,
-) -> i64 {
-    let layer_ys: Vec<i64> = layout_graph
-        .node_weights()
-        .filter(|node| node.pos.x == x)
-        .map(|node| node.pos.y)
-        .collect::<Vec<i64>>();
-
-    (layer_ys.iter().sum::<i64>() as f64 / layer_ys.len() as f64).round() as i64
-}
-
-/// Take the contents of a layout graph and translate the node coordinates
-/// so that the centers of all data nodes in the first layer are aligned to
-/// each other and the origin (they all share x=0). In the Y-direction the
-/// nodes are shifted so that the mean y=0.
-/// - Returns run and rise: the horizontal and vertical distance
-///   from the origin to the mean of the rightmost nodes
-fn align_partition_to_origin(
-    layout_graph: &mut StableGraph<LayoutNode, LayoutEdge, Undirected, u32>,
-) -> (i64, i64) {
-    let (min_x, max_x) = layout_graph
-        .node_weights()
-        .filter(|node| !matches!(node.role, NodeRole::Stitch(_)))
-        .map(|node| node.pos.x)
-        .minmax()
-        .into_option()
-        .unwrap_or((0, 0));
-
-    let mean_y_left = mean_y_for_x(layout_graph, min_x);
-    let mean_y_right = mean_y_for_x(layout_graph, max_x);
-
-    // Apply normalization offsets
-    for node in layout_graph.node_weights_mut() {
-        node.pos.x -= min_x;
-        node.pos.y -= mean_y_left;
-    }
-
-    let run = max_x - min_x;
-    let rise = mean_y_right - mean_y_left;
-
-    (run, rise)
-}
-
-#[cfg(test)]
-mod tests {
-    use petgraph::graph::NodeIndex;
-
-    use super::*;
-
-    #[test]
-    fn test_interpartition_alignment_and_width() {
-        // Create an inter-partition space graph (no stitch nodes)
-        let mut graph = StableGraph::<LayoutNode, LayoutEdge, Undirected>::with_capacity(3, 0);
-
-        // Add data nodes
-        let _n1 = graph.add_node(LayoutNode::data(
-            NodeIndex::new(0),
-            LocalPos::new_xy(0, 10, 5),
-            (4, 2),
-            Some(0),
-        ));
-        let _n2 = graph.add_node(LayoutNode::data(
-            NodeIndex::new(1),
-            LocalPos::new_xy(0, 10, -5),
-            (6, 2),
-            Some(0),
-        ));
-        let _n3 = graph.add_node(LayoutNode::data(
-            NodeIndex::new(2),
-            LocalPos::new_xy(0, 30, 0),
-            (8, 3),
-            Some(1),
-        ));
-
-        // Apply alignment for inter-partition space
-        align_partition_to_origin(&mut graph);
-
-        // After alignment, the leftmost nodes (at x=10) should be at x=0
-        // n1 and n2 originally have center x=10, n3 has center x=30
-        // After normalizing by subtracting min_x (10):
-        // n1 and n2: x = 10 - 10 = 0
-        // n3: x = 30 - 10 = 20
-
-        let n1 = &graph[NodeIndex::new(0)];
-        let n2 = &graph[NodeIndex::new(1)];
-        let n3 = &graph[NodeIndex::new(2)];
-
-        assert_eq!(n1.pos.x, 0, "Node 1 should be at x=0 after alignment");
-        assert_eq!(n2.pos.x, 0, "Node 2 should be at x=0 after alignment");
-        assert_eq!(n3.pos.x, 20, "Node 3 should be at x=20 after alignment");
-
-        // Y coordinates should be unchanged
-        assert_eq!(n1.pos.y, 5, "Node 1 y should be unchanged");
-        assert_eq!(n2.pos.y, -5, "Node 2 y should be unchanged");
-    }
 }
