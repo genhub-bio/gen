@@ -6,6 +6,9 @@
 //! to open a connection instead (the file, the branch the viewed graph lives on, and the
 //! workspace). The controller and lazy sources carry copies of that connection context and
 //! each open their own connection on first use.
+//!
+//! A browser repository opened directly from cloud storage names its graph with a VFS URI on
+//! the workspace. Its copies also hold the [`GraphVfsAnchor`] that keeps that VFS registered.
 
 use std::{error::Error, path::PathBuf, sync::Mutex};
 
@@ -31,6 +34,7 @@ pub(super) struct ViewerConnection {
     db_path: PathBuf,
     branch: Option<String>,
     workspace: Option<Workspace>,
+    /// Kept so the graph stays reachable after the repository that registered its VFS is dropped.
     _graph_anchor: Option<GraphVfsAnchor>,
 }
 
