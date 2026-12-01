@@ -120,11 +120,11 @@ In the full-screen graph viewer, press `g` and type part of an annotation name. 
 file-based annotations that are active in the collection explorer. GFF3 files are searchable by
 `Name`, `name`, `gene`, `gene_name`, and `db_xref`; BED files are searchable by their name field.
 Matching ignores case and finds the typed text anywhere in those values. Use the arrow keys and Enter
-to select a result. Suggestions wait briefly after typing stops. Press Enter to reveal the selected
-region at base detail; regions wider than the viewer start at their leading bound so you can pan
-across them. Closing and reopening search retains the query, results, and selected result; editing
-or clearing the query updates the suggestions. Append a range such as `gene-a0001:3-5` to search
-within a file annotation's relative coordinates.
+to select a result. Suggestions wait briefly after typing stops. Press Enter to center and highlight
+the selected region at the current zoom level. Zoom in with `+` to read its bases; the view stays on
+the middle of the region. Closing and reopening search retains the query, results, and selected
+result; editing or clearing the query updates the suggestions. Append a range such as
+`gene-a0001:3-5` to search within a file annotation's relative coordinates.
 
 # FASTA import
 
@@ -165,9 +165,11 @@ Compare one sequence graph between two samples with:
 gen view <graph> --query <query> --base <base>
 ```
 
-The base establishes the reference for the comparison. For example,
-`gen view m123 --query foo --base unknown` shows how `foo` differs from
-`unknown`. A sequence present only in the query is shown as an addition in
+`--query` and `--base` are sample names, looked up in the collection given by
+`--collection` (or the current one). The base establishes the reference for the comparison. For
+example, `gen view m123 --query foo --base unknown` shows how the sample `foo` differs from the
+sample `unknown`. The viewers print this legend in their help lines. Yellow (modified) only
+appears when comparing operations with `gen view-diff`, never between two samples. A sequence present only in the query is shown as an addition in
 green, while a sequence present only in the base is shown as a removal in red.
 Add `--full` to open the comparison in the full-screen viewer.
 
@@ -178,6 +180,27 @@ gen diff --query <query> --base <base> --gfa <output.gfa>
 ```
 
 The older `--sample1` and `--sample2` names remain aliases for compatibility.
+
+## PNG export
+
+Write a plot to an image file instead of opening the viewer, for scripts, CI and
+documents:
+
+```sh
+gen view <graph> --sample <sample> --png plot.png
+gen view <graph> --query <query> --base <base> --png diff.png
+```
+
+The plot is drawn without a terminal, including annotations, then trimmed of
+blank rows and columns, leaving a one-cell margin. `--png-columns` (default 600)
+and `--png-rows` (default 300) set the canvas size in terminal cells before
+trimming, so a larger value shows more of the graph. The default canvas is large enough to
+capture most graphs whole. A cell is 10 by 22 logical pixels. `--png-scale` (default 2, up to
+8) draws each logical pixel as a square that many image pixels on a side, so the default writes
+cells of 20 by 44 image pixels, which stays sharp when a document or screen shows the image at
+its logical size. The PNG
+is labeled with a density of 96 dpi times the scale, so viewers that honor it show the logical
+size: scale 1 is 96 dpi, 2 is 192 dpi, 3 is 288 dpi (close to a 300 dpi print) and 4 is 384 dpi.
 
 ## Revision diff
 

@@ -1,0 +1,25 @@
+---
+source: src/views/gen_graph_widget.rs
+expression: snapshot
+---
+"          ╭─ATG…AA──╢                                                           "
+"          │ [cds3>                                                              "
+"          │                                                                     "
+"  ╟──AAAA─┼─ATG…AA──╢                                                           "
+"     [p1> │ [cds1>                                                              "
+"          │                                                                     "
+"  ╟──TAAT─┤                                                                     "
+"     [p2> │                                                                     "
+"          ├─ATG…AA──╢                                                           "
+"  ╟──CAAC─╯ [cds2>                                                              "
+"     [p3>                                                                       "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"     |...........|                                                              "
+"     0          10                                                              "

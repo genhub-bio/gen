@@ -1,0 +1,14 @@
+{
+  "name": "gen-js",
+  "private": true,
+  "scripts": {
+    "//": "The Jupyter widget and the R Shiny viewer share js/index.ts; js/shiny.ts adapts the Shiny model to it.",
+    "build-jupyter": "esbuild js/index.ts --bundle --format=esm --target=es2020 --minify-syntax --sourcemap --banner:js='// Generated from gen-js/js/index.ts by `npm run build-jupyter` / `make jupyter`. Edit TypeScript sources, not this file.' --outfile=../gen-python/python/gen/static/jupyter_widget.js",
+    "build-r": "esbuild js/shiny.ts --bundle --format=esm --target=es2020 --minify-syntax --banner:js='// Generated from gen-js/js/shiny.ts by `npm run build-r` / `make r`. Edit TypeScript sources, not this file.' --outfile=../gen-r/inst/widget/genplot.esm.js",
+    "check": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "typescript": "^5.0.0"
+  }
+}

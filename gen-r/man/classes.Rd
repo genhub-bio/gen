@@ -23,7 +23,7 @@ Repository(path = NULL)
 
   \item{sequence_graph_id}{Sequence graph hash ID string or \code{gen_hash_id} object.}
 
-  \item{detail}{Graph detail level: \code{"normal"}, \code{"full"}, or \code{"minimal"}.}
+  \item{detail}{Graph detail level: \code{"normal"} (default), \code{"compact"}, \code{"full"}, or \code{"minimal"}.}
 
   \item{rows}{Preferred terminal row count for graph rendering.}
 
@@ -66,6 +66,12 @@ Graph nodes (\code{gen_node}) are obtained directly from
 \code{clear_index()},
 \code{subgraph(new_sample, start, end, backbone = NULL)}, and
 \code{chunks(new_sample, breakpoints = NULL, chunk_size = NULL, backbone = NULL)}.
+
+\code{plot(sequence_graph)} returns a reusable \code{gen_plot} controller and
+opens the interactive viewer when evaluated at the console. Assigning the
+controller suppresses display until it is printed. Use \code{view(plot,
+viewer = "pane")} or \code{view(plot, viewer = "browser")} to select the
+destination explicitly.
 
 \code{GenPlot()} exposes the methods \code{set_detail(detail)},
 \code{render_frame(cols = ctrl$cols, rows = ctrl$rows)}, \code{zoom_in()},
