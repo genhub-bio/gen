@@ -1,11 +1,12 @@
-use std::io;
+use std::{io, time::Duration};
 
 use crossterm::{
     cursor::Show,
-    event::DisableMouseCapture,
+    event::{self, DisableMouseCapture},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
+use gen_tui::key_event::Event;
 use ratatui::{Terminal, backend::CrosstermBackend};
 
 pub type CrosstermTerminal = Terminal<CrosstermBackend<std::io::Stdout>>;
@@ -90,5 +91,22 @@ impl TuiSession {
 impl Drop for TuiSession {
     fn drop(&mut self) {
         let _ = self.restore();
+    }
+}
+
+/// Wait up to `timeout` for an input event without consuming it. Viewer loops sleep here and
+/// drain what arrived with [`poll_immediate_event`].
+// Native only; the Emscripten variant arrives with https://github.com/genhub-bio/gen/pull/219.
+pub fn wait_for_event(timeout: Duration) -> io::Result<()> {
+    event::poll(timeout).map(|_| ())
+}
+
+/// The next input event already waiting, if any, without blocking.
+// Native only; the Emscripten variant arrives with https://github.com/genhub-bio/gen/pull/219.
+pub fn poll_immediate_event() -> io::Result<Option<Event>> {
+    if event::poll(Duration::ZERO)? {
+        event::read().map(Some)
+    } else {
+        Ok(None)
     }
 }

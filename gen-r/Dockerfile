@@ -40,7 +40,6 @@ COPY gen-graph ./gen-graph
 COPY gen-models ./gen-models
 COPY gen-models-macros ./gen-models-macros
 COPY gen-tui ./gen-tui
-COPY gen-sugiyama ./gen-sugiyama
 COPY gen-annotations ./gen-annotations
 COPY gen-capnp-schemas ./gen-capnp-schemas
 COPY gen-r ./gen-r

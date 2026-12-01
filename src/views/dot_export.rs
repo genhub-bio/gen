@@ -71,10 +71,9 @@ fn generate_dot_debug(graph: &StableGraph<LayoutNode, LayoutEdge, Undirected, u3
                     let glyph_index = compute_routing_glyph_index(graph, idx);
                     format!("R{:04b}", glyph_index)
                 }
-                NodeRole::Stitch(side) => match side {
-                    gen_tui::partition::StitchSide::Left => "S_L".to_string(),
-                    gen_tui::partition::StitchSide::Right => "S_R".to_string(),
-                },
+                NodeRole::Wormhole(target) => format!("->{}", target.index()),
+                NodeRole::Source => "SOURCE".to_string(),
+                NodeRole::Sink => "SINK".to_string(),
             };
 
             let label = format!("{}\\n({},{})", node_title, x, y);
@@ -83,7 +82,8 @@ fn generate_dot_debug(graph: &StableGraph<LayoutNode, LayoutEdge, Undirected, u3
             let (shape, color) = match &node.role {
                 NodeRole::Data(_) => ("box", "lightblue"),
                 NodeRole::Routing => ("circle", "lightgreen"),
-                NodeRole::Stitch(_) => ("diamond", "orange"),
+                NodeRole::Wormhole(_) => ("triangle", "gray"),
+                NodeRole::Source | NodeRole::Sink => ("circle", "white"),
             };
 
             writeln!(
@@ -120,7 +120,7 @@ fn generate_dot_debug(graph: &StableGraph<LayoutNode, LayoutEdge, Undirected, u3
             let bundle_str = edge_data
                 .bundle
                 .iter()
-                .map(|(s, t)| format!("({},{})", s.index(), t.index()))
+                .map(|entry| format!("({},{})", entry.source.index(), entry.target.index()))
                 .collect::<Vec<_>>()
                 .join("\\n");
 

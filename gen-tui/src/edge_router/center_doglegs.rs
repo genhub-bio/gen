@@ -7,7 +7,7 @@ use petgraph::{
     visit::{EdgeRef, IntoEdgeReferences},
 };
 
-use super::LayoutError;
+use super::RoutingError;
 use crate::layout::{LayoutEdge, LayoutNode, NodeRole};
 
 /// Represents a dogleg pattern: 4 consecutive routing nodes forming vertical-horizontal-vertical
@@ -34,11 +34,11 @@ struct Dogleg {
 /// - node_1↔node_2 is horizontal (same y)
 /// - node_2↔node_3 is vertical (same x)
 ///
-/// The function moves node_1 and node_2 to y = (node_0.y + node_3.y) / 2, checking that no other
-/// routing nodes occupy the swept region.
+/// The function moves node_1 and node_2 to y = (node_0.y + node_3.y) / 2, if that row lies
+/// between the two ends and no other routing nodes occupy the swept region.
 pub fn center_doglegs(
     layer_graph: &mut StableGraph<LayoutNode, LayoutEdge, Undirected>,
-) -> Result<(), LayoutError> {
+) -> Result<(), RoutingError> {
     let doglegs = find_all_doglegs(layer_graph);
 
     for dogleg in doglegs {
@@ -51,7 +51,11 @@ pub fn center_doglegs(
         let node_2_x = node_2.pos.x;
         let new_y = (node_0_y + node_3_y) / 2;
 
-        if old_y == new_y {
+        // Ends fewer than two rows apart have no row between them, so the midpoint is the row of
+        // an end. A corner moved there can land on that end and lose the wires beyond it, and a
+        // detour whose ends share a row, such as the second lane of a node pair joined in both
+        // directions, would be laid onto the first lane.
+        if old_y == new_y || new_y == node_0_y || new_y == node_3_y {
             continue;
         }
 
@@ -186,10 +190,10 @@ mod tests {
         //                   node_3 (y=10)
         let mut graph = StableGraph::<LayoutNode, LayoutEdge, Undirected>::default();
 
-        let node_0 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 0, 0), (1, 1)));
-        let node_1 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 0, 8), (1, 1)));
-        let node_2 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 5, 8), (1, 1)));
-        let node_3 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 5, 10), (1, 1)));
+        let node_0 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 0), (1, 1)));
+        let node_1 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 8), (1, 1)));
+        let node_2 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(5, 8), (1, 1)));
+        let node_3 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(5, 10), (1, 1)));
 
         graph.add_edge(node_0, node_1, LayoutEdge::default());
         graph.add_edge(node_1, node_2, LayoutEdge::default());
@@ -212,10 +216,10 @@ mod tests {
         //                   node_3 (y=10)
         let mut graph = StableGraph::<LayoutNode, LayoutEdge, Undirected>::default();
 
-        let node_0 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 0, 0), (1, 1)));
-        let node_1 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 0, 2), (1, 1)));
-        let node_2 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 5, 2), (1, 1)));
-        let node_3 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 5, 10), (1, 1)));
+        let node_0 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 0), (1, 1)));
+        let node_1 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 2), (1, 1)));
+        let node_2 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(5, 2), (1, 1)));
+        let node_3 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(5, 10), (1, 1)));
 
         graph.add_edge(node_0, node_1, LayoutEdge::default());
         graph.add_edge(node_1, node_2, LayoutEdge::default());
@@ -238,10 +242,10 @@ mod tests {
         //                   node_0 (y=10)
         let mut graph = StableGraph::<LayoutNode, LayoutEdge, Undirected>::default();
 
-        let node_0 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 5, 10), (1, 1)));
-        let node_1 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 5, 2), (1, 1)));
-        let node_2 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 0, 2), (1, 1)));
-        let node_3 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 0, 0), (1, 1)));
+        let node_0 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(5, 10), (1, 1)));
+        let node_1 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(5, 2), (1, 1)));
+        let node_2 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 2), (1, 1)));
+        let node_3 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 0), (1, 1)));
 
         graph.add_edge(node_0, node_1, LayoutEdge::default());
         graph.add_edge(node_1, node_2, LayoutEdge::default());
@@ -264,10 +268,10 @@ mod tests {
         //                   node_0 (y=10)
         let mut graph = StableGraph::<LayoutNode, LayoutEdge, Undirected>::default();
 
-        let node_0 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 5, 10), (1, 1)));
-        let node_1 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 5, 8), (1, 1)));
-        let node_2 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 0, 8), (1, 1)));
-        let node_3 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 0, 0), (1, 1)));
+        let node_0 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(5, 10), (1, 1)));
+        let node_1 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(5, 8), (1, 1)));
+        let node_2 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 8), (1, 1)));
+        let node_3 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 0), (1, 1)));
 
         graph.add_edge(node_0, node_1, LayoutEdge::default());
         graph.add_edge(node_1, node_2, LayoutEdge::default());
@@ -287,13 +291,13 @@ mod tests {
         let mut graph = StableGraph::<LayoutNode, LayoutEdge, Undirected>::default();
 
         // Dogleg nodes
-        let node_0 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 0, 0), (1, 1)));
-        let node_1 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 0, 2), (1, 1)));
-        let node_2 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 5, 2), (1, 1)));
-        let node_3 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 5, 10), (1, 1)));
+        let node_0 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 0), (1, 1)));
+        let node_1 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 2), (1, 1)));
+        let node_2 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(5, 2), (1, 1)));
+        let node_3 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(5, 10), (1, 1)));
 
         // Obstacle node in the swept region (would be at y=5 after centering)
-        let obstacle = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 3, 5), (1, 1)));
+        let obstacle = graph.add_node(LayoutNode::routing(LocalPos::new_xy(3, 5), (1, 1)));
 
         graph.add_edge(node_0, node_1, LayoutEdge::default());
         graph.add_edge(node_1, node_2, LayoutEdge::default());
@@ -309,14 +313,38 @@ mod tests {
     }
 
     #[test]
+    fn test_center_doglegs_keeps_a_detour_between_adjacent_rows() {
+        // The midpoint of rows 3 and 2 is row 2, where node_2 would land on node_3.
+        //           node_1───node_2  (y=1)
+        //           │        │
+        //           │        node_3 (y=2)
+        //           node_0 (y=3)
+        let mut graph = StableGraph::<LayoutNode, LayoutEdge, Undirected>::default();
+
+        let node_0 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 3), (1, 1)));
+        let node_1 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 1), (1, 1)));
+        let node_2 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(5, 1), (1, 1)));
+        let node_3 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(5, 2), (1, 1)));
+
+        graph.add_edge(node_0, node_1, LayoutEdge::default());
+        graph.add_edge(node_1, node_2, LayoutEdge::default());
+        graph.add_edge(node_2, node_3, LayoutEdge::default());
+
+        center_doglegs(&mut graph).unwrap();
+
+        assert_eq!(graph.node_weight(node_1).unwrap().pos.y, 1);
+        assert_eq!(graph.node_weight(node_2).unwrap().pos.y, 1);
+    }
+
+    #[test]
     fn test_center_doglegs_already_centered() {
         // Test that already-centered doglegs are not modified
         let mut graph = StableGraph::<LayoutNode, LayoutEdge, Undirected>::default();
 
-        let node_0 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 0, 0), (1, 1)));
-        let node_1 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 0, 5), (1, 1)));
-        let node_2 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 5, 5), (1, 1)));
-        let node_3 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 5, 10), (1, 1)));
+        let node_0 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 0), (1, 1)));
+        let node_1 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 5), (1, 1)));
+        let node_2 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(5, 5), (1, 1)));
+        let node_3 = graph.add_node(LayoutNode::routing(LocalPos::new_xy(5, 10), (1, 1)));
 
         graph.add_edge(node_0, node_1, LayoutEdge::default());
         graph.add_edge(node_1, node_2, LayoutEdge::default());
