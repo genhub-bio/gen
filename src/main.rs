@@ -18,7 +18,7 @@ use r#gen::{
     commands::{
         Cli, Commands, cache, cli_context::CliContext, commit_operation,
         graph_operations::make_stitch::make_stitch_operation, parse_diff_revisions,
-        remote::handle_remote_command,
+        remote::handle_remote_command, squash,
     },
     diffs::gfa::gfa_sample_diff,
     get_config_connection, get_connection_for_branch, get_raw_connection, get_time_elapsed_bar,
@@ -675,6 +675,9 @@ fn call_cli() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Err(e) => Err(format!("Operation reset failed: {}", e).into()),
             }
+        }
+        Some(Commands::Squash { base, message }) => {
+            Ok(squash::execute(&cli_context, &base, &message)?)
         }
         Some(Commands::PatchCreate {
             name,
