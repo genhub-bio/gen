@@ -419,13 +419,74 @@ mod diff_views {
 }
 
 mod operation_history {
-    use gen_models::{assets::OperationLog, operations::calculate_file_checksum};
+    use gen_models::{
+        assets::OperationLog,
+        history::dolt::{commit_exists, hash_of},
+        operations::calculate_file_checksum,
+    };
 
     use super::{
         DoltHistoryStore, HistoryStore, PathBuf, assert_success, asset_refs,
         commit_hash_for_summary, fs, get_connection, operations_stdout, run_gen, tempdir,
         trailing_commit_hash,
     };
+
+    #[test]
+    fn test_squash_preserves_graph_and_operation_records() {
+        let repo = tempdir().expect("should create temp repo directory");
+        let fasta = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/simple.fa");
+        assert_success(&run_gen(repo.path(), &["init"]), "gen init should succeed");
+        for sample in ["reference", "first", "second"] {
+            let sample_flag = if sample == "reference" {
+                "--reference"
+            } else {
+                "--sample"
+            };
+            assert_success(
+                &run_gen(
+                    repo.path(),
+                    &[
+                        "import",
+                        "fasta",
+                        fasta.to_str().expect("should encode fixture path"),
+                        sample_flag,
+                        sample,
+                    ],
+                ),
+                "gen import should succeed",
+            );
+        }
+        let graph_path = repo.path().join(".gen/default.db");
+        let conn = get_connection(&graph_path).expect("should open graph");
+        let original_head = hash_of(&conn, "HEAD").expect("should resolve the original tip");
+        let base = hash_of(&conn, "HEAD~2").expect("should resolve the squash base");
+        let graph_hash: String = conn
+            .query_row("SELECT dolt_hashof_db()", [], |row| row.get(0))
+            .expect("should hash original graph");
+        drop(conn);
+
+        assert_success(
+            &run_gen(repo.path(), &["squash", "HEAD~2", "-m", "Batch samples"]),
+            "gen squash should succeed",
+        );
+        let conn = get_connection(graph_path).expect("should reopen graph");
+        let (squashed_graph_hash, message, operation_count): (String, String, usize) = conn
+            .query_row(
+                "SELECT dolt_hashof_db(), (SELECT message FROM dolt_log LIMIT 1), \
+                 (SELECT count(*) FROM gen_operation_log)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("should read squashed state");
+        assert_eq!(squashed_graph_hash, graph_hash);
+        assert_eq!(message, "Batch samples");
+        assert_eq!(operation_count, 3);
+        assert_eq!(
+            hash_of(&conn, "HEAD~1").expect("should resolve parent"),
+            base,
+        );
+        assert!(!commit_exists(&conn, &original_head).expect("should check old commit existence"));
+    }
 
     #[test]
     fn test_import_fasta_creates_visible_history_entry() {

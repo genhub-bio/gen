@@ -23,6 +23,7 @@ pub mod import;
 #[cfg(feature = "profiling")]
 pub mod profile;
 pub mod remote;
+pub mod squash;
 pub mod update;
 
 /// Creates the Dolt commit after the caller has ended its SQL transaction.
@@ -257,6 +258,17 @@ pub enum Commands {
         /// The operation hash to reset to
         #[clap(index = 1)]
         hash: String,
+    },
+    /// Replace commits after a base with one commit and compact the database
+    #[command(
+        long_about = "Replace commits after a base with one commit and compact the database. This rewrites the active branch while preserving its current data."
+    )]
+    Squash {
+        /// Ancestor to keep as the parent of the squashed commit
+        base: String,
+        /// Message for the squashed commit
+        #[arg(short, long, default_value = "Squash commits")]
+        message: String,
     },
     /// View operations carried out against a database
     #[command()]

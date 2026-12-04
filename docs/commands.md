@@ -93,6 +93,17 @@ done when work after a given point is no longer desired and you wish to start at
 
 To reset the database to a given commit, run the command `gen reset commit_id`.
 
+# Squash
+
+Run `gen squash 'HEAD~100' -m 'Batch VCF updates'` to replace the last 100 commits on
+the active branch with one commit and compact the graph database. You can also pass
+the hash of the last commit you want to keep. Start with a clean working set.
+
+Squashing preserves the current graph, operation records, and asset references.
+The replaced commits cease to be checkout points on the active branch. Other
+branches and tags can keep those commits and their chunks reachable. If the
+branch was already pushed, coordinate the history rewrite before force-pushing it.
+
 # Operations
 
 Operations are changes that have been made to the database. Commands such as `import` and `update` create a new operation.
