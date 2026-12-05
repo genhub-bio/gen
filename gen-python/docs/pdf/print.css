@@ -1,0 +1,40 @@
+@page {
+  size: A4;
+  margin: 18mm 15mm 18mm 15mm;
+  @bottom-center { content: counter(page); font: 8pt "Helvetica Neue", sans-serif; color: #666; }
+  @top-right { content: "gen Python API"; font: 8pt "Helvetica Neue", sans-serif; color: #999; }
+}
+@page :first { @bottom-center { content: none; } @top-right { content: none; } }
+html { font: 9.5pt/1.4 "STIX Two Text", "Times New Roman", serif; color: #111; }
+body { margin: 0; padding: 0; min-width: 0 !important; }
+div.related, div.sphinxsidebar, div.footer, a.headerlink, button.copybtn, .clearer { display: none !important; }
+div.document, div.documentwrapper, div.bodywrapper, div.body { margin: 0 !important; padding: 0 !important; max-width: none !important; min-width: 0 !important; float: none !important; width: auto !important; }
+h1, h2, h3, h4, h5, dt { font-family: "Helvetica Neue", Helvetica, sans-serif; break-after: avoid; }
+h1 { font-size: 22pt; } h2 { font-size: 17pt; } h3 { font-size: 13.5pt; } h4 { font-size: 11pt; }
+span[id^="document-"] + section, span[id^="document-"] + div + section { break-before: page; }
+pre, code, tt, kbd, .sig { font-family: Menlo, "DejaVu Sans Mono", monospace; }
+pre { font-size: 7.3pt; line-height: 1.25; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-all;
+      background: #f6f6f6; border: 0.4pt solid #ddd; padding: 4pt 5pt; margin: 4pt 0; overflow: visible; }
+div.cell_output pre { background: #fbfbf4; border-color: #e6e6c8; }
+code { font-size: 0.85em; }
+dl.py > dt { background: #eef3f8; border-left: 2pt solid #4a7aa8; padding: 3pt 5pt; font-size: 9pt; overflow-wrap: anywhere; }
+dl.py dl.py > dt { background: #f4f4f4; border-left-color: #aaa; }
+dl.field-list > dt { background: none; border: none; padding: 0; }
+dd { margin-left: 12pt; }
+table { border-collapse: collapse; font-size: 8.5pt; width: 100%; }
+table td, table th { border: 0.4pt solid #ccc; padding: 2pt 4pt; vertical-align: top; overflow-wrap: anywhere; }
+a { color: #1a4d80; text-decoration: none; }
+.cover { height: 240mm; display: flex; flex-direction: column; justify-content: center; break-after: page; text-align: center; font-family: "Helvetica Neue", sans-serif; }
+.cover .title { font-size: 34pt; font-weight: bold; }
+.cover .subtitle { font-size: 14pt; color: #444; margin-top: 10pt; }
+.cover .meta { font-size: 10pt; color: #777; margin-top: 30pt; }
+.pdf-toc { break-after: page; font-family: "Helvetica Neue", sans-serif; }
+.pdf-toc ul { list-style: none; padding: 0; }
+.pdf-toc li { margin: 2pt 0; font-size: 10pt; }
+.pdf-toc li.l0 { font-weight: bold; margin-top: 8pt; }
+.pdf-toc li.l1 { padding-left: 14pt; }
+.pdf-toc a::after { content: leader(".") target-counter(attr(href), page); font-weight: normal; }
+pre.drawing { white-space: pre; word-break: normal; overflow-wrap: normal; line-height: 1.2; }
+@page wide { size: A4 landscape; margin: 12mm 15mm 14mm 15mm; }
+pre.wide { page: wide; }
+section > :last-child, div.cell:last-child, div.cell > :last-child { margin-bottom: 0 !important; padding-bottom: 0 !important; }
