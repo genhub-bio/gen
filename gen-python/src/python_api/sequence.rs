@@ -10,9 +10,25 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 /// A DNA, RNA or protein sequence, with an optional name.
 ///
-/// `SequenceGraph.all_sequences()` yields these, and combinatorial libraries are built from named
-/// ones. `str(sequence)` is just the bases, and it compares, hashes, slices and measures like that
-/// string.
+/// `SequenceGraph.all_sequences` returns these, and
+/// combinatorial libraries are built from named ones with `Repository.import_library`. A `Sequence`
+/// behaves like the string of its bases: ``str(sequence)`` gives them, and it compares, sorts,
+/// hashes, slices and has a length like that string. The name is not compared.
+///
+/// Parameters
+/// ----------
+/// name : str or None
+///     Name of the sequence, such as a part name, or ``None``.
+/// sequence : str
+///     The bases.
+///
+/// Examples
+/// --------
+/// >>> promoter = gen.Sequence("pTet", "TCCCTATCAGTGATAGAGA")
+/// >>> len(promoter), promoter[:5]
+/// (19, Sequence("TCCCT"))
+/// >>> promoter == "TCCCTATCAGTGATAGAGA"
+/// True
 #[gen_stub_pyclass]
 #[pyclass(name = "Sequence", from_py_object)]
 #[derive(Clone)]
@@ -55,20 +71,20 @@ pub fn library_parts(columns: &[Vec<PySequence>]) -> PyResult<Vec<Vec<SequencePa
 #[gen_stub_pymethods]
 #[pymethods]
 impl PySequence {
-    /// A named sequence, such as one option for a column of a combinatorial library.
+    /// A sequence with a name, such as one part of a combinatorial library.
     #[new]
     #[pyo3(signature = (name, sequence))]
     fn new(name: Option<String>, sequence: String) -> Self {
         PySequence { name, sequence }
     }
 
-    /// Name of this sequence, or `None` when it has none.
+    /// Name of this sequence, or ``None``.
     #[getter]
     fn name(&self) -> Option<&str> {
         self.name.as_deref()
     }
 
-    /// The bases of this sequence as a string.
+    /// The bases of this sequence, as a string.
     #[getter]
     fn sequence(&self) -> &str {
         &self.sequence
@@ -94,8 +110,7 @@ impl PySequence {
         PyString::new(python, &self.sequence).hash()
     }
 
-    /// Compares by bases with another `Sequence` or a `str`, so sequences sort and match like the
-    /// strings they read as; the name is not compared.
+    /// Compare the bases with another `Sequence` or a string; the name is not compared.
     fn __richcmp__(&self, other: &Bound<'_, PyAny>, operator: CompareOp) -> PyResult<bool> {
         let other_bases = if let Ok(other) = other.extract::<PyRef<PySequence>>() {
             other.sequence.clone()
@@ -117,7 +132,7 @@ impl PySequence {
         self.sequence.contains(needle)
     }
 
-    /// Index a single base as a string, or slice a sub-`Sequence` with a step of 1.
+    /// One base as a string, or a slice as a `Sequence`. Slices take a step of 1 only.
     fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let python = key.py();
         let length = self.sequence.len() as isize;

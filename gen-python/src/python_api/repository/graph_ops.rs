@@ -23,16 +23,47 @@ use crate::python_api::{
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyRepository {
-    /// Declare that several names refer to the same reference sequence, so VCF and annotation
-    /// files that use another naming scheme still match it.
+    /// Declare other names for a reference sequence, so files that use them still match it.
     ///
-    /// `reference_name` is only a label for the group. One of the identifiers must equal the name
-    /// of the sequence graph in the repository (for example `genbank_id="NC_000007.14"` for a
-    /// graph named that); a file that calls the sequence any other alias then resolves to it.
-    /// `refseq_accession_id` and `genbank_id` also match without their version suffix;
-    /// `ensembl_id`, `custom_id` and `chromosome` also match with `chr`, `Chr`, `chrom`, `Chrom`,
-    /// `chromosome` and `Chromosome` prefixes (use `chromosome` for cases like Roman numerals,
-    /// 11 for ensembl `XI`); `ucsc_id` matches as given. Give at least one identifier.
+    /// VCF and annotation files often name a chromosome differently from the FASTA it came from,
+    /// for example ``chr7``, ``7`` and ``NC_000007.14``. After declaring the aliases, a file that
+    /// uses any of them resolves to the sequence graph. One of the identifiers must equal the name
+    /// of the sequence graph in the repository.
+    ///
+    /// Matching is forgiving where the naming schemes are: ``refseq_accession_id`` and
+    /// ``genbank_id`` also match without their version suffix, and ``ensembl_id``, ``custom_id``
+    /// and ``chromosome`` also match with a ``chr``, ``Chr``, ``chrom``, ``Chrom``, ``chromosome``
+    /// or ``Chromosome`` prefix. ``ucsc_id`` matches only as given.
+    ///
+    /// Parameters
+    /// ----------
+    /// reference_name : str
+    ///     A label for this group of names.
+    /// refseq_accession_id : str, optional
+    ///     RefSeq accession, such as ``"NC_000007.14"``.
+    /// genbank_id : str, optional
+    ///     GenBank accession, such as ``"CM000669.2"``.
+    /// ensembl_id : str, optional
+    ///     Ensembl name, such as ``"7"`` or ``"XI"``.
+    /// ucsc_id : str, optional
+    ///     UCSC name, such as ``"chr7"``.
+    /// custom_id : str, optional
+    ///     Any other name.
+    /// chromosome : int, optional
+    ///     Chromosome number, for names such as Roman numerals: 11 for Ensembl's ``"XI"``.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If no identifier is given.
+    ///
+    /// Examples
+    /// --------
+    /// >>> repo.import_fasta("GRCh38_chr7.fa")  # one graph named "NC_000007.14"
+    /// >>> repo.add_reference_alias(
+    /// ...     "chromosome 7", refseq_accession_id="NC_000007.14", ucsc_id="chr7", chromosome=7
+    /// ... )
+    /// >>> repo.update_with_vcf("variants.vcf", reference="reference")  # VCF uses "chr7"
     #[pyo3(signature = (
         reference_name,
         *,
@@ -154,31 +185,43 @@ impl PyRepository {
         self.get_block_group(&collection, &new_sample, &parsed_region.name.to_string())
     }
 
-    /// Join `parts` end to end into a new sequence graph named `new_region` in `new_sample`.
+    /// Join sequence graphs, or parts of them, end to end into a new sequence graph.
     ///
-    /// Each part is a `SequenceGraph`, or a `Locus` such as `graph.region("chr1:100-200")`. The end
-    /// of each part is connected to the start of the next, so a graph can be assembled from
-    /// pieces of several others without first materializing a subgraph of each.
+    /// The end of each part is connected to the start of the next, so a construct can be assembled
+    /// from pieces of several graphs. Every variant inside a part is kept: a `Locus` contributes
+    /// every route between its first and last base, not only the sequence it reads along the
+    /// current path, and a whole `SequenceGraph` contributes all of its routes. The new graph's
+    /// current path reads the parts' own current paths one after another.
     ///
-    /// A `Locus` is a linear span, but what is stitched is the subgraph of every variant route
-    /// between its first and last positions: stitching `graph.region("chr1:100-200")` keeps all
-    /// the alternatives that lie inside that region, not just the sequence that region reads
-    /// along the current path. A whole `SequenceGraph` part contributes all of its routes. The
-    /// new graph's current path reads the parts' own routes one after another.
+    /// Parameters
+    /// ----------
+    /// parts : list of SequenceGraph or Locus
+    ///     The parts, in order. They must come from one collection, read on the forward strand and
+    ///     not overlap. A `SequenceGraph` part needs a current path, which a subgraph taken off the
+    ///     current path may lack; pass a `Locus` of such a graph instead.
+    /// new_sample : str
+    ///     Sample to put the new sequence graph in.
+    /// new_region : str
+    ///     Name of the new sequence graph.
     ///
-    /// Every `SequenceGraph` part needs a current path, which a subgraph taken between positions
-    /// off the current path may lack; stitch a `Locus` of such a graph instead.
+    /// Returns
+    /// -------
+    /// SequenceGraph
+    ///     The joined sequence graph.
     ///
-    /// Parts must come from one collection, be forward-strand (reverse loci are rejected) and not
-    /// overlap, since that would make the result cyclic.
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If parts come from different collections, a locus is on the reverse strand, or parts
+    ///     overlap.
     ///
-    /// Example::
-    ///
-    ///     construct = repo.stitch(
-    ///         [vector.region("vector:0-100"), insert, vector.region("vector:150-400")],
-    ///         new_sample="assembly",
-    ///         new_region="construct",
-    ///     )
+    /// Examples
+    /// --------
+    /// >>> construct = repo.stitch(
+    /// ...     [vector.region("vector:0-100"), insert, vector.region("vector:150-400")],
+    /// ...     new_sample="assembly",
+    /// ...     new_region="construct",
+    /// ... )
     fn stitch(
         &self,
         #[gen_stub(override_type(type_repr = "typing.Sequence[SequenceGraph | Locus]", imports = ("typing")))]

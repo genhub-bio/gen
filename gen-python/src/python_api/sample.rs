@@ -20,14 +20,23 @@ use crate::python_api::{
 
 mod metadata;
 
-/// A repository-bound view of sequence graphs sharing a sample name and collection.
+/// A named group of sequence graphs, usually one biological sample, strain or design.
 ///
-/// Create a handle with ``Repository.sample`` or retrieve an existing one with
-/// ``Repository.get_sample``. A handle can exist before any matching sequence graph does; it does
-/// not create repository data by itself. It queries the repository whenever its graphs are
-/// accessed, so the membership stays current. Acts like a read-only list of ``SequenceGraph``:
-/// index it, iterate it, or call ``len()`` on it. Each iteration uses the graphs present when that
-/// iteration starts. Indexing out of range raises ``IndexError``.
+/// The records of a multi-record FASTA file, such as the chromosomes of a genome, become the
+/// sequence graphs of one sample. Get a sample from an import such as `Repository.import_fasta`,
+/// with `Repository.get_sample` or `Repository.sample`, or from `SequenceGraph.sample`.
+///
+/// A sample acts like a read-only list of its `SequenceGraph` objects: index it, iterate over it
+/// and take its ``len()``. It reads the repository each time, so it sees graphs added after it was
+/// created, and it can exist before any graph does.
+///
+/// Examples
+/// --------
+/// >>> sample = repo.import_fasta("genome.fa", sample="S288C")
+/// >>> len(sample)
+/// 16
+/// >>> chromosome = sample[0]
+/// >>> names = [graph.name for graph in sample]
 #[gen_stub_pyclass]
 #[pyclass(name = "Sample", unsendable, from_py_object)]
 #[derive(Clone)]
@@ -72,7 +81,7 @@ impl PySample {
 #[gen_stub_pymethods]
 #[pymethods]
 impl PySample {
-    /// All sequence graphs held by this sample.
+    /// The sequence graphs of this sample, as a list.
     #[getter]
     fn sequence_graphs(&self) -> Vec<PySequenceGraph> {
         self.load_sequence_graphs()
@@ -103,46 +112,34 @@ impl PySample {
         )
     }
 
-    /// Plot this sample as an interactive widget that pages through its sequence graphs.
-    /// A static PNG shows the first graph.
+    /// Draw this sample as a widget that pages through its sequence graphs.
     ///
-    /// By default, returns a widget for navigation and display. Outside a
-    /// Jupyter kernel, this is a text widget that needs no browser.
-    ///
-    /// Call ``save_png(path)`` on the returned widget to write the current view
-    /// to a PNG file instead; this needs no Jupyter dependencies.
-    /// Set ``interactive=False`` to return a displayable PNG without writing a file.
+    /// The widget is the same as that of `SequenceGraph.plot`, with ``next_page()`` and
+    /// ``prev_page()`` to move between graphs. A static PNG shows the first graph.
     ///
     /// Parameters
+    /// ----------
     /// rows : int, optional
-    ///     Initial viewport height in terminal rows. Defaults to 12 for an
-    ///     interactive widget and 24 for a static PNG.
+    ///     Height of the view in text rows. Defaults to 12 for a widget and 24 for a static PNG.
     /// cols : int, optional
-    ///     Initial viewport width in terminal columns. Defaults to 60 for an
-    ///     interactive widget and 400 for a static PNG. Because a static PNG is
-    ///     cropped to its content, the wider canvas captures more of the graph
-    ///     without adding blank margins.
-    /// colors : callable | dict | list, optional
-    ///     Controls how annotation group entries are coloured when they are
-    ///     auto-loaded from the repository. See ``Repository.plot`` for details.
-    /// show_history : bool, optional
-    ///     Keep retired edit-site and pruned edges in the graph, dimmed,
-    ///     instead of removing them along with the nodes only they reach.
-    ///     Defaults to ``False``.
-    /// align_path : bool, optional
-    ///     Lay the current path out as one straight row, with variation branching
-    ///     above and below it and annotation rows growing downward from the sequence.
-    ///     The current path is the one the viewer is following; it is not necessarily
-    ///     the reference path. Defaults to ``True``; without a path, no nodes
-    ///     are pinned to a row.
-    /// interactive : bool, optional
-    ///     Return a static PNG of the first graph when ``False``; defaults to ``True``.
-    /// go_to : Position | SuperPosition | Locus | Annotation, optional
-    ///     Navigate to this target before rendering, including for static PNGs.
-    /// scale : int, optional
-    ///     Image pixels drawn per logical pixel, from 1 to 8. A scale of 2 renders the
-    ///     widget's PNGs twice as wide and tall and shows them at the same size, which
-    ///     is sharper on high-density screens. Defaults to 2.
+    ///     Width of the view in text columns. Defaults to 60 for a widget and 400 for a static PNG.
+    /// colors : callable or dict or list, optional
+    ///     Colors for the annotations, as in `SequenceGraph.plot`.
+    /// show_history : bool, default False
+    ///     Also draw the connections that edits retired, dimmed.
+    /// align_path : bool, default True
+    ///     Draw the current path as one straight row, with variants branching above and below it.
+    /// interactive : bool, default True
+    ///     Return a static PNG image of the first graph instead of a widget when ``False``.
+    /// go_to : Position or SuperPosition or Locus or Annotation, optional
+    ///     Move the view to this target before drawing.
+    /// scale : int, default 2
+    ///     Image pixels per screen pixel, from 1 to 8.
+    ///
+    /// Returns
+    /// -------
+    /// GraphWidget or TextGraphWidget or PngImage
+    ///     The widget, or a PNG image when ``interactive=False``.
     #[pyo3(signature = (rows=None, cols=None, colors=None, show_history=false, align_path=true, interactive=true, *, go_to=None, scale=2))]
     fn plot(
         slf: &Bound<'_, PySample>,
@@ -205,11 +202,34 @@ impl PySample {
         lines.join("\n")
     }
 
-    /// Copy this sample into a new sample with the same sequence graphs.
+    /// Copy this sample, with all of its sequence graphs, into a new sample.
     ///
-    /// The destination name must not already exist. The returned sample is ready for explicit
-    /// in-place edits on its sequence graphs. `new_name` names the copy, and `message` optionally
-    /// labels it.
+    /// Edit the copy to keep the original as it was, for example to compare an engineered strain
+    /// with its parent.
+    ///
+    /// Parameters
+    /// ----------
+    /// new_name : str
+    ///     Name of the new sample, which must not exist yet.
+    /// message : str, optional
+    ///     Message for the recorded operation.
+    ///
+    /// Returns
+    /// -------
+    /// Sample
+    ///     The copy.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If ``new_name`` is empty or this sample's own name.
+    /// RuntimeError
+    ///     If this sample has no sequence graphs, or ``new_name`` is taken.
+    ///
+    /// Examples
+    /// --------
+    /// >>> engineered = repo.get_sample("reference").copy("engineered")
+    /// >>> engineered[0].replace("chrI:1000-1006", "GGATCC")
     #[pyo3(signature = (new_name, message=None))]
     fn copy(&self, new_name: String, message: Option<&str>) -> PyResult<PySample> {
         let context = &self.context;
@@ -280,6 +300,7 @@ impl PySample {
     }
 }
 
+/// Iterator over the sequence graphs of a `Sample`, as of when the iteration started.
 #[gen_stub_pyclass]
 #[pyclass(name = "SampleIterator", unsendable)]
 pub struct PySampleIter {

@@ -29,11 +29,31 @@ use crate::python_api::{
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyRepository {
-    /// Replace the region `region_name` of `sample` with the sequence in a FASTA file, storing the
-    /// result as `new_sample`. Returns the new `Sample`.
+    /// Replace a region of a sample with the sequence in a FASTA file, as a new sample.
     ///
-    /// `filename` is a path string; a relative path is resolved against the current working
-    /// directory. `collection` defaults to the default collection.
+    /// Parameters
+    /// ----------
+    /// filename : str
+    ///     Path of a FASTA file holding the new sequence. Relative paths are resolved against the
+    ///     current working directory.
+    /// sample : str
+    ///     The sample to start from.
+    /// new_sample : str
+    ///     Name of the sample to create for the result.
+    /// region_name : str
+    ///     The region to replace, such as ``"chr1:100-200"``.
+    /// collection : str, optional
+    ///     Collection of the samples. Defaults to the repository's default collection.
+    ///
+    /// Returns
+    /// -------
+    /// Sample
+    ///     The new sample.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If the file cannot be read or the region cannot be resolved.
     #[pyo3(signature = (filename, sample, new_sample, region_name, collection=None))]
     fn update_with_fasta(
         &self,
@@ -82,11 +102,23 @@ impl PyRepository {
         )
     }
 
-    /// Apply the graph in a GFA file to `sample`, storing the result as `new_sample`. Returns the
-    /// new `Sample`.
+    /// Apply the graph in a GFA file to a sample, as a new sample.
     ///
-    /// `filename` is a path string; a relative path is resolved against the current working
-    /// directory. `collection` defaults to the default collection.
+    /// Parameters
+    /// ----------
+    /// filename : str
+    ///     Path of the GFA file. Relative paths are resolved against the current working directory.
+    /// sample : str
+    ///     The sample to start from.
+    /// new_sample : str
+    ///     Name of the sample to create for the result.
+    /// collection : str, optional
+    ///     Collection of the samples. Defaults to the repository's default collection.
+    ///
+    /// Returns
+    /// -------
+    /// Sample
+    ///     The new sample.
     #[pyo3(signature = (filename, sample, new_sample, collection=None))]
     fn update_with_gfa(
         &self,
@@ -118,11 +150,33 @@ impl PyRepository {
         )
     }
 
-    /// Apply a GAF alignment file with its CSV of replacement sequences, writing the result to
-    /// `sample` (derived from `parent_sample` when given). Returns that `Sample`.
+    /// Insert sequences at places located by aligning their flanks to the graph.
     ///
-    /// `filename` and `csv` are path strings; a relative path is resolved against the current
-    /// working directory. `collection` defaults to the default collection.
+    /// Use this when a change cannot be given by coordinates, for example in a heterozygous genome
+    /// whose graph already holds several haplotypes. The CSV file lists each change as a row with
+    /// the columns ``id``, ``left``, ``sequence`` and ``right``: the sequence to insert between a
+    /// left and a right flank. Align the flanks to the graph with a graph aligner such as
+    /// minigraph, which writes the GAF file; each change is then placed between where its flanks
+    /// align.
+    ///
+    /// Parameters
+    /// ----------
+    /// filename : str
+    ///     Path of the GAF file with the flank alignments. Relative paths are resolved against the
+    ///     current working directory.
+    /// csv : str
+    ///     Path of the CSV file of changes.
+    /// sample : str
+    ///     Sample to write the result to.
+    /// parent_sample : str, optional
+    ///     Sample to derive ``sample`` from.
+    /// collection : str, optional
+    ///     Collection of the samples. Defaults to the repository's default collection.
+    ///
+    /// Returns
+    /// -------
+    /// Sample
+    ///     The updated sample.
     #[pyo3(signature = (filename, csv, sample, parent_sample=None, collection=None))]
     fn update_with_gaf(
         &self,
@@ -158,14 +212,48 @@ impl PyRepository {
         )
     }
 
-    /// Apply variants from a VCF file to the `reference` sample (a name or list of names), creating
-    /// one `Sample` per VCF sample column (or only `sample`). With `in_place=True` the reference is
-    /// edited instead. Returns the list of `Sample` objects.
+    /// Apply the variants in a VCF file to a reference sample.
     ///
-    /// `genotype` (for example `"0/1"`) is the genotype to assign when the VCF has no genotype data
-    /// of its own. `filename` is a path string; a relative path is resolved against the current
-    /// working directory. `collection` defaults to the default collection. A contig name that
-    /// differs from the graph's name needs `add_reference_alias()`.
+    /// By default each sample column of the VCF becomes a new sample derived from the reference,
+    /// with the genotypes of that column, so heterozygous variants become alternative routes.
+    /// Variants are matched to sequence graphs by chromosome name; use `add_reference_alias` when
+    /// the VCF names chromosomes differently.
+    ///
+    /// Parameters
+    /// ----------
+    /// filename : str
+    ///     Path of the VCF file. Relative paths are resolved against the current working directory.
+    /// reference : str or list of str, optional
+    ///     The reference sample, or samples, the variants are applied to.
+    /// genotype : str, optional
+    ///     Genotype, such as ``"0/1"`` or ``"1"``, to use for every variant when the VCF has no
+    ///     genotype columns of its own. Give ``sample`` with it.
+    /// sample : str, optional
+    ///     Only apply this VCF sample column, or, for a VCF without genotype columns, the name of
+    ///     the sample to create.
+    /// in_place : bool, default False
+    ///     Edit the reference sample itself instead of creating new samples.
+    /// collection : str, optional
+    ///     Collection of the samples. Defaults to the repository's default collection.
+    ///
+    /// Returns
+    /// -------
+    /// list of Sample
+    ///     The samples created or updated.
+    ///
+    /// Raises
+    /// ------
+    /// FileNotFoundError
+    ///     If the VCF file does not exist.
+    /// RuntimeError
+    ///     If the file cannot be applied, or no variant changed anything, for example because a VCF
+    ///     without genotypes was given no ``sample`` and ``genotype``.
+    ///
+    /// Examples
+    /// --------
+    /// >>> repo.import_fasta("hbb_reference.fa")
+    /// >>> patients = repo.update_with_vcf("hbb_sickle_cell.vcf", reference="reference")
+    /// >>> [sample.name for sample in patients]
     #[pyo3(signature = (filename, reference=None, genotype=None, sample=None, in_place=false, collection=None))]
     fn update_with_vcf(
         &self,
@@ -235,11 +323,24 @@ impl PyRepository {
         )
     }
 
-    /// Update `sample` with the sequences and features of a GenBank file. `create_missing=True`
-    /// allows graphs not yet in the sample. Returns the updated `Sample`.
+    /// Update a sample with the sequences and features of a GenBank file.
     ///
-    /// `filename` is a path string; a relative path is resolved against the current working
-    /// directory. `collection` defaults to the default collection.
+    /// Parameters
+    /// ----------
+    /// filename : str
+    ///     Path of the GenBank file. Relative paths are resolved against the current working
+    ///     directory.
+    /// sample : str
+    ///     The sample to update.
+    /// create_missing : bool, default False
+    ///     Also add records that have no sequence graph in the sample yet.
+    /// collection : str, optional
+    ///     Collection of the samples. Defaults to the repository's default collection.
+    ///
+    /// Returns
+    /// -------
+    /// Sample
+    ///     The updated sample.
     #[pyo3(signature = (filename, sample, create_missing=false, collection=None))]
     fn update_with_genbank(
         &self,
@@ -285,11 +386,26 @@ impl PyRepository {
         )
     }
 
-    /// Replace the region `path_name` of `sample` with a combinatorial library built from
-    /// `parts_list` (columns of named `Sequence` alternatives), storing the result as
-    /// `new_sample_name`. Returns the new `Sample`.
+    /// Replace a region of a sample with a combinatorial library, as a new sample.
     ///
-    /// `collection` defaults to the default collection.
+    /// Parameters
+    /// ----------
+    /// sample : str or None
+    ///     The sample to start from, or ``None`` for the default sample.
+    /// new_sample_name : str
+    ///     Name of the sample to create for the result.
+    /// path_name : str
+    ///     The region to replace, such as ``"plasmid:120-480"``.
+    /// parts_list : list of list of Sequence
+    ///     The library's columns in order, each a list of named `Sequence` alternatives, as in
+    ///     `import_library`.
+    /// collection : str, optional
+    ///     Collection of the samples. Defaults to the repository's default collection.
+    ///
+    /// Returns
+    /// -------
+    /// Sample
+    ///     The new sample.
     #[pyo3(signature = (sample, new_sample_name, path_name, parts_list, collection=None))]
     fn update_with_library(
         &self,
@@ -325,13 +441,31 @@ impl PyRepository {
         )
     }
 
-    /// Like `update_with_library`, with the parts given as a named-parts FASTA (`parts`) and a
-    /// headerless CSV (`library`). Returns the new `Sample`.
+    /// Replace a region of a sample with a combinatorial library read from files, as a new sample.
     ///
-    /// `sample` is the sample to update, `new_sample` the sample created for the result, and
-    /// `path_name` the region of `sample` that the library replaces. `parts` and `library` are path
-    /// strings; a relative path is resolved against the current working directory. `collection`
-    /// defaults to the default collection.
+    /// The same as `update_with_library`, with the parts and columns read from files as in
+    /// `import_library_files`.
+    ///
+    /// Parameters
+    /// ----------
+    /// sample : str
+    ///     The sample to start from.
+    /// new_sample : str
+    ///     Name of the sample to create for the result.
+    /// path_name : str
+    ///     The region to replace, such as ``"plasmid:120-480"``.
+    /// library : str
+    ///     Path of a CSV file without a header, one column per slot listing part names in rows.
+    ///     Relative paths are resolved against the current working directory.
+    /// parts : str
+    ///     Path of a FASTA file of named parts.
+    /// collection : str, optional
+    ///     Collection of the samples. Defaults to the repository's default collection.
+    ///
+    /// Returns
+    /// -------
+    /// Sample
+    ///     The new sample.
     #[pyo3(signature = (sample, new_sample, path_name, library, parts, collection=None))]
     fn update_with_library_files(
         &self,

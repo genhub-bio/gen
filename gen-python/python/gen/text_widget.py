@@ -67,10 +67,18 @@ def _text_fallback_hint() -> str:
 
 
 class TextGraphWidget:
-    """Render a Gen graph as plain text when no live Jupyter canvas is available.
+    """A drawing of a sequence graph as text, returned by `SequenceGraph.plot` outside Jupyter.
 
-    The native controller still owns layout and graph state, so this fallback
-    remains useful in notebooks, terminals, and environments used by AI agents.
+    It is what ``plot()`` returns in a terminal, a script or an AI agent's Python session, and in
+    Jupyter without the ``jupyter`` extra. Printing it, or ending a notebook cell with it, shows
+    the current view. Its methods change the view and return the widget, so calls can be chained,
+    and `save_png` writes the view as an image. The interactive Jupyter widget has the same
+    methods.
+
+    Examples
+    --------
+    >>> widget = graph.plot()
+    >>> print(widget.go_to(graph.search("GAATTC")[0]).zoom_in())
     """
 
     def __init__(self, controller, *, colors=None, sequence_graphs=(), **kwargs):
@@ -137,86 +145,81 @@ class TextGraphWidget:
         self.page_index = self._controller.page_index
 
     def zoom_in(self) -> Self:
-        """Step one zoom level in and refresh the text output."""
+        """Show more detail: from minimal, to compact, to normal, to every base."""
         self._controller.zoom_in()
         self._render()
         return self
 
     def zoom_out(self) -> Self:
-        """Step one zoom level out and refresh the text output."""
+        """Show less detail: from every base, to normal, to compact, to minimal."""
         self._controller.zoom_out()
         self._render()
         return self
 
     def show_labels(self) -> Self:
-        """Show annotation names in the normal-zoom view.
+        """Show annotation names in the normal view.
 
-        Plots open with names hidden, so annotations draw as bars and long names don't
-        stretch the nodes. Zooming in once also shows them, and the view with the full
-        sequence always names every annotation."""
+        Plots open with names shown, and the view of every base always shows them.
+        """
         self._controller.set_labels_shown(True)
         self._render()
         return self
 
     def hide_labels(self) -> Self:
-        """Hide annotation names in the normal-zoom view, leaving only the bars."""
+        """Hide annotation names in the normal view, leaving only the annotation bars."""
         self._controller.set_labels_shown(False)
         self._render()
         return self
 
     def scroll_right(self) -> Self:
-        """Scroll the view right by one screenful."""
+        """Scroll right by one screen."""
         self._controller.move_by(-self.cols, 0)
         self._render()
         return self
 
     def scroll_left(self) -> Self:
-        """Scroll the view left by one screenful."""
+        """Scroll left by one screen."""
         self._controller.move_by(self.cols, 0)
         self._render()
         return self
 
     def scroll_down(self) -> Self:
-        """Scroll the view down by one screenful."""
+        """Scroll down by one screen."""
         self._controller.move_by(0, -self.rows)
         self._render()
         return self
 
     def scroll_up(self) -> Self:
-        """Scroll the view up by one screenful."""
+        """Scroll up by one screen."""
         self._controller.move_by(0, self.rows)
         self._render()
         return self
 
     def go_to(self, target, *, center: bool = True) -> Self:
-        """Instantly move the camera to a graph position, locus, or annotation.
+        """Move the view to a position, locus or annotation.
 
-        The cursor is drawn on the target; call :meth:`hide_cursor` to leave it out of
-        saved images.
+        The cursor is drawn on the target; call `hide_cursor` to leave it out of saved images.
 
         Parameters
         ----------
-        target:
-            A ``Position`` (from ``locus.start()`` / ``locus.end()``), a
-            ``SuperPosition`` (centers on its first position), a ``Locus``
-            (from ``repo.search()``), or an ``Annotation`` object (e.g. from
-            ``sequence_graph.annotations``).
-        center:
-            When ``True`` (the default), center the target in the viewport, taking
-            the middle of a ``Locus`` or ``Annotation``. When ``False``, place its
-            start against the left edge.
+        target : Position or SuperPosition or Locus or Annotation
+            A `Position`, a `SuperPosition` (its first position is used), a `Locus` such as a
+            search hit, or an `Annotation`.
+        center : bool, default True
+            Center the target in the view, taking the middle of a locus or annotation. When
+            ``False``, place its start at the left edge.
 
-        Example
+        Returns
         -------
-        ::
+        TextGraphWidget
+            This widget.
 
-            matches = repo.search(bg, "ACGT...")
-            widget.go_to(matches[0].start())
-            widget.go_to(matches[0])
-            widget.go_to(matches[0], center=False)
-
-            records = sequence_graph.annotations
-            widget.go_to(records[0])
+        Examples
+        --------
+        >>> hits = graph.search("GAATTC")
+        >>> widget.go_to(hits[0])
+        >>> widget.go_to(hits[0].start(), center=False)
+        >>> widget.go_to(graph.annotations[0])
         """
         from gen import Annotation, Locus, SuperPosition  # noqa: PLC0415
 
@@ -232,37 +235,28 @@ class TextGraphWidget:
         return self
 
     def show(self, target, color: str | None = None, *, center: bool = True) -> Self:
-        """Navigate to and highlight a graph locus or annotation in one call.
+        """Move the view to a target and highlight it.
 
         Parameters
         ----------
-        target:
-            A ``Locus`` returned by ``repo.search()``, an ``Annotation``
-            object (e.g. from ``sequence_graph.annotations``), or a
-            ``Position``/``SuperPosition`` (highlights each named base and
-            navigates to the leftmost position).
-        color:
-            Optional highlight colour.  Accepts named colours
-            (``"yellow"``, ``"cyan"``, ``"red"``, …) or a CSS hex string
-            (``"#ff8800"``).  When omitted the theme's highlight accent
-            is used, the same colour on every call.
-        center:
-            When ``True`` (the default), center the target in the viewport, taking
-            the middle of a ``Locus`` or ``Annotation``. When ``False``, place its
-            start against the left edge.
+        target : Position or SuperPosition or Locus or Annotation
+            A `Position`, a `SuperPosition` (its first position is used), a `Locus` such as a
+            search hit, or an `Annotation`. For positions, each base is highlighted and the view
+            moves to the leftmost one.
+        color : str, optional
+            Highlight color, as a name such as ``"yellow"`` or ``"cyan"``, or a CSS hex string such
+            as ``"#ff8800"``. Defaults to the theme's highlight color.
+        center : bool, default True
+            Center the target in the view. When ``False``, place its start at the left edge.
 
-        Example
+        Returns
         -------
-        ::
+        TextGraphWidget
+            This widget.
 
-            matches = repo.search(bg, "ACGT...")
-            widget.show(matches[0])
-
-            records = sequence_graph.annotations
-            widget.show(records[0])
-
-            widget.show(matches[0].start())
-
+        Examples
+        --------
+        >>> widget.show(graph.search("GAATTC")[0], color="cyan")
         """
         from gen import Annotation, Position, SuperPosition  # noqa: PLC0415
 
@@ -281,14 +275,14 @@ class TextGraphWidget:
         return self
 
     def next_page(self) -> Self:
-        """Advance to the next sequence graph and refresh the text output."""
+        """Show the next sequence graph of a sample plotted with `Sample.plot`."""
         self._controller.next_page()
         self._load_initial_annotations()
         self._render()
         return self
 
     def prev_page(self) -> Self:
-        """Return to the previous sequence graph and refresh the text output."""
+        """Show the previous sequence graph of a sample plotted with `Sample.plot`."""
         self._controller.prev_page()
         self._load_initial_annotations()
         self._render()
@@ -317,30 +311,34 @@ class TextGraphWidget:
         rows: int | None = None,
         scale: int | None = None,
     ) -> None:
-        """Write the current view of the graph to a PNG file.
+        """Write the current view to a PNG file.
 
-        Needs no Jupyter dependencies. Each terminal cell becomes 10x22 pixels times
-        ``scale``, and blank rows and columns around the graph are trimmed, leaving a
-        one-cell margin.
+        Needs no Jupyter packages. Each text cell becomes 10 by 22 pixels, times ``scale``, and
+        blank space around the graph is trimmed to a one-cell margin.
 
         Parameters
         ----------
-        path:
-            Destination file.
-        cols, rows:
-            Size of the render canvas in terminal cells before trimming. Each omitted
-            dimension uses the widget's current viewport size. Specify larger values
-            to capture more of the graph; blank space is trimmed afterward.
-        scale:
-            Image pixels per logical pixel, from 1 to 8. A scale of 2 writes the same
-            picture twice as wide and tall. Defaults to the widget's scale.
+        path : str or os.PathLike
+            The file to write.
+        cols : int, optional
+            Width to draw, in text cells, before trimming. Defaults to the widget's width; give a
+            larger value to capture more of the graph.
+        rows : int, optional
+            Height to draw, in text cells, before trimming. Defaults to the widget's height.
+        scale : int, optional
+            Image pixels per screen pixel, from 1 to 8. Defaults to the ``scale`` given to
+            ``plot``.
+
+        Examples
+        --------
+        >>> graph.plot(detail="full").save_png("graph.png", cols=200, scale=3)
         """
         image = self._render_png(cols=cols, rows=rows, scale=scale)
         with open(path, "wb") as handle:
             handle.write(image.data)
 
     def refresh(self) -> Self:
-        """Refresh the text output from the current controller state."""
+        """Draw the view again, for example after the graph was edited."""
         self._render()
         return self
 
@@ -351,63 +349,79 @@ class TextGraphWidget:
         return hit
 
     def clear_highlights(self) -> Self:
-        """Remove the ephemeral highlights added via :meth:`show`.
-
-        Persistent tracks (from :meth:`show_track`) and the path highlight from
-        :meth:`show_path` are left untouched.
-        """
+        """Remove the highlights added by `show`."""
         self._controller.clear_highlights()
         self._render()
         return self
 
     def hide_cursor(self) -> Self:
-        """Keep the cursor out of the view, for a clean image, until :meth:`show_cursor`."""
+        """Leave the cursor out of the view, for a clean image, until `show_cursor`."""
         self._controller.set_cursor_hidden(True)
         self._render()
         return self
 
     def show_cursor(self) -> Self:
-        """Draw the cursor again after :meth:`hide_cursor`."""
+        """Draw the cursor again after `hide_cursor`."""
         self._controller.set_cursor_hidden(False)
         self._render()
         return self
 
     def show_path(self, color: str | None = None) -> Self:
-        """Highlight the most recent path for this sequence graph.
+        """Highlight the current path of the sequence graph.
 
-        Raises ``RuntimeError`` if the path cannot be traced through the plotted
-        graph. A path copied before later edits runs through nodes that the
-        default view prunes; plot with ``show_history=True`` to keep them.
+        Parameters
+        ----------
+        color : str, optional
+            Highlight color, as a name or a CSS hex string.
+
+        Raises
+        ------
+        RuntimeError
+            If the path cannot be traced through the plotted graph. A path made before later edits
+            can run through sequence the default view leaves out; plot with ``show_history=True``
+            to keep it.
         """
         self._controller.show_path(color)
         self._render()
         return self
 
     def hide_path(self) -> Self:
-        """Remove path highlighting applied by :meth:`show_path`."""
+        """Remove the path highlight added by `show_path`."""
         self._controller.hide_path()
         self._render()
         return self
 
     def show_track(self, name: str) -> Self:
-        """Load and display a DB-stored annotation group by name (see :attr:`tracks`)."""
+        """Show a group of annotations by name.
+
+        Parameters
+        ----------
+        name : str
+            One of `tracks`, such as the name given to `Repository.import_annotations`.
+        """
         self._controller.add_track_group(name)
         self._render()
         return self
 
     def hide_track(self, name: str) -> Self:
-        """Remove a displayed annotation track."""
+        """Hide a group of annotations by name.
+
+        Parameters
+        ----------
+        name : str
+            One of `tracks`.
+        """
         self._controller.remove_track(name)
         self._render()
         return self
 
     @property
     def tracks(self) -> list:
-        """Every annotation-group name that can be passed to :meth:`show_track`."""
+        """The names of the annotation groups that `show_track` and `hide_track` accept."""
         return self._controller.track_names
 
     def hide_all_tracks(self) -> Self:
-        """Suppress every displayed track, including annotations auto-loaded on first plot."""
+        """Hide every group of annotations, including those shown when the plot opened."""
         self._controller.clear_all_annotations()
         self._render()
         return self

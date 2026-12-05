@@ -215,13 +215,41 @@ impl PyRepository {
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyRepository {
-    /// Imports an annotation file and makes its indexed features available on matching sequence graphs.
+    /// Record a GFF3, BED or GenBank annotation file in the repository.
     ///
-    /// The format is inferred from the filename unless provided. A neighboring tabix index is
-    /// discovered unless an index path is provided. The file's features then appear in
-    /// `graph.annotations` and in plots of every sequence graph they land on. `name` sets the
-    /// display and track name; `message` labels the import. `filename` and `index` are path strings;
-    /// a relative path is resolved against the current working directory.
+    /// The file is stored as part of the repository's history. Its features then appear in
+    /// `SequenceGraph.annotations` and in plots of every sequence graph whose name matches a
+    /// sequence name in the file; use `add_reference_alias` when the names differ. Large files can
+    /// be compressed with bgzip and indexed with tabix, and plots then read only the part in view.
+    ///
+    /// Parameters
+    /// ----------
+    /// filename : str
+    ///     Path of the annotation file, optionally compressed (``.gz`` or ``.bgz``). Relative paths
+    ///     are resolved against the current working directory.
+    /// format : {"gff3", "bed", "genbank"}, optional
+    ///     Format of the file. Inferred from the file name when omitted.
+    /// index : str, optional
+    ///     Path of a tabix index. A ``.tbi`` file next to ``filename`` is found automatically.
+    /// name : str, optional
+    ///     Name for the annotation track, used by plots and `Annotation.track`.
+    /// message : str, optional
+    ///     Message for the recorded operation.
+    ///
+    /// Returns
+    /// -------
+    /// HashId or None
+    ///     Hash of the recorded operation, or ``None`` inside a `transaction`, where the operation
+    ///     is only recorded when the transaction commits.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If the file cannot be read or its format is not recognised.
+    ///
+    /// Examples
+    /// --------
+    /// >>> repo.import_annotations("genes.gff3", name="genes", message="Add gene models")
     #[pyo3(signature = (filename, format=None, index=None, name=None, message=None))]
     fn import_annotations(
         &self,
@@ -251,15 +279,37 @@ impl PyRepository {
         Ok(operation_hash.map(PyHashId::from_dolt))
     }
 
-    /// Import every record of a FASTA file into `sample` (default sample if omitted) and return the
-    /// `Sample` holding one sequence graph per record. Fails if the same contents were already
-    /// imported.
+    /// Import every record of a FASTA file, each as a sequence graph.
     ///
-    /// `filename` is a path string; a relative path is resolved against the current working
-    /// directory. `collection` defaults to the default collection.
+    /// Parameters
+    /// ----------
+    /// filename : str
+    ///     Path or URL of the FASTA file, optionally bgzip-compressed. Relative paths are resolved
+    ///     against the current working directory.
+    /// sample : str, optional
+    ///     Sample to import into. Defaults to the default sample, ``"reference"``.
+    /// collection : str, optional
+    ///     Collection to import into. Defaults to the repository's default collection.
+    /// fai : str, optional
+    ///     The ``.fai`` index of a remote, indexed, bgzip-compressed FASTA.
+    /// gzi : str, optional
+    ///     The ``.gzi`` index of a remote, indexed, bgzip-compressed FASTA.
     ///
-    /// For a remote indexed BGZF FASTA, pass its `.fai` and `.gzi` files explicitly with `fai`
-    /// and `gzi`.
+    /// Returns
+    /// -------
+    /// Sample
+    ///     The sample, holding one sequence graph per FASTA record.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If the file cannot be read or the same contents were already imported.
+    ///
+    /// Examples
+    /// --------
+    /// >>> sample = repo.import_fasta("genome.fa", sample="reference")
+    /// >>> [graph.name for graph in sample]
+    /// ['chrI', 'chrII']
     #[pyo3(signature = (filename, sample=None, collection=None, fai=None, gzi=None))]
     pub fn import_fasta(
         &self,
@@ -303,14 +353,29 @@ impl PyRepository {
         )
     }
 
-    /// Import a FASTA file as the reference sample `reference`, which other samples (for example
-    /// VCF variants) are derived against. Returns the `Sample`.
+    /// Import a FASTA file as a reference sample.
     ///
-    /// `filename` is a path string; a relative path is resolved against the current working
-    /// directory. `collection` defaults to the default collection.
+    /// Like `import_fasta`, but into a reference sample, which other samples, such as those created
+    /// from a VCF file by `update_with_vcf`, are derived from.
     ///
-    /// For a remote indexed BGZF FASTA, pass its `.fai` and `.gzi` files explicitly with `fai`
-    /// and `gzi`.
+    /// Parameters
+    /// ----------
+    /// filename : str
+    ///     Path or URL of the FASTA file, optionally bgzip-compressed. Relative paths are resolved
+    ///     against the current working directory.
+    /// reference : str
+    ///     Name of the reference sample.
+    /// collection : str, optional
+    ///     Collection to import into. Defaults to the repository's default collection.
+    /// fai : str, optional
+    ///     The ``.fai`` index of a remote, indexed, bgzip-compressed FASTA.
+    /// gzi : str, optional
+    ///     The ``.gzi`` index of a remote, indexed, bgzip-compressed FASTA.
+    ///
+    /// Returns
+    /// -------
+    /// Sample
+    ///     The reference sample.
     #[pyo3(signature = (filename, reference, collection=None, fai=None, gzi=None))]
     pub fn import_reference_fasta(
         &self,
@@ -363,18 +428,46 @@ impl PyRepository {
         )
     }
 
-    /// Add one in-memory sequence to a sample as a new sequence graph, without a FASTA file, and
-    /// return that graph.
+    /// Add one sequence, given in Python, as a new sequence graph.
     ///
-    /// `sequence` is a string, a Biopython `Seq`, or a Biopython `SeqRecord`; a `SeqRecord`
-    /// supplies its own `name` (its id) unless one is given. `sample` is a name or a `Sample`, and
-    /// defaults to the default sample, "reference"; call it repeatedly with the same `sample` to
-    /// build up a sample from several sequences. With `circular=True` the sequence is stored as a
-    /// circular graph. For importing many sequences, use `import_fasta`.
+    /// Use it for sequences you have in hand rather than in a file. Call it repeatedly with the
+    /// same ``sample`` to build up a sample from several sequences. For many sequences,
+    /// `import_fasta` is faster.
     ///
-    /// `collection` defaults to the default collection. A graph with this name must not already
-    /// exist in the sample; with `exist_ok=True`, one holding exactly this sequence is returned
-    /// as it is instead of raising.
+    /// Parameters
+    /// ----------
+    /// sequence : str or Bio.Seq.Seq or Bio.SeqRecord.SeqRecord
+    ///     The sequence. A Biopython ``SeqRecord`` supplies its id as the name unless ``name`` is
+    ///     given.
+    /// name : str, optional
+    ///     Name of the new sequence graph, used in region strings such as ``"name:0-100"``.
+    /// sample : str or Sample, optional
+    ///     Sample to add it to. Defaults to the default sample, ``"reference"``.
+    /// circular : bool, default False
+    ///     Store the sequence as a circular molecule, such as a plasmid.
+    /// collection : str, optional
+    ///     Collection to add it to. Defaults to the repository's default collection.
+    /// exist_ok : bool, default False
+    ///     If the sample already holds a graph of this name with exactly this sequence, return it
+    ///     instead of raising.
+    ///
+    /// Returns
+    /// -------
+    /// SequenceGraph
+    ///     The new sequence graph.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If the sample already holds a sequence graph of this name, unless ``exist_ok`` is set
+    ///     and its sequence is the same.
+    ///
+    /// Examples
+    /// --------
+    /// >>> plasmid = repo.import_sequence("ATGCGTACGTTAGC", name="demo", circular=True)
+    /// >>> from Bio.SeqRecord import SeqRecord
+    /// >>> from Bio.Seq import Seq
+    /// >>> graph = repo.import_sequence(SeqRecord(Seq("ATGAAATAG"), id="orf1"), sample="designs")
     #[pyo3(signature = (sequence, name=None, sample=None, circular=false, collection=None, *, exist_ok=false))]
     pub fn import_sequence(
         &self,
@@ -398,8 +491,29 @@ impl PyRepository {
         self.import_sequence_entry(&entry, &collection, &sample, circular, exist_ok)
     }
 
-    /// Like `import_sequence`, but adds to the reference sample `reference` (a name or a
-    /// `Sample`); `sequence`, `name`, `circular`, `collection` and `exist_ok` behave the same.
+    /// Add one sequence, given in Python, to a reference sample.
+    ///
+    /// Like `import_sequence`, but into a reference sample, which other samples are derived from.
+    ///
+    /// Parameters
+    /// ----------
+    /// sequence : str or Bio.Seq.Seq or Bio.SeqRecord.SeqRecord
+    ///     The sequence.
+    /// reference : str or Sample
+    ///     The reference sample.
+    /// name : str, optional
+    ///     Name of the new sequence graph.
+    /// circular : bool, default False
+    ///     Store the sequence as a circular molecule.
+    /// collection : str, optional
+    ///     Collection to add it to. Defaults to the repository's default collection.
+    /// exist_ok : bool, default False
+    ///     Return an existing graph of this name with exactly this sequence instead of raising.
+    ///
+    /// Returns
+    /// -------
+    /// SequenceGraph
+    ///     The new sequence graph.
     #[pyo3(signature = (sequence, reference, name=None, circular=false, collection=None, *, exist_ok=false))]
     pub fn import_reference_sequence(
         &self,
@@ -447,12 +561,21 @@ impl PyRepository {
         )
     }
 
-    /// Import a GFA file as one sequence graph, preserving its nodes and edges, and return that
-    /// `SequenceGraph`.
+    /// Import a GFA file as one sequence graph, keeping its nodes, edges and paths.
     ///
-    /// `sample` defaults to the default sample. `filename` is a path string; a relative path is
-    /// resolved against the current working directory. `collection` defaults to the default
-    /// collection.
+    /// Parameters
+    /// ----------
+    /// filename : str
+    ///     Path of the GFA file. Relative paths are resolved against the current working directory.
+    /// sample : str, optional
+    ///     Sample to import into. Defaults to the default sample, ``"reference"``.
+    /// collection : str, optional
+    ///     Collection to import into. Defaults to the repository's default collection.
+    ///
+    /// Returns
+    /// -------
+    /// SequenceGraph
+    ///     The imported sequence graph.
     #[pyo3(signature = (filename, sample=None, collection=None))]
     fn import_gfa(
         &self,
@@ -492,12 +615,29 @@ impl PyRepository {
         )
     }
 
-    /// Import a GenBank file, including its features (readable through `graph.annotations`), and
-    /// return the `Sample`.
+    /// Import a GenBank file, with its features as annotations.
     ///
-    /// `sample` defaults to the default sample. `filename` is a path string; a relative path is
-    /// resolved against the current working directory. `collection` defaults to the default
-    /// collection.
+    /// The features can be read from `SequenceGraph.annotations` and are drawn by plots.
+    ///
+    /// Parameters
+    /// ----------
+    /// filename : str
+    ///     Path of the GenBank file. Relative paths are resolved against the current working
+    ///     directory.
+    /// sample : str, optional
+    ///     Sample to import into. Defaults to the default sample, ``"reference"``.
+    /// collection : str, optional
+    ///     Collection to import into. Defaults to the repository's default collection.
+    ///
+    /// Returns
+    /// -------
+    /// Sample
+    ///     The sample, holding one sequence graph per GenBank record.
+    ///
+    /// Examples
+    /// --------
+    /// >>> plasmid = repo.import_genbank("puc19.gbk")[0]
+    /// >>> names = [annotation.name for annotation in plasmid.annotations]
     #[pyo3(signature = (filename, sample=None, collection=None))]
     fn import_genbank(
         &self,
@@ -550,12 +690,35 @@ impl PyRepository {
         )
     }
 
-    /// Build a combinatorial library from `parts_list`, a list of columns each holding alternative
-    /// named `Sequence` objects, and return the resulting `SequenceGraph`. Every path through the
-    /// graph is one assembled design; read them with `graph.all_sequences()`.
+    /// Build a combinatorial library as one sequence graph.
     ///
-    /// `library_name` names the new graph; `sample` and `collection` default to the default sample
-    /// and collection.
+    /// The library is a list of columns, or slots, each holding alternative parts. Every route
+    /// through the graph picks one part per column, so the graph holds every combination without
+    /// listing them. Read the designs with `SequenceGraph.all_sequences`.
+    ///
+    /// Parameters
+    /// ----------
+    /// library_name : str
+    ///     Name of the new sequence graph.
+    /// parts_list : list of list of Sequence
+    ///     The columns in order, each a list of named `Sequence` alternatives.
+    /// sample : str, optional
+    ///     Sample to add the library to. Defaults to the default sample, ``"reference"``.
+    /// collection : str, optional
+    ///     Collection to add it to. Defaults to the repository's default collection.
+    ///
+    /// Returns
+    /// -------
+    /// SequenceGraph
+    ///     The library.
+    ///
+    /// Examples
+    /// --------
+    /// >>> promoters = [gen.Sequence("pTet", "TCCCTATCAGTGATAGAGA"), gen.Sequence("pLac", "TTGACA")]
+    /// >>> genes = [gen.Sequence("gfp", "ATGAGTAAAGGAGAA"), gen.Sequence("rfp", "ATGGCTTCCTCC")]
+    /// >>> library = repo.import_library("expression", [promoters, genes])
+    /// >>> len(library.all_sequences())
+    /// 4
     #[pyo3(signature = (library_name, parts_list, sample=None, collection=None))]
     fn import_library(
         &self,
@@ -608,13 +771,29 @@ impl PyRepository {
         )
     }
 
-    /// Build a combinatorial library from files: `parts` is a FASTA of named parts and `library` a
-    /// headerless CSV with one column per slot and alternatives in rows. Returns the
-    /// `SequenceGraph`.
+    /// Build a combinatorial library from a parts FASTA file and a layout CSV file.
     ///
-    /// `library_name` names the new graph; `sample` and `collection` default to the default sample
-    /// and collection. `parts` and `library` are path strings; a relative path is resolved against
-    /// the current working directory.
+    /// The same as `import_library`, with the parts and columns read from files.
+    ///
+    /// Parameters
+    /// ----------
+    /// library_name : str
+    ///     Name of the new sequence graph.
+    /// parts : str
+    ///     Path of a FASTA file of named parts. Relative paths are resolved against the current
+    ///     working directory.
+    /// library : str
+    ///     Path of a CSV file without a header, with one column per slot listing the names of its
+    ///     alternative parts in rows.
+    /// sample : str, optional
+    ///     Sample to add the library to. Defaults to the default sample, ``"reference"``.
+    /// collection : str, optional
+    ///     Collection to add it to. Defaults to the repository's default collection.
+    ///
+    /// Returns
+    /// -------
+    /// SequenceGraph
+    ///     The library.
     #[pyo3(signature = (library_name, parts, library, sample=None, collection=None))]
     fn import_library_files(
         &self,

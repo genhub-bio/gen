@@ -375,7 +375,7 @@ widget draws every file's features and lists the file under `widget.tracks`, so
 `show_track(name)` and `hide_track(name)` work with the file's `name`. Indexed
 files are read for the part of the graph in view and reloaded as you scroll.
 `SequenceGraph.annotations` includes the features of every imported file, read in
-full, with the file's name as their `group`.
+full, with the file's name as their `track`.
 
 ## Enumerating sequences
 

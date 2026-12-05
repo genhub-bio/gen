@@ -15,10 +15,20 @@ use crate::python_api::{
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyRepository {
-    /// Build a junction-aware k-mer seed index for every sequence graph in the repository and save
-    /// it to `.gen/search_index/{sequence_graph_id}.bin`. Later calls to `search()` load it
-    /// automatically; `SequenceGraph.build_index()` indexes just one graph. `sequence_kind` is one
-    /// of the kinds accepted by `search()` and `k` is the k-mer length.
+    /// Build a search index for every sequence graph in the repository.
+    ///
+    /// Each index stores k-mers, including those that span node junctions, and is saved under
+    /// ``.gen/search_index``. `search` and `SequenceGraph.search` load it automatically, which
+    /// speeds up repeated searches of large graphs. `SequenceGraph.build_index` indexes a single
+    /// graph.
+    ///
+    /// Parameters
+    /// ----------
+    /// sequence_kind : {"dna", "ssdna", "exact", "protein"}, default "dna"
+    ///     How sequences are read, as in `SequenceGraph.search`. Searches only use an index built
+    ///     with the same kind.
+    /// k : int, default 16
+    ///     Length of the indexed k-mers.
     #[pyo3(signature = (sequence_kind="dna", k=16))]
     pub fn build_index(&self, sequence_kind: &str, k: usize) -> PyResult<()> {
         let kind = parse_sequence_kind(sequence_kind)?;
@@ -59,15 +69,32 @@ impl PyRepository {
         Ok(())
     }
 
-    /// Search for occurrences of `query`.
+    /// Find a sequence in several sequence graphs at once.
     ///
-    /// Returns a list of `(SequenceGraph, list[Locus])` tuples, one for each sequence graph that
-    /// contains at least one match. Each `Locus` can be passed to `widget.go_to()` or to an editing
-    /// method such as `graph.replace()`.
+    /// Parameters
+    /// ----------
+    /// query : str
+    ///     The sequence to find.
+    /// sgs : list of SequenceGraph, optional
+    ///     The sequence graphs to search. Defaults to every sequence graph in the repository.
+    /// sequence_kind : {"dna", "ssdna", "exact", "protein"}, default "dna"
+    ///     How to read the query, as in `SequenceGraph.search`.
     ///
-    /// If `sgs` is None or empty, searches all sequence graphs. If a seed index was previously
-    /// built with `build_index()`, it is loaded automatically to speed the search up. Falls back to
-    /// a full scan when no index is found. `sequence_kind` is as in `SequenceGraph.search()`.
+    /// Returns
+    /// -------
+    /// list of tuple
+    ///     One ``(graph, hits)`` pair for each sequence graph with at least one hit: the
+    ///     `SequenceGraph` and a list of its `Locus` hits.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If ``sequence_kind`` is not one of the values above.
+    ///
+    /// Examples
+    /// --------
+    /// >>> for graph, hits in repo.search("GGTCTC"):
+    /// ...     print(graph.name, len(hits))
     #[pyo3(signature = (query, sgs=None, sequence_kind="dna"))]
     pub fn search(
         &self,
@@ -132,10 +159,12 @@ impl PyRepository {
         Ok(results)
     }
 
-    /// Clear the search index cache.
+    /// Remove search indexes built with `build_index`.
     ///
-    /// If `sgs` is None or empty, clears all indices in `.gen/search_index/`. Otherwise, clears
-    /// only the indices of the given sequence graphs.
+    /// Parameters
+    /// ----------
+    /// sgs : list of SequenceGraph, optional
+    ///     The sequence graphs whose indexes to remove. Defaults to every index in the repository.
     #[pyo3(signature = (sgs=None))]
     pub fn clear_index(&self, sgs: Option<Vec<PySequenceGraph>>) -> PyResult<()> {
         let index_dir = self
