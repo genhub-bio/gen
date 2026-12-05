@@ -22,26 +22,29 @@ class FrozenJupyterWidgetTests(unittest.TestCase):
             page_index = 0
 
             def render_frame(self, cols, rows):
-                return '{"cols":60,"rows":12,"cells":[]}'
+                return '{"cols":64,"rows":12,"cells":[]}'
 
-        widget = GraphWidget(FakeController())
+            def png_cell_size(self):
+                return (10, 22)
+
+            def png_background_color(self):
+                return "#000000"
+
+            def render_png_viewport(self, cols, rows, scale):
+                return b"fake"
+
+            def render_hit_regions(self, cols, rows):
+                return "[]"
+
+        widget = GraphWidget(FakeController(), cols=64, rows=12)
         display_handle = Mock()
         widget._display_handle = display_handle
 
-        widget._on_frontend_msg(
-            widget,
-            {
-                "type": "freeze",
-                "data": "data:image/png;base64,ZmFrZQ==",
-                "width": 640,
-                "height": 240,
-            },
-            [],
-        )
+        widget._on_frontend_msg(widget, {"type": "freeze"}, [])
 
         rendered = display_handle.update.call_args.args[0]
         html = rendered["text/html"]
         self.assertIn("width:640px", html)
         self.assertIn("max-width:100%", html)
         self.assertIn("height:auto", html)
-        self.assertNotIn("height:240px", html)
+        self.assertNotIn("height:264px", html)

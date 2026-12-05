@@ -12,7 +12,10 @@ use std::collections::HashSet;
 
 use gen_core::{HashId, Strand, is_start_node, is_terminal};
 use gen_graph::{GenGraph, GraphNode};
-use petgraph::Direction::{Incoming, Outgoing};
+use petgraph::{
+    Direction::{Incoming, Outgoing},
+    graphmap::DiGraphMap,
+};
 use pyo3::{
     Bound, Py, PyAny, PyRef, PyResult, Python,
     exceptions::{PyIndexError, PyTypeError, PyValueError},
@@ -38,7 +41,7 @@ pub(crate) struct Position {
 
 impl Position {
     /// The block of `graph` holding this position, if the graph still reaches it.
-    pub(crate) fn block(&self, graph: &GenGraph) -> Option<GraphNode> {
+    pub(crate) fn block<W>(&self, graph: &DiGraphMap<GraphNode, W>) -> Option<GraphNode> {
         graph.nodes().find(|block| {
             block.node_id == self.node_id
                 && block.sequence_start <= self.coordinate
@@ -315,22 +318,6 @@ impl PyPosition {
             }
             _ => Py::new(python, stepped).map(Py::into_any),
         }
-    }
-
-    /// The block of `graph` holding this position and the offset into it, preferring the block
-    /// the position was read from while `graph` still has it.
-    pub(crate) fn locate(&self, graph: &GenGraph) -> Option<(GraphNode, i64)> {
-        let coordinate = self.position.coordinate;
-        let block = Some(self.block)
-            .filter(|block| graph.contains_node(*block))
-            .or_else(|| self.position.block(graph))
-            .or_else(|| {
-                // A point just past the last block of its node.
-                graph.nodes().find(|block| {
-                    block.node_id == self.position.node_id && block.sequence_end == coordinate
-                })
-            })?;
-        Some((block, coordinate - block.sequence_start))
     }
 }
 
