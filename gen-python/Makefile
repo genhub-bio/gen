@@ -7,8 +7,9 @@ VENV_JUPYTER := $(VENV)/bin/jupyter
 VENV_PIP := $(VENV)/bin/pip
 VENV_PLAYWRIGHT := $(VENV)/bin/playwright
 STUB_FILE := python/gen/gen/__init__.pyi
+DOCS_BUILD := docs/_build/html
 
-.PHONY: help bindings-test api-test notebook-clear-output notebook-test notebook-freeze test stubs stubs-check
+.PHONY: help bindings-test api-test notebook-clear-output notebook-test notebook-freeze test stubs stubs-check docs
 
 help:
 	@echo "Available targets:"
@@ -20,6 +21,7 @@ help:
 	@echo "  notebook-freeze       Execute example notebooks with text graph output, clearing any that take over 5 minutes"
 	@echo "  stubs                 Regenerate the Python type stubs from the Rust annotations"
 	@echo "  stubs-check           Fail if the committed stubs are stale (leaves files untouched)"
+	@echo "  docs                  Build the Sphinx API docs into $(DOCS_BUILD), failing on any warning"
 	@echo "  test                  Run all tests (bindings-test + api-test + notebook-test)"
 
 bindings-test:
@@ -45,6 +47,12 @@ stubs-check:
 		mv $(STUB_FILE).committed $(STUB_FILE); \
 		echo "stubs are stale: run 'make -C gen-python stubs' and commit the result"; exit 1; \
 	fi
+
+# The docs read the committed stub, so run `make stubs` first after changing Rust doc comments.
+docs:
+	@[ -d $(VENV) ] || python3 -m venv $(VENV)
+	$(VENV_PIP) install -q -r docs/requirements.txt
+	$(VENV_PYTHON) -m sphinx -W --keep-going -b html docs $(DOCS_BUILD)
 
 api-test:
 	$(MAKE) -C .. python

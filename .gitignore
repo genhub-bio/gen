@@ -41,6 +41,8 @@ gen-r/vignettes/*.html
 **/__pycache__/
 gen-python/python/gen/*.so
 /gen.gen.data/
+# Sphinx output
+gen-python/docs/_build/
 
 # R package extension built from Rust
 gen-r/src/genr.so

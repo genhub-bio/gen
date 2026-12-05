@@ -130,10 +130,10 @@ to optionally override the remote or use a different branch than is currently
 checked out. For operations or repositories that require authentication, an API
 key can be set through the environment variable `GENHUB_API_KEY`. If this variable
 is not set, the extension falls back to the same login process the CLI uses. See 
-the [branches, remotes, and authentication notebook](examples/branches_and_remotes.ipynb)
+the [branches, remotes, and authentication notebook](https://github.com/genhub-bio/gen/blob/main/gen-python/examples/branches_and_remotes.ipynb)
 for a complete walkthrough.
 For a self-contained graph with two branching regions and twelve overlapping
-annotations, open [complex_annotations.ipynb](examples/complex_annotations.ipynb)
+annotations, open [complex_annotations.ipynb](https://github.com/genhub-bio/gen/blob/main/gen-python/examples/complex_annotations.ipynb)
 and run all cells using the project's Python environment.
 The notebook creates a temporary repository and displays the existing `GraphWidget`.
 The graph, annotations, and widget remain available for further exploration.
@@ -294,7 +294,7 @@ leaves the active path unchanged.
 At a join or fork, `delete` and `replace` reconnect every route at the target's
 boundary. This also applies immediately downstream of a heterozygous call;
 shared edits use alternative routes rather than a single chromosome copy.
-See [Editing a sequence graph at forks and junctions](examples/editing_targets_and_junctions.ipynb)
+See [Editing a sequence graph at forks and junctions](https://github.com/genhub-bio/gen/blob/main/gen-python/examples/editing_targets_and_junctions.ipynb)
 for examples with follow-up insertions and stacking.
 
 ```python
