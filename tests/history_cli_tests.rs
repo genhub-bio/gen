@@ -433,6 +433,15 @@ mod operation_history {
 
     #[test]
     fn test_squash_preserves_graph_and_operation_records() {
+        assert_squash_preserves_graph_and_operation_records(false);
+    }
+
+    #[test]
+    fn test_squash_can_defer_garbage_collection() {
+        assert_squash_preserves_graph_and_operation_records(true);
+    }
+
+    fn assert_squash_preserves_graph_and_operation_records(no_gc: bool) {
         let repo = tempdir().expect("should create temp repo directory");
         let fasta = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/simple.fa");
         assert_success(&run_gen(repo.path(), &["init"]), "gen init should succeed");
@@ -465,10 +474,11 @@ mod operation_history {
             .expect("should hash original graph");
         drop(conn);
 
-        assert_success(
-            &run_gen(repo.path(), &["squash", "HEAD~2", "-m", "Batch samples"]),
-            "gen squash should succeed",
-        );
+        let mut args = vec!["squash", "HEAD~2", "-m", "Batch samples"];
+        if no_gc {
+            args.push("--no-gc");
+        }
+        assert_success(&run_gen(repo.path(), &args), "gen squash should succeed");
         let conn = get_connection(graph_path).expect("should reopen graph");
         let (squashed_graph_hash, message, operation_count): (String, String, usize) = conn
             .query_row(
@@ -485,7 +495,11 @@ mod operation_history {
             hash_of(&conn, "HEAD~1").expect("should resolve parent"),
             base,
         );
-        assert!(!commit_exists(&conn, &original_head).expect("should check old commit existence"));
+        assert_eq!(
+            commit_exists(&conn, &original_head).expect("should check old commit existence"),
+            no_gc,
+            "the old commit should persist on disk until garbage collection",
+        );
     }
 
     #[test]
