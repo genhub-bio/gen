@@ -7,7 +7,7 @@ use gen_models::history::dolt::{
 
 use crate::commands::cli_context::CliContext;
 
-pub fn execute(cli_context: &CliContext, base: &str, message: &str) -> Result<()> {
+pub fn execute(cli_context: &CliContext, base: &str, message: &str, no_gc: bool) -> Result<()> {
     let conn = cli_context.context.graph().conn();
     let head = hash_of(conn, "HEAD").context("Squash requires a checked-out branch")?;
     ensure!(
@@ -51,12 +51,15 @@ pub fn execute(cli_context: &CliContext, base: &str, message: &str) -> Result<()
             return Err(error).context("Could not create squash commit");
         }
     };
+    println!("Created squash commit {commit}");
+    if no_gc {
+        return Ok(());
+    }
     let result: String = conn
         .query_row("SELECT dolt_gc()", [], |row| row.get(0))
         .with_context(|| {
             format!("Created squash commit {commit}, but database compaction failed")
         })?;
-    println!("Created squash commit {commit}");
     println!("{result}");
     Ok(())
 }
