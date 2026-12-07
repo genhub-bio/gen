@@ -104,6 +104,12 @@ The replaced commits cease to be checkout points on the active branch. Other
 branches and tags can keep those commits and their chunks reachable. If the
 branch was already pushed, coordinate the history rewrite before force-pushing it.
 
+For repeated batches, use `gen squash 'HEAD~100' --no-gc` to defer compaction.
+Garbage collection copies the chunks still reachable from the retained history,
+so running it less often avoids repeatedly rewriting the growing database.
+Omit `--no-gc` on a later batch or run
+`doltlite .gen/default.db 'SELECT dolt_gc();'` separately to reclaim unused space.
+
 # Operations
 
 Operations are changes that have been made to the database. Commands such as `import` and `update` create a new operation.

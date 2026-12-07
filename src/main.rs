@@ -676,9 +676,11 @@ fn call_cli() -> Result<(), Box<dyn std::error::Error>> {
                 Err(e) => Err(format!("Operation reset failed: {}", e).into()),
             }
         }
-        Some(Commands::Squash { base, message }) => {
-            Ok(squash::execute(&cli_context, &base, &message)?)
-        }
+        Some(Commands::Squash {
+            base,
+            message,
+            no_gc,
+        }) => Ok(squash::execute(&cli_context, &base, &message, no_gc)?),
         Some(Commands::PatchCreate {
             name,
             operation,

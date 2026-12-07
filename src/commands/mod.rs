@@ -261,7 +261,7 @@ pub enum Commands {
     },
     /// Replace commits after a base with one commit and compact the database
     #[command(
-        long_about = "Replace commits after a base with one commit and compact the database. This rewrites the active branch while preserving its current data."
+        long_about = "Replace commits after a base with one commit and compact the database by default. This rewrites the active branch while preserving its current data."
     )]
     Squash {
         /// Ancestor to keep as the parent of the squashed commit
@@ -269,6 +269,9 @@ pub enum Commands {
         /// Message for the squashed commit
         #[arg(short, long, default_value = "Squash commits")]
         message: String,
+        /// Defer database compaction
+        #[arg(long)]
+        no_gc: bool,
     },
     /// View operations carried out against a database
     #[command()]
