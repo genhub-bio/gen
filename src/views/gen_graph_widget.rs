@@ -40,7 +40,7 @@ use crate::views::{
         build_layouts_for_detail, pack_pieces, piece_glyph, piece_label_start, replaces_glyph,
         visible_label_start,
     },
-    graph_database::ViewerConnection,
+    graph_database::{SharedGraphConnection, ViewerConnection},
     graph_dimming::GraphDimming,
     graph_overlay::{AnnotationColorCache, GraphOverlay, OverlaySource, PathMembership},
     inline_label_placement::draw_label_near_pos,
@@ -484,7 +484,7 @@ impl<'a> SequenceSource for (&'a GraphConnection, &'a Workspace) {
 /// Cloning drops the cached connection rather than trying to duplicate a live one
 /// (`Connection` isn't `Clone`); the clone reopens lazily on its own first use.
 pub struct PathSequenceSource {
-    conn: Mutex<Option<GraphConnection>>,
+    conn: Mutex<Option<SharedGraphConnection>>,
     viewer_connection: ViewerConnection,
 }
 
@@ -538,7 +538,9 @@ impl SequenceSource for PathSequenceSource {
         }
         let connection = conn
             .as_ref()
-            .expect("should have opened the viewer connection");
+            .expect("should have opened the viewer connection")
+            .lock();
+        let connection = &*connection;
         if let Some(workspace) = self.viewer_connection.workspace() {
             (connection, workspace).get_node_sequence(node_id, start, end)
         } else {
