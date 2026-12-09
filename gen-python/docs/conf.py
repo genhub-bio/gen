@@ -35,7 +35,9 @@ def _load_stub_module():
 
 def _import_gen():
     """Import the pure-Python `gen` package from the source tree on top of the stub."""
-    for name in [name for name in sys.modules if name == "gen" or name.startswith("gen.")]:
+    for name in [
+        name for name in sys.modules if name == "gen" or name.startswith("gen.")
+    ]:
         del sys.modules[name]
     sys.path.insert(0, str(PYTHON_SOURCE))
     _load_stub_module()
@@ -155,7 +157,13 @@ def _resolve_in_gen(app, env, node, contnode):
         return None
     domain = env.get_domain("py")
     return domain.resolve_xref(
-        env, node["refdoc"], app.builder, node["reftype"], f"gen.{target}", node, contnode
+        env,
+        node["refdoc"],
+        app.builder,
+        node["reftype"],
+        f"gen.{target}",
+        node,
+        contnode,
     )
 
 
