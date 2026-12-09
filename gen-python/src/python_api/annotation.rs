@@ -9,14 +9,29 @@ use serde_json::{Map, Value, to_string as json_to_string, to_value as json_to_va
 
 use super::{block_group::PySequenceGraph, graph_search::PyGraphLocus, hash_id::PyHashId};
 
-/// A named genomic annotation.
+/// A named feature on a sequence graph, such as a gene, a promoter or a primer binding site.
 ///
-/// **From a database** — obtain via ``SequenceGraph.annotations``.
+/// Annotations come from imported GenBank files, from annotation files recorded with
+/// `Repository.import_annotations`, and from `SequenceGraph.add_annotation`. Read them from
+/// `SequenceGraph.annotations`. Pass an annotation, or its `locus`, to editing methods such as
+/// `SequenceGraph.replace` and `SequenceGraph.delete`, or to a widget's ``go_to()``.
 ///
-/// **From a search result** — create an annotation object with
-/// ``Annotation(locus, name)`` where *locus* is a ``Locus`` returned by
-/// ``SequenceGraph.search()``. To persist it in the repository, use
-/// ``SequenceGraph.add_annotation(locus, name)``.
+/// ``Annotation(locus, name)`` makes an annotation in memory only, for example to show a search hit
+/// in a plot; `SequenceGraph.add_annotation` stores one in the repository. ``len(annotation)`` is
+/// its length in bases.
+///
+/// Parameters
+/// ----------
+/// locus : Locus
+///     The span to annotate, such as a search hit.
+/// name : str
+///     Name of the annotation.
+///
+/// Examples
+/// --------
+/// >>> bla = next(a for a in plasmid.annotations if a.name == "bla")
+/// >>> len(bla), bla.track
+/// >>> plasmid.plot(go_to=bla)
 #[gen_stub_pyclass]
 #[pyclass(name = "Annotation", unsendable, from_py_object)]
 #[derive(Clone)]
@@ -66,13 +81,7 @@ impl PyAnnotation {
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyAnnotation {
-    /// Create an annotation object from a search-result locus.
-    ///
-    /// Parameters
-    /// locus : Locus
-    ///     A ``Locus`` returned by ``SequenceGraph.search()``.
-    /// name : str
-    ///     Human-readable label for the annotation.
+    /// Make an annotation over a `Locus`, without storing it.
     #[new]
     pub fn from_locus(locus: PyRef<PyGraphLocus>, name: &str) -> Self {
         let graph_locus = locus.graph_locus();
@@ -96,31 +105,29 @@ impl PyAnnotation {
         }
     }
 
-    /// The graph-space locus covered by this annotation.
+    /// The `Locus` this annotation covers.
     ///
-    /// For database annotations the locus is rebuilt from the stored node-coordinate
-    /// segments, so it keeps naming the same positions after unrelated graph edits.
-    /// Pass it to ``SequenceGraph.delete()`` and friends to edit them.
+    /// It keeps naming the same bases after edits elsewhere in the graph.
     #[getter]
     fn locus(&self) -> PyGraphLocus {
         PyGraphLocus::with_context(self.graph_locus(), self.context.clone())
             .attached_to(self.sequence_graph.clone())
     }
 
-    /// Hash ID of this annotation.
+    /// Hash identifying this annotation.
     #[getter]
     fn id(&self) -> PyHashId {
         PyHashId::new(self.inner.id)
     }
 
-    /// Human-readable annotation name.
+    /// Name of the annotation.
     #[getter]
     fn name(&self) -> &str {
         &self.inner.name
     }
 
-    /// Track (annotation group) this annotation was loaded from, or ``None`` for
-    /// annotations created with ``Annotation(locus, name)``.
+    /// The group this annotation belongs to, such as the file it was imported from, or ``None`` for
+    /// an annotation made with ``Annotation(locus, name)``.
     #[getter]
     fn track(&self) -> Option<&str> {
         if self.inner.group.is_empty() {
@@ -130,20 +137,18 @@ impl PyAnnotation {
         }
     }
 
-    /// All source-agnostic annotation metadata as a flat dict, or ``None`` if no
-    /// extra data is stored.
+    /// The annotation's other data, such as its feature type and qualifiers, as a dict, or
+    /// ``None``.
     ///
-    /// All source-specific sub-dicts (``genbank``, ``gff``, ``bed``) are merged
-    /// into a single dict so callers do not need to know which file format the
-    /// annotation originated from.  In practice only one source is populated per
-    /// annotation, so there are no key collisions.
+    /// The keys are the same whatever file the annotation came from. For example, a GenBank feature
+    /// gives a dict like::
     ///
-    /// Example
-    /// ::
+    ///     {"kind": "CDS", "location_operator": None,
+    ///      "qualifiers": [{"key": "gene", "value": "bla"}, ...]}
     ///
-    ///     for ann in sequence_graph.annotations:
-    ///         print(ann.metadata)
-    ///         # GenBank CDS:  {"kind": "CDS", "qualifiers": [...]}
+    /// Examples
+    /// --------
+    /// >>> cds = [a for a in plasmid.annotations if a.metadata and a.metadata["kind"] == "CDS"]
     #[getter]
     fn metadata<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
         let Some(ref extra) = self.inner.extra else {

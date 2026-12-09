@@ -3,9 +3,17 @@ use gen_core::DoltHashId;
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
-/// A content hash identifying a stored object, such as a sequence graph, annotation or operation.
+/// A content hash identifying a stored object, such as a sequence graph, an annotation or an
+/// operation.
 ///
-/// Use it as a dict key or compare it with `==`. `str(hash_id)` gives the hex digest.
+/// Use it as a dict key or compare it with ``==``. ``str(hash_id)`` gives its hex digits, which
+/// methods that take a hash also accept.
+///
+/// Examples
+/// --------
+/// >>> graph_id = graph.id
+/// >>> repo.get_sequence_graph(str(graph_id)) == graph
+/// True
 #[gen_stub_pyclass]
 #[pyclass(name = "HashId", from_py_object)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,7 +89,7 @@ impl PyHashId {
             .is_ok_and(|other_hash_id| *self == *other_hash_id)
     }
 
-    /// Returns the raw bytes of the hash.
+    /// The hash as raw bytes.
     #[expect(
         clippy::wrong_self_convention,
         reason = "exposed to Python as to_bytes(); pyo3 pyclass methods require &self"

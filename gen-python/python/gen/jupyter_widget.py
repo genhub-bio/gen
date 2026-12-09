@@ -522,7 +522,7 @@ class GraphWidget(anywidget.AnyWidget):
         -------
         ::
 
-            matches = repo.search(bg, "ACGT...")
+            matches = sequence_graph.search("ACGT")
             widget.go_to(matches[0].start())
             widget.go_to(matches[0])
             widget.go_to(matches[0], center=False)
@@ -569,7 +569,7 @@ class GraphWidget(anywidget.AnyWidget):
         -------
         ::
 
-            matches = repo.search(bg, "ACGT...")
+            matches = sequence_graph.search("ACGT")
             widget.show(matches[0])
 
             records = sequence_graph.annotations
@@ -707,35 +707,36 @@ class GraphWidget(anywidget.AnyWidget):
 
 
 async def freeze_all_widgets(timeout: float = 10.0, quiet: float = 1.0) -> None:
-    """Freeze every constructed, not-yet-frozen ``GraphWidget`` that has a live view.
+    """Turn every interactive graph widget in the notebook into a static picture.
 
-    ``ipywidgets`` already keeps a strong reference to every widget it has
-    ever constructed (``Widget.widgets``), including any per-cell clones
-    ``_ipython_display_`` creates for classic Jupyter — so no separate
-    bookkeeping is needed to find them. Not every host renders through that
-    clone-and-display path, though: marimo, for example, dispatches on
-    ``isinstance(obj, anywidget.AnyWidget)`` directly rather than calling
-    ``_ipython_display_``, so under marimo the object a user's own variable
-    holds *is* the one with a live view, and no clone ever exists. This
-    freezes every widget with an open comm rather than trying to detect
-    "was actually displayed" per host.
+    A saved notebook keeps a widget's last picture only if it was frozen first, so call this before
+    saving a notebook you want to share or render elsewhere, such as on GitHub or in these docs.
+    Await it in a notebook cell. It can be called again later; each call freezes only the widgets
+    not frozen yet.
 
-    That means some widgets in the set (a Jupyter clone's own now-orphaned
-    original, something constructed but never shown at all) may never
-    confirm ``_frozen``, since they have no browser view to respond from.
-    Rather than wait the full ``timeout`` for those every time, this stops
-    ``quiet`` seconds after the last widget confirms — so a mixed batch
-    still returns quickly once the real work is done, and only pays the
-    full ``timeout`` when nothing responds at all (e.g. a headless kernel
-    with no real browser view).
+    Only available in a running Jupyter kernel with the ``jupyter`` extra installed; elsewhere
+    ``gen.freeze_all_widgets`` is ``None``.
 
-    Safe to call more than once, or repeatedly as new widgets get displayed
-    across a session — each call only acts on the widgets not already frozen.
+    Parameters
+    ----------
+    timeout : float, default 10.0
+        Seconds to wait at most for the widgets to respond.
+    quiet : float, default 1.0
+        Seconds to wait after the last widget responds before returning, since widgets that were
+        never displayed do not respond.
 
-    Must be awaited from a cell (``await gen.freeze_all_widgets()``); a
-    synchronous wrapper cannot work here because it would block the same
-    event loop the frontend's response needs to be delivered on.
+    Examples
+    --------
+    >>> await gen.freeze_all_widgets()
     """
+    # ipywidgets keeps every widget it constructed in `Widget.widgets`, including the per-cell
+    # clones `_ipython_display_` makes for classic Jupyter, so no separate bookkeeping is needed.
+    # Not every host displays through those clones: marimo checks `isinstance(obj, AnyWidget)`
+    # and shows the user's own object. So every widget with an open comm is frozen rather than
+    # detecting which were displayed. Some never confirm `_frozen` (an orphaned original, a widget
+    # never shown), so waiting stops `quiet` seconds after the last confirmation and only pays
+    # the full `timeout` when nothing responds. A synchronous wrapper cannot work: it would block
+    # the event loop the frontend's reply arrives on.
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         widgets = [

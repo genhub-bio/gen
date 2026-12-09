@@ -7,8 +7,9 @@ use super::hash_id::PyHashId;
 
 /// A stretch of stored sequence in a sequence graph, usable as a dict key.
 ///
-/// Obtain it from `position.node` or the keys of `SequenceGraph.to_dict()`. Read its bases with
-/// `.sequence`.
+/// Nodes are the keys of `SequenceGraph.to_dict` and the ``node`` of a `Position`. Two nodes are
+/// equal when they cover the same stored sequence, so they work as dict keys. The start and end of
+/// a graph are nodes without sequence.
 #[gen_stub_pyclass]
 #[pyclass(name = "Node", unsendable, from_py_object)]
 #[derive(Clone)]
@@ -124,7 +125,7 @@ impl PyGraphNode {
         }
     }
 
-    /// Length of this node's sequence in bytes.
+    /// Number of bases in this node.
     #[getter]
     fn length(&self) -> i64 {
         self.sequence_end - self.sequence_start

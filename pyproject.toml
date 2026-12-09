@@ -24,6 +24,7 @@ jupyter = ["anywidget", "ipywidgets", "traitlets"]
 
 [project.urls]
 Repository = "https://github.com/genhub-bio/gen"
+Documentation = "https://gen.readthedocs.io"
 
 [tool.maturin]
 manifest-path = "gen-python/Cargo.toml"

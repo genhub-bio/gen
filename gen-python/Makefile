@@ -7,8 +7,11 @@ VENV_JUPYTER := $(VENV)/bin/jupyter
 VENV_PIP := $(VENV)/bin/pip
 VENV_PLAYWRIGHT := $(VENV)/bin/playwright
 STUB_FILE := python/gen/gen/__init__.pyi
+DOCS_BUILD := docs/_build/html
+DOCS_SINGLE := docs/_build/singlehtml
+DOCS_PDF := docs/_build/gen-python-docs.pdf
 
-.PHONY: help bindings-test api-test notebook-clear-output notebook-test notebook-freeze test stubs stubs-check
+.PHONY: help bindings-test api-test notebook-clear-output notebook-test notebook-freeze test stubs stubs-check docs docs-pdf
 
 help:
 	@echo "Available targets:"
@@ -20,6 +23,8 @@ help:
 	@echo "  notebook-freeze       Execute example notebooks with text graph output, clearing any that take over 5 minutes"
 	@echo "  stubs                 Regenerate the Python type stubs from the Rust annotations"
 	@echo "  stubs-check           Fail if the committed stubs are stale (leaves files untouched)"
+	@echo "  docs                  Build the Sphinx API docs into $(DOCS_BUILD), failing on any warning"
+	@echo "  docs-pdf              Build the docs as one PDF, $(DOCS_PDF) (needs Pango)"
 	@echo "  test                  Run all tests (bindings-test + api-test + notebook-test)"
 
 bindings-test:
@@ -45,6 +50,22 @@ stubs-check:
 		mv $(STUB_FILE).committed $(STUB_FILE); \
 		echo "stubs are stale: run 'make -C gen-python stubs' and commit the result"; exit 1; \
 	fi
+
+# The docs read the committed stub, so run `make stubs` first after changing Rust doc comments.
+docs:
+	@[ -d $(VENV) ] || python3 -m venv $(VENV)
+	$(VENV_PIP) install -q -r docs/requirements.txt
+	$(VENV_PYTHON) -m sphinx -W --keep-going -b html docs $(DOCS_BUILD)
+
+# One PDF of the docs: a single-page HTML build in Sphinx's plain theme, laid out for print with
+# docs/pdf/print.css and rendered by WeasyPrint.
+docs-pdf:
+	@[ -d $(VENV) ] || python3 -m venv $(VENV)
+	$(VENV_PIP) install -q -r docs/requirements.txt -r docs/pdf/requirements.txt
+	$(VENV_PYTHON) -m sphinx -W --keep-going -b singlehtml -D html_theme=basic docs $(DOCS_SINGLE)
+	$(VENV_PYTHON) docs/pdf/build_pdf.py $(DOCS_SINGLE)/index.html $(DOCS_SINGLE)/print.html
+	$(VENV_PYTHON) -m weasyprint -q -s docs/pdf/print.css $(DOCS_SINGLE)/print.html $(DOCS_PDF)
+	@echo "Wrote $(DOCS_PDF)"
 
 api-test:
 	$(MAKE) -C .. python

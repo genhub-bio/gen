@@ -11,13 +11,29 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 use super::{block_group::PySequenceGraph, locus::GraphLocusExt as _, position::PyPosition};
 
-/// An ordered span in graph space, independent of how nodes are split for display.
+/// A stretch of sequence in a sequence graph, read in one direction.
 ///
-/// Obtain via `sg.search(query)`, `sg.region(text)` or `annotation.locus`.
-/// Pass it, or its `.start()` or `.end()`, to `widget.go_to()`, or to an editing method such as
-/// `sg.replace(locus, sequence)`.
-/// `len(locus)` is the number of bases it covers, `locus[i]` is the `Position` of base `i` and
-/// `locus[a:b]` a sub-locus.
+/// A locus is what `SequenceGraph.search` finds, what `SequenceGraph.region` and
+/// `SequenceGraph.locus` name, and what an `Annotation` covers. It can run across node boundaries,
+/// through a variant or across an inversion. Pass it to editing methods such as
+/// `SequenceGraph.replace` and `SequenceGraph.delete`, or to a widget's ``go_to()``.
+///
+/// A locus behaves like a sequence of positions: ``len(locus)`` is its length in bases,
+/// ``locus[i]`` is the `Position` of base ``i`` and ``locus[a:b]`` is a shorter locus, counted in
+/// reading order. ``str(locus)`` is its sequence. Loci keep naming the same bases after edits
+/// elsewhere in the graph, compare equal when they cover the same bases in the same direction, and
+/// work as dict keys.
+///
+/// Examples
+/// --------
+/// >>> graph = repo.import_sequence("AAAACCCCGGGGTTTT", name="demo")
+/// >>> locus = graph.locus(4, 12)
+/// >>> locus.sequence, len(locus)
+/// ('CCCCGGGG', 8)
+/// >>> locus[2:4].sequence
+/// 'CC'
+/// >>> graph.locus(0, 6).reverse_complement().sequence
+/// 'GGTTTT'
 #[gen_stub_pyclass]
 #[pyclass(name = "Locus", unsendable, from_py_object)]
 #[derive(Clone)]
@@ -132,7 +148,7 @@ impl PyGraphLocus {
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyGraphLocus {
-    /// The first position of the locus in reading order.
+    /// The first `Position` of the locus, in reading order.
     pub(crate) fn start(&self) -> PyResult<PyPosition> {
         let slice = self
             .presentation
@@ -150,7 +166,7 @@ impl PyGraphLocus {
             .attached_to(self.sequence_graph.clone()))
     }
 
-    /// The last position of the locus in reading order.
+    /// The last `Position` of the locus, in reading order.
     pub(crate) fn end(&self) -> PyResult<PyPosition> {
         let slice = self
             .presentation
@@ -168,7 +184,7 @@ impl PyGraphLocus {
             .attached_to(self.sequence_graph.clone()))
     }
 
-    /// Length of the sequence this locus covers.
+    /// Length of the locus in bases.
     fn __len__(&self) -> usize {
         self.ranges
             .iter()
@@ -176,10 +192,16 @@ impl PyGraphLocus {
             .sum()
     }
 
-    /// Index a Position or slice a contiguous Locus in reading order.
+    /// The `Position` of one base, or a shorter `Locus` for a slice, counted in reading order.
     ///
-    /// Negative indices and omitted bounds follow Python conventions. Booleans act as
-    /// integers. Empty slices raise ``IndexError``; steps other than 1 raise ``ValueError``.
+    /// Negative indices and open slice bounds work as for Python lists.
+    ///
+    /// Raises
+    /// ------
+    /// IndexError
+    ///     If the index is out of range or the slice is empty.
+    /// ValueError
+    ///     If the slice has a step other than 1.
     fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let python = key.py();
         let length = self.__len__() as isize;
@@ -208,15 +230,31 @@ impl PyGraphLocus {
         Py::new(python, self.position_at(offset as usize)?).map(Py::into_any)
     }
 
-    /// The same positions read from the opposite strand.
+    /// The same bases read on the other strand, from the last to the first.
     pub(crate) fn reverse_complement(&self) -> PyGraphLocus {
         PyGraphLocus::with_context(self.presentation.reverse_complement(), self.context.clone())
             .attached_to(self.sequence_graph.clone())
     }
 
-    /// Sub-locus covering positions ``start:end`` in reading order.
+    /// The part of the locus from ``start`` to ``end``, counted in reading order like a Python
+    /// slice.
     ///
-    /// Raises ``IndexError`` when the slice is empty or runs past the end of the locus.
+    /// Parameters
+    /// ----------
+    /// start : int
+    ///     First base of the part.
+    /// end : int
+    ///     Base just past the end of the part.
+    ///
+    /// Returns
+    /// -------
+    /// Locus
+    ///     The shorter locus.
+    ///
+    /// Raises
+    /// ------
+    /// IndexError
+    ///     If the part is empty or runs past the end of the locus.
     fn slice(&self, start: usize, end: usize) -> PyResult<PyGraphLocus> {
         self.presentation
             .slice(start, end)
@@ -238,8 +276,9 @@ impl PyGraphLocus {
             .is_ok_and(|other| other.ranges == self.ranges)
     }
 
-    /// Strand of this locus: ``"+"`` forward, ``"-"`` reverse, ``"mixed"`` if slices differ,
-    /// ``"."`` if empty.
+    /// The strand of the bases the locus covers, ``"+"`` or ``"-"``.
+    ///
+    /// It is ``"mixed"`` when the locus crosses an inversion and ``"."`` when it is empty.
     #[getter]
     pub(crate) fn strand(&self) -> &str {
         let mut iter = self.ranges.iter().map(|range| range.strand);
@@ -286,7 +325,7 @@ impl PyGraphLocus {
         format!("Locus([{}], strand='{}')", segs.join(", "), strand)
     }
 
-    /// The sequence text this locus covers.
+    /// The sequence this locus covers, in reading order.
     #[getter]
     fn sequence(&self) -> PyResult<String> {
         let context = self.context.as_ref().ok_or_else(|| {

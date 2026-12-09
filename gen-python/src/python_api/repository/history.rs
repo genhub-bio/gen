@@ -45,7 +45,17 @@ fn add_files_err_to_pyerr(path: &str, error: AddFilesOperationError) -> PyErr {
     }
 }
 
-/// A repository branch and its current head operation.
+/// A branch of the repository's history.
+///
+/// A branch is a line of operations that can be edited independently of other branches, then
+/// merged. Get branches from `Repository.get_branches`, `Repository.current_branch`,
+/// `Repository.create_branch` or `Repository.checkout`. Methods that take a branch accept either a
+/// `Branch` or its name. ``str(branch)`` is its name.
+///
+/// Examples
+/// --------
+/// >>> repo.current_branch.name
+/// 'main'
 #[gen_stub_pyclass]
 #[pyclass(name = "Branch", from_py_object)]
 #[derive(Clone, Debug)]
@@ -54,13 +64,13 @@ pub struct PyBranch {
     #[pyo3(get)]
     pub name: String,
     pub head: DoltHashId,
-    /// Name of the tracked remote, or `None`.
+    /// Name of the remote this branch tracks, or ``None``.
     #[pyo3(get)]
     pub remote: Option<String>,
-    /// Whether this is the checked-out branch.
+    /// Whether this branch is checked out.
     #[pyo3(get)]
     pub is_current: bool,
-    /// Whether the branch has uncommitted working-set changes.
+    /// Whether the branch has changes that are not committed yet, such as inside a transaction.
     #[pyo3(get)]
     pub dirty: bool,
 }
@@ -84,7 +94,7 @@ impl PyBranch {
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyBranch {
-    /// Hash of the operation at the branch head.
+    /// Hash of the newest operation on the branch.
     #[getter]
     fn head(&self) -> PyHashId {
         PyHashId::from_dolt(self.head)
@@ -104,31 +114,60 @@ impl PyBranch {
     }
 }
 
-/// A committed Gen operation in repository history.
+/// One recorded change in the repository's history, such as an import or an edit.
+///
+/// Get operations from `Repository.get_operations`. Pass one, or its `id`, to `Repository.reset`,
+/// `Repository.apply` or `Repository.create_branch`.
+///
+/// Examples
+/// --------
+/// >>> for operation in repo.get_operations(limit=5):
+/// ...     print(operation.date, operation.message)
 #[gen_stub_pyclass]
 #[pyclass(name = "Operation", from_py_object)]
 #[derive(Clone)]
 pub struct PyOperation {
     pub id: DoltHashId,
     pub parent_id: Option<DoltHashId>,
-    /// Committer name recorded on the operation.
+    /// Name of the person who made the operation.
     #[pyo3(get)]
     pub committer: String,
-    /// Committer email recorded on the operation.
+    /// Email of the person who made the operation.
     #[pyo3(get)]
     pub email: String,
-    /// Commit timestamp.
+    /// When the operation was recorded, as ``"YYYY-MM-DD HH:MM:SS"``.
     #[pyo3(get)]
     pub date: String,
-    /// Operation message, such as the `message=` given to an edit.
+    /// The operation's message, such as the ``message`` given to an edit.
     #[pyo3(get)]
     pub message: String,
-    /// Whether this is the head operation of the branch.
+    /// Whether this is the newest operation of the branch.
     #[pyo3(get)]
     pub is_head: bool,
 }
 
-/// An eagerly opened SQLite transaction or nested savepoint with context-manager support.
+/// A group of changes that is recorded as one operation, or discarded.
+///
+/// Start one with `Repository.transaction` or `SequenceGraph.transaction`. Imports and edits made
+/// while it is open are not recorded one by one. Leaving a ``with`` block normally commits them as
+/// a single operation, and leaving it with an exception discards them. Outside a ``with`` block,
+/// call `commit` or `rollback` yourself.
+///
+/// The operation's message is the one given to `commit`, otherwise the one given when the
+/// transaction started, otherwise the messages of the changes it holds, one per line.
+///
+/// Transactions can be nested. An inner transaction only commits into the outer one, and only the
+/// outermost commit records an operation. While a transaction is open, methods that would return an
+/// operation hash, such as `Repository.import_annotations`, return ``None``.
+///
+/// Examples
+/// --------
+/// >>> with repo.transaction("Swap the promoter") as transaction:
+/// ...     graph.replace(promoter, new_promoter)
+/// ...     graph.add_annotation(new_promoter_locus, "pTet")
+/// >>> transaction = repo.transaction()
+/// >>> graph.delete("demo:4-8")
+/// >>> transaction.rollback()  # nothing is recorded
 #[gen_stub_pyclass]
 #[pyclass(name = "Transaction", unsendable)]
 pub struct PyTransaction {
@@ -173,13 +212,13 @@ impl From<HistoryEntry> for PyOperation {
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyOperation {
-    /// Operation hash.
+    /// Hash identifying this operation.
     #[getter]
     fn id(&self) -> PyHashId {
         PyHashId::from_dolt(self.id)
     }
 
-    /// Hash of the previous operation, or `None` for the first.
+    /// Hash of the operation before this one, or ``None`` for the first operation.
     #[getter]
     fn parent_id(&self) -> Option<PyHashId> {
         self.parent_id.map(PyHashId::from_dolt)
@@ -211,12 +250,12 @@ impl PyOperation {
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyTransaction {
-    /// Returns this transaction for use as a context manager.
+    /// Return this transaction, for use in a ``with`` block.
     fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
         slf
     }
 
-    /// Commits a successful context or rolls it back when an exception exits the block.
+    /// Commit the transaction, or roll it back if the block raised an exception.
     fn __exit__(
         &mut self,
         exception_type: Option<&Bound<'_, PyAny>>,
@@ -236,7 +275,10 @@ impl PyTransaction {
         Ok(false)
     }
 
-    /// Rolls back this transaction or nested savepoint, preserving work in its parent.
+    /// Discard the changes made in this transaction.
+    ///
+    /// In a nested transaction only the inner changes are discarded, and the outer transaction
+    /// stays open.
     fn rollback(&mut self) -> PyResult<()> {
         let is_outermost = self
             .outermost
@@ -248,14 +290,30 @@ impl PyTransaction {
         Ok(())
     }
 
-    /// Undoes the newest operation savepoint on the SQLite connection, if one exists.
+    /// Undo the most recent change made in the transaction.
+    ///
+    /// Returns
+    /// -------
+    /// bool
+    ///     Whether there was a change to undo.
     fn undo(&self) -> PyResult<bool> {
         self.context.undo_savepoint().map_err(history_err_to_pyerr)
     }
 
-    /// Releases an inner savepoint or commits an outermost transaction as one history operation.
+    /// Record the changes made in this transaction.
     ///
-    /// Inner transactions return `None`; an empty outermost transaction also returns `None`.
+    /// The outermost transaction records them as one operation. An inner transaction passes its
+    /// changes to the transaction around it.
+    ///
+    /// Parameters
+    /// ----------
+    /// message : str, optional
+    ///     Message for the recorded operation.
+    ///
+    /// Returns
+    /// -------
+    /// Operation or None
+    ///     The recorded operation, or ``None`` for an inner transaction or one without changes.
     #[pyo3(signature = (message=None))]
     fn commit(&mut self, message: Option<&str>) -> PyResult<Option<PyOperation>> {
         let is_outermost = self
@@ -294,14 +352,17 @@ impl PyTransaction {
     }
 }
 
-/// A file kept in the repository, such as a README, a FASTA or GenBank file that was imported, or
-/// an annotation file.
+/// A file stored in the repository, such as notes, a protocol or an imported FASTA or GenBank file.
 ///
-/// Add one with `Repository.add_file()` and list it with `Repository.get_assets()` or
-/// `Repository.get_working_assets()`. The content is stored once under a hashed filename inside
-/// `.gen`, and text files such as FASTA or README notes are kept compressed. `.name` is the file's
-/// original name, `.path` locates the stored copy, which may be compressed, and `.save_as()` writes
-/// the original, readable file under any name you choose. Treat the stored copy as read-only.
+/// Add one with `Repository.add_file`, and list them with `Repository.get_assets` or
+/// `Repository.get_working_assets`. The content is stored once inside ``.gen`` under a hashed name,
+/// and text files are kept compressed, so use `save_as` to get a readable copy under the name you
+/// choose. ``str(asset)`` is its name.
+///
+/// Examples
+/// --------
+/// >>> asset = repo.add_file("protocol.md", message="Add the cloning protocol")
+/// >>> asset.save_as("protocol-copy.md")
 #[gen_stub_pyclass]
 #[pyclass(name = "Asset", unsendable, from_py_object)]
 #[derive(Clone)]
@@ -336,33 +397,52 @@ impl PyAsset {
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyAsset {
-    /// Content-addressed asset id.
+    /// Hash of the file's contents.
     #[getter]
     fn id(&self) -> PyHashId {
         PyHashId::new(self.asset.id)
     }
 
-    /// The file's original name, if known.
+    /// The file's original name, or ``None`` if it is not known.
     #[getter]
     fn name(&self) -> Option<String> {
         self.asset.name.clone()
     }
 
-    /// Where the stored copy lives, as a `pathlib.Path` inside `.gen`. The filename is a hash and
-    /// the bytes may be compressed (BGZF), so use `save_as()` for a plain copy you can name, read
-    /// and share. Raises `FileNotFoundError` when the
-    /// content has not been downloaded to this repository yet.
+    /// Where the stored copy is inside ``.gen``.
+    ///
+    /// The file name is a hash and the contents may be compressed, so use `save_as` for a copy you
+    /// can read and share, and treat this copy as read-only.
+    ///
+    /// Raises
+    /// ------
+    /// FileNotFoundError
+    ///     If the contents have not been downloaded to this repository yet.
     #[getter]
     #[gen_stub(override_return_type(type_repr = "pathlib.Path", imports = ("pathlib")))]
     fn path(&self, python: Python<'_>) -> PyResult<Py<PyAny>> {
         path_to_py_path(python, &self.stored_path()?)
     }
 
-    /// Write a copy of the file to `destination` and return its path.
+    /// Write a readable copy of the file.
     ///
-    /// If `destination` is a directory the copy is named after `.name` inside it. An existing
-    /// file is only replaced with `overwrite=True`. A relative `destination` is resolved against
-    /// the current working directory.
+    /// Parameters
+    /// ----------
+    /// destination : str or os.PathLike
+    ///     Path to write to. If it is a folder, the copy is named after `name`. Relative paths are
+    ///     resolved against the current working directory.
+    /// overwrite : bool, default False
+    ///     Replace an existing file.
+    ///
+    /// Returns
+    /// -------
+    /// pathlib.Path
+    ///     Path of the copy.
+    ///
+    /// Raises
+    /// ------
+    /// FileExistsError
+    ///     If the destination exists and ``overwrite`` is not set.
     #[pyo3(signature = (destination, *, overwrite=false))]
     #[gen_stub(override_return_type(type_repr = "pathlib.Path", imports = ("pathlib")))]
     fn save_as(
@@ -493,13 +573,34 @@ impl PyRepository {
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyRepository {
-    /// Starts a repository-wide transaction; successful context exit commits pending changes.
+    /// Start a transaction, to record several changes as one operation.
+    ///
+    /// Parameters
+    /// ----------
+    /// message : str, optional
+    ///     Message for the recorded operation.
+    ///
+    /// Returns
+    /// -------
+    /// Transaction
+    ///     The open transaction, also usable as a context manager.
+    ///
+    /// Examples
+    /// --------
+    /// >>> with repo.transaction("Import the strain collection"):
+    /// ...     for path in ["strain1.fa", "strain2.fa"]:
+    /// ...         repo.import_fasta(path, sample=path.removesuffix(".fa"))
     #[pyo3(signature = (message=None))]
     fn transaction(&self, message: Option<String>) -> PyResult<PyTransaction> {
         PyTransaction::new(self.context.clone(), message)
     }
 
-    /// Returns every branch, ordered by name.
+    /// Every branch of the repository, ordered by name.
+    ///
+    /// Returns
+    /// -------
+    /// list of Branch
+    ///     The branches, including the one checked out.
     fn get_branches(&self) -> PyResult<Vec<PyBranch>> {
         let history_store = DoltHistoryStore::new(self.context.graph().conn());
         let current_branch = history_store
@@ -514,15 +615,36 @@ impl PyRepository {
             })
     }
 
-    /// The currently checked out branch.
+    /// The checked-out branch, or ``None`` if there is none.
     #[getter]
     fn current_branch(&self) -> PyResult<Option<PyBranch>> {
         self.get_branches()
             .map(|branches| branches.into_iter().find(|branch| branch.is_current))
     }
 
-    /// Creates a branch named `name` at HEAD, or at `start` (an operation or its hash) when
-    /// supplied. It does not switch to the new branch; use `checkout()` for that.
+    /// Create a branch, without switching to it.
+    ///
+    /// Parameters
+    /// ----------
+    /// name : str
+    ///     Name of the new branch.
+    /// start : str or HashId or Operation, optional
+    ///     Operation to start the branch at. Defaults to the newest operation of the current
+    ///     branch.
+    ///
+    /// Returns
+    /// -------
+    /// Branch
+    ///     The new branch.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If a branch of this name already exists.
+    ///
+    /// See Also
+    /// --------
+    /// checkout : Switch to a branch, optionally creating it.
     #[pyo3(signature = (name, start=None))]
     fn create_branch(
         &self,
@@ -538,7 +660,17 @@ impl PyRepository {
         self.find_branch(name)
     }
 
-    /// Deletes a branch.
+    /// Delete a branch.
+    ///
+    /// Parameters
+    /// ----------
+    /// branch : str or Branch
+    ///     The branch to delete.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If the branch does not exist or is checked out.
     fn delete_branch(
         &self,
         #[gen_stub(override_type(type_repr = "str | Branch", imports = ()))] branch: &Bound<
@@ -552,12 +684,37 @@ impl PyRepository {
             .map_err(history_err_to_pyerr)
     }
 
-    /// Checks out a branch by name or Branch object and returns its updated metadata.
+    /// Switch to a branch, optionally creating it first.
     ///
-    /// Set `create=True` to create a new branch at HEAD before checking it out. Pass `start` with
-    /// `create=True` to start that branch at an earlier operation. Creating an existing branch is
-    /// an error unless `exist_ok=True`, which switches to it instead; `start` cannot be combined
-    /// with an existing branch.
+    /// Parameters
+    /// ----------
+    /// branch : str or Branch
+    ///     The branch to switch to.
+    /// create : bool, default False
+    ///     Create the branch first, at the newest operation or at ``start``.
+    /// exist_ok : bool, default False
+    ///     With ``create``, switch to the branch if it already exists instead of raising.
+    /// start : str or HashId or Operation, optional
+    ///     With ``create``, the operation to start the new branch at. It cannot be combined with an
+    ///     existing branch.
+    ///
+    /// Returns
+    /// -------
+    /// Branch
+    ///     The checked-out branch.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If the branch does not exist and ``create`` is not set, or exists and ``exist_ok`` is
+    ///     not set.
+    ///
+    /// Examples
+    /// --------
+    /// >>> repo.checkout("golden-gate-site", create=True)
+    /// >>> graph.replace(site, "GGTCTC", message="Add a BsaI site")
+    /// >>> repo.checkout("main")
+    /// >>> repo.merge("golden-gate-site")
     #[pyo3(signature = (branch, *, create=false, exist_ok=false, start=None))]
     fn checkout(
         &self,
@@ -614,8 +771,19 @@ impl PyRepository {
         self.find_branch(&name)
     }
 
-    /// Returns operations for the current branch or a named branch, newest first. `limit` caps how
-    /// many are returned.
+    /// The history of a branch, newest operation first.
+    ///
+    /// Parameters
+    /// ----------
+    /// branch : str or Branch, optional
+    ///     The branch to list. Defaults to the current branch.
+    /// limit : int, optional
+    ///     Return at most this many operations.
+    ///
+    /// Returns
+    /// -------
+    /// list of Operation
+    ///     The operations.
     #[pyo3(signature = (branch=None, limit=None))]
     fn get_operations(
         &self,
@@ -634,7 +802,17 @@ impl PyRepository {
         Ok(entries.into_iter().map(PyOperation::from).collect())
     }
 
-    /// Returns committed assets from the current branch or a named branch.
+    /// The files stored on a branch.
+    ///
+    /// Parameters
+    /// ----------
+    /// branch : str or Branch, optional
+    ///     The branch to list. Defaults to the current branch.
+    ///
+    /// Returns
+    /// -------
+    /// list of Asset
+    ///     The committed files.
     #[pyo3(signature = (branch=None))]
     fn get_assets(
         &self,
@@ -661,7 +839,15 @@ impl PyRepository {
             .collect())
     }
 
-    /// Returns committed assets overlaid with additions and replacements in the current working set.
+    /// The files stored on the current branch, including those added or replaced but not committed
+    /// yet.
+    ///
+    /// Inside a `transaction`, files added since it started are only listed here.
+    ///
+    /// Returns
+    /// -------
+    /// list of Asset
+    ///     The files.
     fn get_working_assets(&self) -> PyResult<Vec<PyAsset>> {
         let history_store = DoltHistoryStore::new(self.context.graph().conn());
         let branch = history_store
@@ -693,12 +879,30 @@ impl PyRepository {
             .collect())
     }
 
-    /// Stores a file as a repository asset and returns its `Asset`.
+    /// Store a file in the repository, as its own operation.
     ///
-    /// The content is stored once, inside `.gen`; `message` labels the addition. Adding the same
-    /// file again fails. Use `asset.path` to locate the stored copy or `asset.save_as(name)` to
-    /// write a copy under a name you choose. `filename` is the path of the file to store; a
-    /// relative path is resolved against the current working directory.
+    /// The file is kept as it is, not imported as sequence data. Use it for notes, protocols, plate
+    /// maps or any other file that belongs with the sequences. `Asset.save_as` writes a readable
+    /// copy under a name you choose.
+    ///
+    /// Parameters
+    /// ----------
+    /// filename : str or os.PathLike
+    ///     Path of the file. Relative paths are resolved against the current working directory.
+    /// message : str, optional
+    ///     Message for the recorded operation.
+    ///
+    /// Returns
+    /// -------
+    /// Asset
+    ///     The stored file.
+    ///
+    /// Raises
+    /// ------
+    /// FileNotFoundError
+    ///     If there is no file at ``filename``.
+    /// RuntimeError
+    ///     If the same file is already stored.
     #[pyo3(signature = (filename, message=None))]
     fn add_file(
         &self,
@@ -735,7 +939,22 @@ impl PyRepository {
         Ok(PyAsset::new(asset_ref, &self.context))
     }
 
-    /// Merges a branch into the current branch and returns the new HEAD operation.
+    /// Merge another branch into the current branch.
+    ///
+    /// Parameters
+    /// ----------
+    /// branch : str or Branch
+    ///     The branch to merge in.
+    ///
+    /// Returns
+    /// -------
+    /// Operation
+    ///     The newest operation of the current branch after the merge.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If the branch does not exist or the merge has conflicts.
     fn merge(
         &self,
         #[gen_stub(override_type(type_repr = "str | Branch", imports = ()))] branch: &Bound<
@@ -754,7 +973,17 @@ impl PyRepository {
         self.head_operation()
     }
 
-    /// Applies one operation to the current branch and returns the new HEAD operation.
+    /// Apply one operation, such as an edit from another branch, to the current branch.
+    ///
+    /// Parameters
+    /// ----------
+    /// operation : str or HashId or Operation
+    ///     The operation to apply.
+    ///
+    /// Returns
+    /// -------
+    /// Operation
+    ///     The newest operation of the current branch afterwards.
     fn apply(
         &self,
         #[gen_stub(override_type(type_repr = "str | HashId | Operation", imports = ()))] operation: &Bound<'_, PyAny>,
@@ -769,7 +998,28 @@ impl PyRepository {
         self.head_operation()
     }
 
-    /// Hard-resets the current branch to an operation and returns the resulting HEAD.
+    /// Move the current branch back to an earlier operation, discarding the operations after it.
+    ///
+    /// Parameters
+    /// ----------
+    /// operation : str or HashId or Operation
+    ///     The operation to return to.
+    ///
+    /// Returns
+    /// -------
+    /// Operation
+    ///     The operation the branch now ends at.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If the operation cannot be found.
+    ///
+    /// Examples
+    /// --------
+    /// >>> before = repo.get_operations(limit=1)[0]
+    /// >>> graph.delete("demo:4-8")
+    /// >>> repo.reset(before)  # the deletion is gone
     fn reset(
         &self,
         #[gen_stub(override_type(type_repr = "str | HashId | Operation", imports = ()))] operation: &Bound<'_, PyAny>,
