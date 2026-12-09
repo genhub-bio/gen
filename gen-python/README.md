@@ -2,7 +2,8 @@
 
 Python bindings to the Gen version control system for genetic sequences.
 
-For the complete API organized by workflow, see the [Python API overview](API.md).
+For the complete API organized by workflow, see the [Python API overview](API.md). The
+full reference is at [gen.readthedocs.io](https://gen.readthedocs.io).
 
 The package installs the `gen` command-line client and exposes the full Gen data
 model — repositories, sequence graphs, import/export pipelines — from Python and
