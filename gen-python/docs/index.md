@@ -17,13 +17,9 @@ print(plasmid.all_sequences())
 Install it with `pip install gen`, or `pip install "gen[jupyter]"` for the interactive notebook
 widget.
 
-```{toctree}
-:maxdepth: 2
-:caption: Guides
-
-getting-started
-API
-```
+Tutorials and worked examples for the Python package and the `gen` command line are at
+[genhub.bio/docs](https://www.genhub.bio/docs), and runnable notebooks are in
+[`gen-python/examples`](https://github.com/genhub-bio/gen/tree/main/gen-python/examples).
 
 ```{toctree}
 :maxdepth: 2

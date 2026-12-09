@@ -19,8 +19,9 @@ warning, including a cross-reference that does not resolve. Read the Docs runs t
 - **Public names.** Everything in `gen.__all__` is documented as `gen.<name>`, the way it is
   imported. A reference that does not resolve as written, such as `Locus` or `Sample.plot`, is
   looked up again under `gen`, so docstrings can name objects as users do.
-- **MyST.** `API.md` and `README.md` are included as narrative pages. The example notebooks are
-  not part of these docs.
+- **Reference only.** Apart from the landing page, these docs are the API reference. Tutorials
+  live at genhub.bio/docs and in the example notebooks, which these docs link to but do not
+  include.
 
 ## Read the Docs and the Rust build
 
