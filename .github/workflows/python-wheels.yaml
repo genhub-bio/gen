@@ -176,7 +176,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           gh release upload "$env:TAG" "gen-python/target/wheels/*.whl"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: wheels-${{ matrix.os }}
           path: gen-python/target/wheels/*.whl
@@ -195,7 +195,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: wheels-${{ matrix.os }}
           path: wheelhouse
