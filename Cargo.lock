@@ -1682,6 +1682,7 @@ dependencies = [
  "more-asserts",
  "noodles",
  "once_cell",
+ "parking_lot",
  "petgraph 0.6.5",
  "png",
  "postcard",

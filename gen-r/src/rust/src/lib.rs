@@ -2446,9 +2446,9 @@ impl RGraphController {
         let conn = database
             .connection()
             .map_err(|e| Error::Other(e.to_string()))?;
-        let workspace = workspace_for_connection(conn).map_err(session_error)?;
+        let workspace = workspace_for_connection(&conn).map_err(session_error)?;
         let track = load_annotation_file_as_track(
-            conn,
+            &conn,
             &workspace,
             &block_group_id,
             &path,

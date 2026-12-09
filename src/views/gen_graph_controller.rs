@@ -445,7 +445,7 @@ impl GenGraphController {
     pub fn open_block_group(&mut self, block_group_id: &HashId) -> Result<(), Box<dyn Error>> {
         let history_ref = self.history_ref.as_deref();
         let block_group =
-            BlockGroup::get_by_id(self.database.connection()?, block_group_id, history_ref)?;
+            BlockGroup::get_by_id(&*self.database.connection()?, block_group_id, history_ref)?;
         let loaded = load_block_group_graph(
             &mut self.database,
             block_group_id,
@@ -469,15 +469,16 @@ impl GenGraphController {
         self.engine
             .set_order_hint(Arc::new(move |node| ordering_path.path_position(&node)));
         let conn = self.database.connection()?;
-        let current_path = BlockGroup::get_current_path(conn, block_group_id, history_ref)
+        let current_path = BlockGroup::get_current_path(&conn, block_group_id, history_ref)
             .ok()
-            .map(|path| PathMembership::load(conn, &path.id, history_ref));
+            .map(|path| PathMembership::load(&conn, &path.id, history_ref));
+        drop(conn);
         self.ordering_path.set(current_path.clone());
         self.aligned_path
             .set(current_path.filter(|_| self.align_current_path));
         self.dimming = GraphDimming::default();
         self.annotation_group_entries =
-            load_annotation_group_entries(self.database.connection()?, &block_group, history_ref);
+            load_annotation_group_entries(&*self.database.connection()?, &block_group, history_ref);
         self.block_group = Some(block_group);
         self.annotation_groups_batch = None;
         self.paths.clear();
@@ -824,7 +825,7 @@ impl GenGraphController {
     pub fn add_path(&mut self, path: &Path) {
         match self.database.connection() {
             Ok(conn) => self.paths.push(PathMembership::load(
-                conn,
+                &conn,
                 &path.id,
                 self.history_ref.as_deref(),
             )),
@@ -870,8 +871,12 @@ impl GenGraphController {
                 .connection()
                 .map_err(|error| error.to_string())
                 .and_then(|conn| {
-                    BlockGroup::get_current_path(conn, &block_group.id, self.history_ref.as_deref())
-                        .map_err(|error| error.to_string())
+                    BlockGroup::get_current_path(
+                        &conn,
+                        &block_group.id,
+                        self.history_ref.as_deref(),
+                    )
+                    .map_err(|error| error.to_string())
                 });
             match current_path {
                 Ok(path) => self.add_path(&path),
@@ -1028,7 +1033,7 @@ impl GenGraphController {
                 continue;
             }
             let spans = match load_annotations_for_group(&AnnotationGroupTrackRequest {
-                conn,
+                conn: &conn,
                 history_ref: self.history_ref.as_deref(),
                 entry,
                 projection_graph: self.engine.graph(),

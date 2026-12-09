@@ -328,13 +328,13 @@ fn open_session(
     let named_block_groups = match target {
         BlockGroupTarget::Id(block_group_id) => {
             let connection = database.connection().map_err(connection_message)?;
-            let block_group = BlockGroup::get_by_id(connection, block_group_id, None)
+            let block_group = BlockGroup::get_by_id(&connection, block_group_id, None)
                 .map_err(|_| "The block group was not found".to_string())?;
             vec![(block_group.name, block_group.id)]
         }
         BlockGroupTarget::Sample { collection, sample } => {
             let connection = database.connection().map_err(connection_message)?;
-            Sample::get_block_groups(connection, collection, sample, None)
+            Sample::get_block_groups(&connection, collection, sample, None)
                 .into_iter()
                 .map(|block_group| (block_group.name, block_group.id))
                 .collect()

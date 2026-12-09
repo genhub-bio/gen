@@ -234,7 +234,7 @@ impl GraphPage {
         if self.annotation_files.is_empty() {
             let mut database = self.controller.database_mut().clone();
             if let Ok(conn) = database.connection() {
-                self.show_all_annotation_files(conn);
+                self.show_all_annotation_files(&conn);
             }
             redraw = self.annotation_files.iter().any(|file| file.shown);
         }
@@ -485,11 +485,12 @@ impl GraphPage {
             .connection()
             .map_err(operation_error)?;
         let path =
-            BlockGroup::get_current_path(conn, &block_group_id, None).map_err(operation_error)?;
+            BlockGroup::get_current_path(&conn, &block_group_id, None).map_err(operation_error)?;
         // Only the path's edge ids are fetched; nothing is added to the crawled graph. Each
         // reapply highlights whichever of those edges are loaded, so batches crawled later
         // extend the highlight without touching the database again.
-        let membership = PathMembership::load(conn, &path.id, None);
+        let membership = PathMembership::load(&conn, &path.id, None);
+        drop(conn);
         if membership.is_empty() {
             return Err(GraphSessionError::operation("Path has no edges"));
         }
@@ -512,7 +513,7 @@ impl GraphPage {
         if self.annotation_group_id(group).is_none() {
             let mut database = self.controller.database_mut().clone();
             let conn = database.connection().map_err(operation_error)?;
-            if self.show_annotation_file(conn, group) {
+            if self.show_annotation_file(&conn, group) {
                 return Ok(());
             }
         }
@@ -712,7 +713,7 @@ impl GraphPage {
         };
         let mut reloaded = false;
         for index in stale {
-            reloaded |= self.load_annotation_file(conn, index, Some(window));
+            reloaded |= self.load_annotation_file(&conn, index, Some(window));
         }
         reloaded
     }
@@ -954,7 +955,7 @@ impl GraphSession {
         let page = self.active()?;
         let mut database = page.controller.database_mut().clone();
         let conn = database.connection().map_err(operation_error)?;
-        page.sync_annotation_files(conn);
+        page.sync_annotation_files(&conn);
         Ok(page
             .controller
             .annotation_group_entries()
