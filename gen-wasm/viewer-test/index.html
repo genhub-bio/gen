@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>gen viewer test</title>
+<body style="background:#111;color:#ddd;font:14px monospace">
+<div id="log"></div><img id="frame" style="image-rendering:pixelated;max-width:100%">
+<script type="module">
+const log = (m) => { document.getElementById("log").append(m + "\n"); };
+document.getElementById("log").style.whiteSpace = "pre";
+const worker = new Worker("./worker.mjs", { type: "module" });
+let next = 0; const pending = new Map();
+worker.onmessage = ({ data }) => {
+  if (data.type === "log") log(`${data.label}: ${data.ms} ms`);
+  else if (data.type === "result") pending.get(data.id)?.resolve(data.value);
+  else if (data.type === "error") (pending.get(data.id)?.reject ?? ((e) => log("ERROR " + e.message)))(new Error(data.message));
+  else if (data.type === "ready") window.__ready(true);
+};
+const call = (name, ...args) => new Promise((resolve, reject) => {
+  const id = ++next; pending.set(id, { resolve, reject });
+  worker.postMessage({ call: name, args, id });
+});
+const ready = new Promise((r) => (window.__ready = r));
+worker.postMessage({ type: "init", serverUrl: location.origin });
+window.viewer = { call };
+window.run = async (open) => {
+  await ready;
+  const opened = await call("openViewer", open);
+  const png = await call("renderViewer", opened.viewerId, { cols: 120, rows: 30, scale: 1, fullViewport: true });
+  document.getElementById("frame").src = URL.createObjectURL(new Blob([png], { type: "image/png" }));
+  return { opened, bytes: png.length };
+};
+</script>
