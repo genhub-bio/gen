@@ -2,7 +2,8 @@ RUST_TARGET = x86_64-pc-windows-gnu
 TARGET_DIR = ./rust/target
 LIBDIR = $(TARGET_DIR)/$(RUST_TARGET)/release
 STATLIB = $(LIBDIR)/libgenr.a
-PKG_LIBS += -L$(abspath $(LIBDIR)) -lgenr -lbcrypt -lntdll
+# Resolve the Windows networking and security symbols used by static curl and OpenSSL.
+PKG_LIBS += -L$(abspath $(LIBDIR)) -lgenr -lbcrypt -lntdll -liphlpapi -lsecur32 -lws2_32
 
 all: $(SHLIB)
 
