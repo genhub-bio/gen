@@ -235,4 +235,103 @@ export const createGenActions = exposeSafeErrors(async (options = {}) => {
   };
 });
 
+const base64ToBytes = (encoded) => {
+  const binary = atob(encoded);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes;
+};
+
+/**
+ * Loads the Gen graph viewer. Gen reads the graph from cloud storage with a scoped read
+ * capability and draws it, so call it from a worker: the reads block while they wait.
+ */
+export const createGenViewer = exposeSafeErrors(async (options = {}) => {
+  if (
+    !options ||
+    typeof options.serverUrl !== "string" ||
+    new URL(options.serverUrl).origin !== options.serverUrl ||
+    options.serverUrl !== self.location.origin
+  ) {
+    throw new GenRepositoryActionError(
+      "GenHub's application URL must match the browser origin",
+    );
+  }
+  const serverUrl = options.serverUrl;
+  const wasm = await genActionsWasmFactory({
+    serverUrl,
+    locateFile: (path, prefix) => {
+      const wasmPath = path.endsWith("gen_browser_actions.wasm")
+        ? "gen_actions.wasm"
+        : path;
+      return options.locateFile
+        ? options.locateFile(wasmPath, prefix)
+        : new URL(wasmPath, prefix || import.meta.url).href;
+    },
+  });
+
+  const run = (command, body) => {
+    const request = JSON.stringify({ ...body, command });
+    const requestPointer = wasm.stringToNewUTF8(request);
+    let responsePointer = 0;
+    try {
+      responsePointer = wasm._genhub_viewer_command(requestPointer);
+      if (responsePointer === 0) {
+        throw new GenRepositoryActionError("Gen could not complete the graph command");
+      }
+      const response = JSON.parse(wasm.UTF8ToString(responsePointer));
+      if (response.ok !== true) {
+        throw new GenRepositoryActionError(
+          typeof response.error === "string" ? response.error : genericActionError,
+        );
+      }
+      return response.result;
+    } finally {
+      if (responsePointer !== 0) wasm._genhub_free_string(responsePointer);
+      wasm._free(requestPointer);
+    }
+  };
+
+  return {
+    /** Opens a block group by `blockGroupId`, or a sample's by `collection` and `sample`. */
+    openViewer: exposeSafeErrors(async (action) =>
+      run("openViewer", { ...requireAction(action), serverUrl }),
+    ),
+    closeViewer: exposeSafeErrors(async (viewerId) =>
+      run("closeViewer", { viewerId }),
+    ),
+    /** PNG bytes of the graph; `fullViewport` keeps the interactive frame's layout. */
+    renderViewer: exposeSafeErrors(async (viewerId, view) => {
+      const { png } = run("renderViewer", { ...requireAction(view), viewerId });
+      return base64ToBytes(png);
+    }),
+    viewerHitRegions: exposeSafeErrors(async (viewerId, view) =>
+      run("viewerHitRegions", { ...requireAction(view), viewerId }),
+    ),
+    moveViewer: exposeSafeErrors(async (viewerId, dx, dy) =>
+      run("moveViewer", { viewerId, dx, dy }),
+    ),
+    zoomViewerIn: exposeSafeErrors(async (viewerId) =>
+      run("zoomViewerIn", { viewerId }),
+    ),
+    zoomViewerOut: exposeSafeErrors(async (viewerId) =>
+      run("zoomViewerOut", { viewerId }),
+    ),
+    clickViewer: exposeSafeErrors(async (viewerId, col, row) =>
+      run("clickViewer", { viewerId, col, row }),
+    ),
+    setViewerDetail: exposeSafeErrors(async (viewerId, detail) =>
+      run("setViewerDetail", { viewerId, detail }),
+    ),
+    nextViewerPage: exposeSafeErrors(async (viewerId) =>
+      run("nextViewerPage", { viewerId }),
+    ),
+    previousViewerPage: exposeSafeErrors(async (viewerId) =>
+      run("previousViewerPage", { viewerId }),
+    ),
+  };
+});
+
 export default createGenActions;

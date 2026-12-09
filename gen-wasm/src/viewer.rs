@@ -1,0 +1,543 @@
+//! Interactive graph viewer commands for the browser.
+//!
+//! GenHub's repository page draws a block group graph; this module lets that page do it with
+//! Gen's own lazy graph controller and PNG rasterizer instead of shipping layout data to a
+//! JavaScript renderer. A viewer is a [`GraphSession`] kept in the module's memory between
+//! calls, so the page opens one, then asks for frames and sends pan, zoom and click input as
+//! JSON commands, the same way `genhub_repository_command` is driven. Every command runs on
+//! the worker thread that loaded the module, and the session reads the graph's nodes and
+//! sequences from cloud storage on demand while it draws.
+
+use std::{cell::RefCell, collections::HashMap};
+#[cfg(target_os = "emscripten")]
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use r#gen::views::{
+    graph_database::GraphDatabase,
+    graph_session::{GraphPage, GraphSession, PageRef, PlotOptions},
+};
+#[cfg(target_os = "emscripten")]
+use gen_core::config::Workspace;
+use gen_core::{HashId, errors::ConnectionError};
+use gen_models::{block_group::BlockGroup, sample::Sample};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[cfg(target_os = "emscripten")]
+use crate::{checked_branch, repository_url};
+
+/// The largest viewport, in terminal cells, a page may request. A cell is 10 by 22 logical
+/// pixels, so this keeps a frame within a few tens of megabytes of pixels.
+const MAX_VIEWPORT_CELLS: u16 = 600;
+const DEFAULT_SCALE: usize = 2;
+
+#[derive(Debug, Deserialize)]
+#[serde(
+    tag = "command",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum ViewerCommand {
+    /// Open one block group by id, or every block group of a collection's sample as pages.
+    OpenViewer {
+        server_url: String,
+        namespace: String,
+        slug: String,
+        branch: Option<String>,
+        block_group_id: Option<String>,
+        collection: Option<String>,
+        sample: Option<String>,
+        show_history: Option<bool>,
+        align_path: Option<bool>,
+    },
+    CloseViewer {
+        viewer_id: u32,
+    },
+    /// The graph as PNG, or with `full_viewport` the interactive frame with its header.
+    RenderViewer {
+        viewer_id: u32,
+        cols: u16,
+        rows: u16,
+        scale: Option<usize>,
+        full_viewport: Option<bool>,
+    },
+    ViewerHitRegions {
+        viewer_id: u32,
+        cols: u16,
+        rows: u16,
+    },
+    MoveViewer {
+        viewer_id: u32,
+        dx: i16,
+        dy: i16,
+    },
+    ZoomViewerIn {
+        viewer_id: u32,
+    },
+    ZoomViewerOut {
+        viewer_id: u32,
+    },
+    ClickViewer {
+        viewer_id: u32,
+        col: u16,
+        row: u16,
+    },
+    SetViewerDetail {
+        viewer_id: u32,
+        detail: String,
+    },
+    NextViewerPage {
+        viewer_id: u32,
+    },
+    PreviousViewerPage {
+        viewer_id: u32,
+    },
+}
+
+#[derive(Serialize)]
+struct ViewerResponse {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl ViewerResponse {
+    fn success(result: Value) -> Self {
+        Self {
+            ok: true,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    fn failure(error: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            result: None,
+            error: Some(error.into()),
+        }
+    }
+}
+
+/// Every open viewer, by the id handed to the page.
+#[derive(Default)]
+pub(crate) struct ViewerRegistry {
+    next_viewer_id: u32,
+    sessions: HashMap<u32, GraphSession>,
+}
+
+thread_local! {
+    static VIEWERS: RefCell<ViewerRegistry> = RefCell::new(ViewerRegistry::default());
+}
+
+/// Run one JSON viewer command against the module's viewers and return the JSON response.
+pub(crate) fn run_viewer_request(request: &str) -> String {
+    let response = match serde_json::from_str::<ViewerCommand>(request) {
+        Ok(command) => VIEWERS.with(|viewers| viewers.borrow_mut().execute(command)),
+        Err(_) => ViewerResponse::failure("Invalid graph viewer request"),
+    };
+    serde_json::to_string(&response)
+        .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"Graph viewer command failed\"}".to_string())
+}
+
+impl ViewerRegistry {
+    fn execute(&mut self, command: ViewerCommand) -> ViewerResponse {
+        match self.try_execute(command) {
+            Ok(result) => ViewerResponse::success(result),
+            Err(message) => ViewerResponse::failure(message),
+        }
+    }
+
+    fn try_execute(&mut self, command: ViewerCommand) -> Result<Value, String> {
+        match command {
+            ViewerCommand::OpenViewer {
+                server_url,
+                namespace,
+                slug,
+                branch,
+                block_group_id,
+                collection,
+                sample,
+                show_history,
+                align_path,
+            } => {
+                let options = PlotOptions {
+                    show_history: show_history.unwrap_or(false),
+                    align_path: align_path.unwrap_or(true),
+                };
+                let target = BlockGroupTarget::new(block_group_id, collection, sample)?;
+                let database =
+                    open_remote_database(&server_url, &namespace, &slug, branch.as_deref())?;
+                let session = open_session(database, &target, options)?;
+                Ok(self.insert(session))
+            }
+            ViewerCommand::CloseViewer { viewer_id } => self
+                .sessions
+                .remove(&viewer_id)
+                .map(|_| json!({}))
+                .ok_or_else(unknown_viewer),
+            ViewerCommand::RenderViewer {
+                viewer_id,
+                cols,
+                rows,
+                scale,
+                full_viewport,
+            } => {
+                checked_viewport(cols, rows)?;
+                let session = self.session(viewer_id)?;
+                let bytes = session
+                    .render_png(
+                        (cols, rows),
+                        full_viewport.unwrap_or(false),
+                        scale.unwrap_or(DEFAULT_SCALE),
+                    )
+                    .map_err(|error| error.to_string())?;
+                Ok(json!({ "png": STANDARD.encode(bytes) }))
+            }
+            ViewerCommand::ViewerHitRegions {
+                viewer_id,
+                cols,
+                rows,
+            } => {
+                checked_viewport(cols, rows)?;
+                let session = self.session(viewer_id)?;
+                let regions = session
+                    .hit_regions_json(cols, rows)
+                    .map_err(|error| error.to_string())?;
+                serde_json::from_str(&regions).map_err(|_| "Could not read hit regions".to_string())
+            }
+            ViewerCommand::MoveViewer { viewer_id, dx, dy } => {
+                self.active_page(viewer_id)?.move_by(dx, dy);
+                Ok(json!({}))
+            }
+            ViewerCommand::ZoomViewerIn { viewer_id } => {
+                self.active_page(viewer_id)?.zoom_in();
+                Ok(json!({}))
+            }
+            ViewerCommand::ZoomViewerOut { viewer_id } => {
+                self.active_page(viewer_id)?.zoom_out();
+                Ok(json!({}))
+            }
+            ViewerCommand::ClickViewer {
+                viewer_id,
+                col,
+                row,
+            } => {
+                let changed = self.active_page(viewer_id)?.handle_click(col, row);
+                Ok(json!({ "changed": changed }))
+            }
+            ViewerCommand::SetViewerDetail { viewer_id, detail } => {
+                self.active_page(viewer_id)?
+                    .set_detail(&detail)
+                    .map_err(|error| error.to_string())?;
+                Ok(json!({}))
+            }
+            ViewerCommand::NextViewerPage { viewer_id } => {
+                let session = self.session(viewer_id)?;
+                session.next_page();
+                Ok(page_summary(session))
+            }
+            ViewerCommand::PreviousViewerPage { viewer_id } => {
+                let session = self.session(viewer_id)?;
+                session.previous_page();
+                Ok(page_summary(session))
+            }
+        }
+    }
+
+    /// Keep `session` and describe it for the page, with the cell geometry it needs to map
+    /// pointer positions to the cells that `click` and `hit regions` speak in.
+    fn insert(&mut self, session: GraphSession) -> Value {
+        self.next_viewer_id += 1;
+        let viewer_id = self.next_viewer_id;
+        let (cell_width, cell_height) = GraphSession::png_cell_size();
+        let mut summary = page_summary(&session);
+        summary["viewerId"] = json!(viewer_id);
+        summary["cellWidth"] = json!(cell_width);
+        summary["cellHeight"] = json!(cell_height);
+        summary["background"] = json!(GraphSession::png_background_color());
+        self.sessions.insert(viewer_id, session);
+        summary
+    }
+
+    fn session(&mut self, viewer_id: u32) -> Result<&mut GraphSession, String> {
+        self.sessions.get_mut(&viewer_id).ok_or_else(unknown_viewer)
+    }
+
+    fn active_page(&mut self, viewer_id: u32) -> Result<&mut GraphPage, String> {
+        self.session(viewer_id)?
+            .active()
+            .map_err(|error| error.to_string())
+    }
+}
+
+fn unknown_viewer() -> String {
+    "That graph viewer is not open".to_string()
+}
+
+fn page_summary(session: &GraphSession) -> Value {
+    json!({
+        "pageName": session.active_name(),
+        "pageIndex": session.page_index(),
+        "pageCount": session.page_count(),
+    })
+}
+
+fn checked_viewport(cols: u16, rows: u16) -> Result<(), String> {
+    if cols == 0 || rows == 0 || cols > MAX_VIEWPORT_CELLS || rows > MAX_VIEWPORT_CELLS {
+        return Err("The graph viewport size is out of range".to_string());
+    }
+    Ok(())
+}
+
+/// Which block groups a viewer shows: one by id, or every block group of a sample.
+enum BlockGroupTarget {
+    Id(HashId),
+    Sample { collection: String, sample: String },
+}
+
+impl BlockGroupTarget {
+    fn new(
+        block_group_id: Option<String>,
+        collection: Option<String>,
+        sample: Option<String>,
+    ) -> Result<Self, String> {
+        match (block_group_id, collection, sample) {
+            (Some(block_group_id), None, None) => HashId::try_from(block_group_id.as_str())
+                .map(Self::Id)
+                .map_err(|_| "The block group id is invalid".to_string()),
+            (None, Some(collection), Some(sample)) => Ok(Self::Sample { collection, sample }),
+            _ => Err("Name either a block group id or a collection and sample".to_string()),
+        }
+    }
+}
+
+/// Build the viewer's session from `database`. A single block group opens at once so a bad id
+/// fails here; a sample's block groups become pages that are built when first visited.
+fn open_session(
+    mut database: GraphDatabase,
+    target: &BlockGroupTarget,
+    options: PlotOptions,
+) -> Result<GraphSession, String> {
+    let named_block_groups = match target {
+        BlockGroupTarget::Id(block_group_id) => {
+            let connection = database.connection().map_err(connection_message)?;
+            let block_group = BlockGroup::get_by_id(connection, block_group_id, None)
+                .map_err(|_| "The block group was not found".to_string())?;
+            vec![(block_group.name, block_group.id)]
+        }
+        BlockGroupTarget::Sample { collection, sample } => {
+            let connection = database.connection().map_err(connection_message)?;
+            Sample::get_block_groups(connection, collection, sample, None)
+                .into_iter()
+                .map(|block_group| (block_group.name, block_group.id))
+                .collect()
+        }
+    };
+    match <[_; 1]>::try_from(named_block_groups) {
+        Ok([(name, block_group_id)]) => {
+            let page = GraphPage::new(name, database, block_group_id, options)
+                .map_err(|error| error.to_string())?;
+            Ok(GraphSession::single(page))
+        }
+        Err(named_block_groups) => {
+            let page_refs = named_block_groups
+                .into_iter()
+                .map(|(name, block_group_id)| {
+                    PageRef::new(name, database.clone(), block_group_id, options)
+                })
+                .collect();
+            GraphSession::paged(page_refs).map_err(|error| error.to_string())
+        }
+    }
+}
+
+fn connection_message(_error: ConnectionError) -> String {
+    "Could not open the repository graph".to_string()
+}
+
+/// Open the repository's graph through a scoped read capability, without cloning it, pinned
+/// to `branch` (the repository default when none is named).
+#[cfg(target_os = "emscripten")]
+fn open_remote_database(
+    server_url: &str,
+    namespace: &str,
+    slug: &str,
+    branch: Option<&str>,
+) -> Result<GraphDatabase, String> {
+    let remote_url = repository_url(server_url, namespace, slug)?;
+    let branch = branch.map(checked_branch).transpose()?;
+    let opened =
+        r#gen::commands::remote::operations::open_browser_graph(&remote_url, branch.as_deref())?;
+    let workspace = Workspace::new(PathBuf::from(format!("/genhub-viewer/{namespace}/{slug}")))
+        .with_graph_db_path_override(opened.graph_path.clone())
+        .with_asset_reader_source(opened.asset_reader_source);
+    workspace.ensure_gen_dir();
+    Ok(
+        GraphDatabase::new(opened.graph_path, Some(opened.branch), workspace)
+            .with_graph_anchor(Some(Arc::new(Mutex::new(opened.anchor)))),
+    )
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn open_remote_database(
+    _server_url: &str,
+    _namespace: &str,
+    _slug: &str,
+    _branch: Option<&str>,
+) -> Result<GraphDatabase, String> {
+    Err("The Gen graph viewer requires the Emscripten build".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use r#gen::{
+        test_helpers::{setup_block_group, setup_gen_on_disk},
+        views::{
+            graph_database::GraphDatabase,
+            graph_session::{GraphSession, PlotOptions},
+        },
+    };
+
+    use super::{BlockGroupTarget, ViewerCommand, ViewerRegistry, checked_viewport, open_session};
+
+    fn registry_with_viewer() -> (ViewerRegistry, u32) {
+        let context = setup_gen_on_disk();
+        let (block_group_id, _path) = setup_block_group(context.graph().conn());
+        let database = GraphDatabase::for_connection(context.graph().conn(), context.workspace())
+            .expect("should describe the graph database");
+        let session = open_session(
+            database,
+            &BlockGroupTarget::Id(block_group_id),
+            PlotOptions::default(),
+        )
+        .expect("should open the block group");
+        let mut registry = ViewerRegistry::default();
+        let summary = registry.insert(session);
+        let viewer_id = summary["viewerId"]
+            .as_u64()
+            .expect("should return a viewer id") as u32;
+        (registry, viewer_id)
+    }
+
+    fn parse(request: &str) -> ViewerCommand {
+        serde_json::from_str(request).expect("should parse the public JavaScript command shape")
+    }
+
+    #[test]
+    fn test_commands_deserialize_from_camel_case() {
+        assert!(matches!(
+            parse(
+                r#"{"command":"renderViewer","viewerId":3,"cols":80,"rows":24,"fullViewport":true}"#
+            ),
+            ViewerCommand::RenderViewer {
+                viewer_id: 3,
+                cols: 80,
+                rows: 24,
+                full_viewport: Some(true),
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(
+                r#"{"command":"openViewer","serverUrl":"https://genhub.example","namespace":"alice","slug":"plasmids","collection":"main","sample":"mine"}"#
+            ),
+            ViewerCommand::OpenViewer {
+                sample: Some(sample),
+                ..
+            } if sample == "mine"
+        ));
+    }
+
+    #[test]
+    fn test_viewport_bounds_reject_empty_and_oversized_frames() {
+        assert!(checked_viewport(0, 10).is_err());
+        assert!(checked_viewport(10, 601).is_err());
+        assert!(checked_viewport(80, 24).is_ok());
+    }
+
+    #[test]
+    fn test_target_needs_a_block_group_id_or_a_collection_and_sample() {
+        assert!(BlockGroupTarget::new(None, None, None).is_err());
+        assert!(BlockGroupTarget::new(None, Some("main".to_string()), None).is_err());
+        assert!(
+            BlockGroupTarget::new(
+                Some("0".repeat(64)),
+                Some("main".to_string()),
+                Some("mine".to_string())
+            )
+            .is_err()
+        );
+        assert!(
+            BlockGroupTarget::new(None, Some("main".to_string()), Some("mine".to_string())).is_ok()
+        );
+    }
+
+    #[test]
+    fn test_render_returns_a_png_and_input_changes_the_view() {
+        let (mut registry, viewer_id) = registry_with_viewer();
+        let render = r#"{"command":"renderViewer","viewerId":VIEWER,"cols":60,"rows":12}"#
+            .replace("VIEWER", &viewer_id.to_string());
+
+        let first = registry.execute(parse(&render));
+        assert!(first.ok, "{:?}", first.error);
+        let encoded = first.result.expect("should return a result")["png"]
+            .as_str()
+            .expect("should return a base64 PNG")
+            .to_string();
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)
+            .expect("should decode the PNG");
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+        for command in [
+            r#"{"command":"zoomViewerIn","viewerId":VIEWER}"#,
+            r#"{"command":"moveViewer","viewerId":VIEWER,"dx":3,"dy":0}"#,
+            r#"{"command":"setViewerDetail","viewerId":VIEWER,"detail":"full"}"#,
+            r#"{"command":"viewerHitRegions","viewerId":VIEWER,"cols":60,"rows":12}"#,
+        ] {
+            let response =
+                registry.execute(parse(&command.replace("VIEWER", &viewer_id.to_string())));
+            assert!(response.ok, "{command}: {:?}", response.error);
+        }
+    }
+
+    #[test]
+    fn test_closed_and_unknown_viewers_are_refused() {
+        let (mut registry, viewer_id) = registry_with_viewer();
+        let close = parse(
+            &r#"{"command":"closeViewer","viewerId":VIEWER}"#
+                .replace("VIEWER", &viewer_id.to_string()),
+        );
+        assert!(registry.execute(close).ok);
+        let render = parse(
+            &r#"{"command":"renderViewer","viewerId":VIEWER,"cols":10,"rows":5}"#
+                .replace("VIEWER", &viewer_id.to_string()),
+        );
+        assert!(!registry.execute(render).ok);
+    }
+
+    #[test]
+    fn test_a_sample_opens_as_pages() {
+        let context = setup_gen_on_disk();
+        setup_block_group(context.graph().conn());
+        let database = GraphDatabase::for_connection(context.graph().conn(), context.workspace())
+            .expect("should describe the graph database");
+        let session: GraphSession = open_session(
+            database,
+            &BlockGroupTarget::Sample {
+                collection: "test".to_string(),
+                sample: "test".to_string(),
+            },
+            PlotOptions::default(),
+        )
+        .expect("should open the sample");
+        assert_eq!(session.page_count(), 1);
+        assert_eq!(session.active_name(), "chr1");
+    }
+}
