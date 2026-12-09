@@ -17,13 +17,13 @@ use std::{
 
 use flate2::read::MultiGzDecoder;
 use gen_annotations::{
-    projection::{self as annotation_projection, AnnotationSegment},
+    projection::AnnotationSegment,
     translate::{bed::translate_bed, gff::translate_gff},
 };
 use gen_core::{HashId, Strand, Workspace, range::Range};
 use gen_graph::{GraphEdge, GraphNode};
 use gen_models::{
-    accession::Accession,
+    accession::AccessionNode,
     annotations::{Annotation, AnnotationError},
     assets::{AssetUri, ChecksummedReader, LocalAssetUri},
     db::GraphConnection,
@@ -131,16 +131,26 @@ pub fn load_annotations_for_group(
     // a combinatorial library). Clip them onto every loaded slice of the viewed graph so an
     // annotation still covers every surviving fragment of its original range, on every
     // branch, with a gap wherever an edit spliced in unrelated sequence.
-    Ok(annotations
+    //
+    // The accessions' nodes come in one query: a genome carries thousands of annotations, and a
+    // query each is slow when the graph is read through the cloud. An accession with no nodes
+    // has nothing to draw, so it drops out below with the others.
+    let visible_annotations = annotations
         .into_iter()
         .filter(|annotation| !is_hidden_feature(annotation))
+        .collect::<Vec<_>>();
+    let accession_ids = visible_annotations
+        .iter()
+        .map(|annotation| annotation.accession_id)
+        .collect::<Vec<_>>();
+    let nodes_by_accession = AccessionNode::query_accessions_at(conn, &accession_ids, history_ref)?;
+    Ok(visible_annotations
+        .into_iter()
         .filter_map(|annotation| {
-            let select = Accession::select(conn).with_ref(history_ref);
-            let _ = select
-                .get_by_id(annotation.accession_id)
-                .expect("should load accession by id")?;
-            let accession_segments =
-                annotation_projection::annotation_segments(conn, &annotation, history_ref);
+            let accession_segments: Vec<AnnotationSegment> = nodes_by_accession
+                .get(&annotation.accession_id)
+                .map(|nodes| nodes.iter().map(AnnotationSegment::from).collect())
+                .unwrap_or_default();
             let clipped_segments = clip_segments_to_graph(&accession_segments, projection_graph);
             let full_segments = if clipped_segments.is_empty() {
                 accession_segments
