@@ -49,6 +49,24 @@ with sync_playwright() as p:
                 )
                 page.wait_for_timeout(300)
                 page.screenshot(path=f"{out}-{index}.png")
+        tracks = page.evaluate("() => window.listTracks()")
+        print("tracks:", [(t["kind"], t["name"], t["enabled"]) for t in tracks])
+        for track in tracks:
+            for enabled in (False, True):
+                started = time.time()
+                page.evaluate(
+                    "([k, i, e]) => window.viewer.call('setViewerTrack', %d, k, i, e)"
+                    % viewer_id,
+                    [track["kind"], track["id"], enabled],
+                )
+                size = page.evaluate(
+                    "async (id) => (await window.viewer.call('renderViewer', id, {cols:120, rows:30, scale:1, fullViewport:true})).length",
+                    viewer_id,
+                )
+                print(
+                    f"track {track['name']!r} {'on' if enabled else 'off'}+render: "
+                    f"{round((time.time() - started) * 1000)} ms, {size} bytes"
+                )
         if query:
             started = time.time()
             matches = page.evaluate("(q) => window.search(q)", query)

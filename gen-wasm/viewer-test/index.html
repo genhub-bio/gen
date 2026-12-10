@@ -6,6 +6,7 @@
   <input id="query" placeholder="region, e.g. chr1:100-200 or a gene" size="40">
   <button>search</button> <span id="matches"></span>
 </form>
+<div id="tracks" style="margin-bottom:8px"></div>
 <div id="log"></div><img id="frame" style="image-rendering:pixelated;max-width:100%">
 <script type="module">
 const log = (m) => { document.getElementById("log").append(m + "\n"); };
@@ -31,11 +32,37 @@ const draw = async () => {
   document.getElementById("frame").src = URL.createObjectURL(new Blob([png], { type: "image/png" }));
   return png.length;
 };
+// One checkbox per annotation group and file of the open page; toggling redraws.
+const listTracks = async () => {
+  const { tracks } = await call("listViewerTracks", viewerId);
+  document.getElementById("tracks").replaceChildren(...tracks.map((track) => {
+    const label = document.createElement("label");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = track.enabled;
+    box.onchange = async () => {
+      try {
+        await call("setViewerTrack", viewerId, track.kind, track.id, box.checked);
+      } catch (error) {
+        box.checked = !box.checked;
+        log("ERROR " + error.message);
+      }
+      await draw();
+    };
+    label.append(box, ` ${track.name} (${track.kind}) `);
+    return label;
+  }));
+  return tracks;
+};
+window.listTracks = listTracks;
 window.run = async (open) => {
   await ready;
   const opened = await call("openViewer", open);
   viewerId = opened.viewerId;
-  return { opened, bytes: await draw() };
+  const bytes = await draw();
+  // Files are loaded by the first draw, so list the tracks after it.
+  await listTracks();
+  return { opened, bytes };
 };
 // Search, then show the match at `index` (the first by default) and redraw.
 window.search = async (query, index = 0) => {

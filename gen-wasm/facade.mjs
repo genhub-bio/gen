@@ -331,6 +331,12 @@ export const createGenViewer = exposeSafeErrors(async (options = {}) => {
     previousViewerPage: exposeSafeErrors(async (viewerId) =>
       run("previousViewerPage", { viewerId }),
     ),
+    listViewerTracks: exposeSafeErrors(async (viewerId) =>
+      run("listViewerTracks", { viewerId }),
+    ),
+    setViewerTrack: exposeSafeErrors(async (viewerId, kind, id, enabled) =>
+      run("setViewerTrack", { viewerId, kind, id, enabled }),
+    ),
     searchViewer: exposeSafeErrors(async (viewerId, query) =>
       run("searchViewer", { viewerId, query }),
     ),

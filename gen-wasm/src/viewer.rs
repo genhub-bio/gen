@@ -18,7 +18,7 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use r#gen::views::{
     graph_database::GraphDatabase,
-    graph_session::{GraphPage, GraphSession, PageRef, PlotOptions},
+    graph_session::{GraphPage, GraphSession, PageRef, PlotOptions, TrackKind},
     region_match::ModelRegionMatch,
 };
 #[cfg(target_os = "emscripten")]
@@ -102,6 +102,18 @@ pub(crate) enum ViewerCommand {
     SearchViewer {
         viewer_id: u32,
         query: String,
+    },
+    /// The annotation groups and files of the active page, each with its id, name and whether
+    /// it is switched on.
+    ListViewerTracks {
+        viewer_id: u32,
+    },
+    /// Switch one track from `ListViewerTracks` on or off; the next render shows the change.
+    SetViewerTrack {
+        viewer_id: u32,
+        kind: TrackKind,
+        id: String,
+        enabled: bool,
     },
     /// Centre the active page on the `index`th match of the last search and highlight it.
     SelectViewerMatch {
@@ -269,6 +281,24 @@ impl ViewerRegistry {
                 let session = self.session(viewer_id)?;
                 session.previous_page();
                 Ok(page_summary(session))
+            }
+            ViewerCommand::ListViewerTracks { viewer_id } => {
+                let tracks = self
+                    .active_page(viewer_id)?
+                    .track_summaries()
+                    .map_err(|error| error.to_string())?;
+                Ok(json!({ "tracks": tracks }))
+            }
+            ViewerCommand::SetViewerTrack {
+                viewer_id,
+                kind,
+                id,
+                enabled,
+            } => {
+                self.active_page(viewer_id)?
+                    .set_track_enabled(kind, &id, enabled)
+                    .map_err(|error| error.to_string())?;
+                Ok(json!({}))
             }
             ViewerCommand::SearchViewer { viewer_id, query } => self.search(viewer_id, &query),
             ViewerCommand::SelectViewerMatch { viewer_id, index } => {
@@ -480,9 +510,11 @@ mod tests {
         test_helpers::{TestContext, setup_block_group, setup_gen_on_disk},
         views::{
             graph_database::GraphDatabase,
-            graph_session::{GraphSession, PlotOptions},
+            graph_session::{GraphSession, PlotOptions, TrackKind},
         },
     };
+    use gen_core::HashId;
+    use gen_models::annotations::add_annotation;
 
     use super::{BlockGroupTarget, ViewerCommand, ViewerRegistry, checked_viewport, open_session};
 
@@ -496,6 +528,23 @@ mod tests {
     fn registry_with_context() -> (TestContext, ViewerRegistry, u32) {
         let context = setup_gen_on_disk();
         let (block_group_id, _path) = setup_block_group(context.graph().conn());
+        open_registry(context, block_group_id)
+    }
+
+    /// Like `registry_with_context`, with the annotation group `genes` holding one gene, added
+    /// before the viewer opens since a page reads its groups when it opens.
+    fn registry_with_annotation() -> (TestContext, ViewerRegistry, u32) {
+        let context = setup_gen_on_disk();
+        let (block_group_id, _path) = setup_block_group(context.graph().conn());
+        add_annotation(&context, "test", "gene", Some("genes"), "test", "chr1:5-10")
+            .expect("should add the annotation");
+        open_registry(context, block_group_id)
+    }
+
+    fn open_registry(
+        context: TestContext,
+        block_group_id: HashId,
+    ) -> (TestContext, ViewerRegistry, u32) {
         let database = GraphDatabase::for_connection(context.graph().conn(), context.workspace())
             .expect("should describe the graph database");
         let session = open_session(
@@ -704,5 +753,70 @@ mod tests {
             viewer_id,
         );
         assert_eq!(missing["ok"], false);
+    }
+
+    #[test]
+    fn test_track_commands_deserialize_from_camel_case() {
+        assert!(matches!(
+            parse(r#"{"command":"listViewerTracks","viewerId":4}"#),
+            ViewerCommand::ListViewerTracks { viewer_id: 4 }
+        ));
+        assert!(matches!(
+            parse(
+                r#"{"command":"setViewerTrack","viewerId":4,"kind":"group","id":"test::genes","enabled":false}"#
+            ),
+            ViewerCommand::SetViewerTrack {
+                viewer_id: 4,
+                kind: TrackKind::Group,
+                enabled: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_a_group_track_lists_and_switches_off_and_on() {
+        let (_context, mut registry, viewer_id) = registry_with_annotation();
+        let listed = run(
+            &mut registry,
+            r#"{"command":"listViewerTracks","viewerId":VIEWER}"#,
+            viewer_id,
+        );
+        assert_eq!(listed["ok"], true, "{listed}");
+        let track = &listed["result"]["tracks"][0];
+        assert_eq!(track["kind"], "group");
+        assert_eq!(track["name"], "genes");
+        assert_eq!(track["enabled"], true);
+
+        for enabled in [false, true] {
+            let request = format!(
+                r#"{{"command":"setViewerTrack","viewerId":VIEWER,"kind":"group","id":{},"enabled":{enabled}}}"#,
+                track["id"]
+            );
+            assert_eq!(run(&mut registry, &request, viewer_id)["ok"], true);
+            let relisted = run(
+                &mut registry,
+                r#"{"command":"listViewerTracks","viewerId":VIEWER}"#,
+                viewer_id,
+            );
+            assert_eq!(relisted["result"]["tracks"][0]["enabled"], enabled);
+            let render = run(
+                &mut registry,
+                r#"{"command":"renderViewer","viewerId":VIEWER,"cols":60,"rows":12}"#,
+                viewer_id,
+            );
+            assert_eq!(render["ok"], true, "{render}");
+        }
+    }
+
+    #[test]
+    fn test_unknown_tracks_are_refused() {
+        let (_context, mut registry, viewer_id) = registry_with_annotation();
+        for kind in ["group", "file"] {
+            let request = format!(
+                r#"{{"command":"setViewerTrack","viewerId":VIEWER,"kind":"{kind}","id":"nope","enabled":false}}"#
+            );
+            assert_eq!(run(&mut registry, &request, viewer_id)["ok"], false);
+        }
     }
 }

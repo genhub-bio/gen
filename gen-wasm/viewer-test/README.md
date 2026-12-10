@@ -13,3 +13,6 @@ group through a read capability, renders PNG frames and times pan, zoom and deta
 4. In the page, type a region (`chr1:100-200`), annotation, accession or path name in the box
    and press search. The first match is shown and every match gets a button; one on another
    block group of the sample is marked with its name and must be opened from that page.
+5. Annotation groups and files of the open page appear as checkboxes above the frame; ticking
+   one switches that track and redraws. `probe.py` also switches every track off and on again
+   and times the render after each change.

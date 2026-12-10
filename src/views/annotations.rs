@@ -20,7 +20,7 @@ use gen_annotations::{
     projection::AnnotationSegment,
     translate::{bed::translate_bed, gff::translate_gff},
 };
-use gen_core::{HashId, Strand, Workspace, range::Range};
+use gen_core::{AssetReadRequest, AssetReadSeek, HashId, Strand, Workspace, range::Range};
 use gen_graph::{GraphEdge, GraphNode};
 use gen_models::{
     accession::AccessionNode,
@@ -506,12 +506,24 @@ fn cache_remote_annotation_asset(
     if cache_path.exists() {
         return Ok(cache_path);
     }
+    let asset_uri = <dyn AssetUri>::from_uri(&file_addition.asset_uri);
+    cache_from_reader(asset_uri.reader(workspace)?, file_addition, &cache_path)
+}
+
+/// Copies `reader` into `cache_path`, checking the asset's recorded checksum while streaming.
+///
+/// Both remote downloads and reads through the workspace's asset reader source finish here, so a
+/// cached file is only ever published whole and verified, and a concurrent loader that loses the
+/// race reuses the winner's file.
+fn cache_from_reader<R: Read + 'static>(
+    reader: R,
+    file_addition: &AnnotationAssetEntry,
+    cache_path: &FsPath,
+) -> Result<PathBuf, Box<dyn Error>> {
     let cache_dir = cache_path
         .parent()
         .expect("should have cache parent directory");
-
-    let asset_uri = <dyn AssetUri>::from_uri(&file_addition.asset_uri);
-    let mut reader = ChecksummedReader::new(asset_uri.reader(workspace)?);
+    let mut reader = ChecksummedReader::new(reader);
     let checksum_handle = reader.checksum_handle();
     let mut cache_file = NamedTempFile::new_in(cache_dir)?;
     io::copy(&mut reader, &mut cache_file)?;
@@ -522,17 +534,65 @@ fn cache_remote_annotation_asset(
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "remote annotation asset checksum mismatch: {}",
+                "annotation asset checksum mismatch: {}",
                 file_addition.asset_uri
             ),
         )
         .into());
     }
 
-    match cache_file.persist_noclobber(&cache_path) {
-        Ok(_) => Ok(cache_path),
-        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(cache_path),
+    match cache_file.persist_noclobber(cache_path) {
+        Ok(_) => Ok(cache_path.to_path_buf()),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+            Ok(cache_path.to_path_buf())
+        }
         Err(error) => Err(error.error.into()),
+    }
+}
+
+/// Opens an archived asset through the workspace's asset reader source, the way a browser
+/// graph reads repository files it has no local copy of. `None` when the workspace has no
+/// such source, so callers can report the asset as unavailable.
+fn open_from_asset_source(
+    workspace: &Workspace,
+    file_addition: &AnnotationAssetEntry,
+) -> Option<io::Result<Box<dyn AssetReadSeek>>> {
+    let source = workspace.asset_reader_source()?;
+    let Some(checksum) = file_addition.checksum else {
+        return Some(Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "annotation asset has no checksum for repository lookup",
+        )));
+    };
+    Some(source.open(&AssetReadRequest {
+        id: file_addition.id,
+        checksum,
+        uri: &file_addition.asset_uri,
+    }))
+}
+
+/// Materializes a repository-stored asset that is missing locally from the asset reader
+/// source, for an index or an unindexed annotation that has to be read whole. `None` when the
+/// workspace has no source.
+fn cache_asset_from_source(
+    workspace: &Workspace,
+    file_addition: &AnnotationAssetEntry,
+    cache_subdirectory: &str,
+) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    if workspace.asset_reader_source().is_none() {
+        return Ok(None);
+    }
+    let cache_path = remote_annotation_cache_path(workspace, file_addition, cache_subdirectory)?;
+    if cache_path.exists() {
+        return Ok(Some(cache_path));
+    }
+    match open_from_asset_source(workspace, file_addition) {
+        Some(opened) => Ok(Some(cache_from_reader(
+            opened?,
+            file_addition,
+            &cache_path,
+        )?)),
+        None => Ok(None),
     }
 }
 
@@ -588,15 +648,21 @@ fn load_annotation_index(
             .as_ref()
             .expect("should have coordinate index file addition");
         if LocalAssetUri::is_local_path_or_file_uri(&index_file_addition.asset_uri) {
-            resolve_local_annotation_file_path(workspace, index_file_addition).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "annotation index asset is unavailable: {}",
-                        index_file_addition.asset_uri
-                    ),
-                )
-            })?
+            match resolve_local_annotation_file_path(workspace, index_file_addition) {
+                Some(path) => path,
+                None => {
+                    cache_asset_from_source(workspace, index_file_addition, "annotation-indexes")?
+                        .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!(
+                                "annotation index asset is unavailable: {}",
+                                index_file_addition.asset_uri
+                            ),
+                        )
+                    })?
+                }
+            }
         } else {
             cache_remote_annotation_asset(workspace, index_file_addition, "annotation-indexes")?
         }
@@ -714,7 +780,13 @@ where
         return load_coordinate_region_bytes(File::open(path)?, index, reference_name, window);
     }
     if LocalAssetUri::is_local_path_or_file_uri(&file_addition.asset_uri) {
-        return Err("Annotation file not found in repo or assets".into());
+        return load_indexed_annotation_bytes_from_asset_source(
+            workspace,
+            file_addition,
+            index,
+            reference_name,
+            window,
+        );
     }
 
     let cache_path = remote_annotation_cache_path(workspace, file_addition, "annotations")?;
@@ -741,6 +813,48 @@ where
         Err(_) => {
             let cache_path =
                 cache_remote_annotation_asset(workspace, file_addition, "annotations")?;
+            load_coordinate_region_bytes(File::open(cache_path)?, index, reference_name, window)
+        }
+    }
+}
+
+/// Runs an indexed query against a repository-stored annotation the local store lacks, reading
+/// it through the workspace's asset reader source.
+///
+/// The source's reader is seekable, so a browser transfers only the blocks the window needs. If
+/// that read fails, the whole file is cached from the source and queried locally, as a remote
+/// annotation is.
+fn load_indexed_annotation_bytes_from_asset_source<I>(
+    workspace: &Workspace,
+    file_addition: &AnnotationAssetEntry,
+    index: I,
+    reference_name: &str,
+    window: (i64, i64),
+) -> Result<Vec<u8>, Box<dyn Error>>
+where
+    I: csi::BinningIndex + Clone,
+{
+    const UNAVAILABLE: &str = "Annotation file not found in repo or assets";
+    let cache_path = remote_annotation_cache_path(workspace, file_addition, "annotations")?;
+    if cache_path.exists() {
+        return load_coordinate_region_bytes(
+            File::open(cache_path)?,
+            index,
+            reference_name,
+            window,
+        );
+    }
+    let opened = open_from_asset_source(workspace, file_addition).ok_or(UNAVAILABLE)?;
+    let ranged_result = opened
+        .map_err(|error| Box::new(error) as Box<dyn Error>)
+        .and_then(|reader| {
+            load_coordinate_region_bytes(reader, index.clone(), reference_name, window)
+        });
+    match ranged_result {
+        Ok(bytes) => Ok(bytes),
+        Err(_) => {
+            let cache_path = cache_asset_from_source(workspace, file_addition, "annotations")?
+                .ok_or(UNAVAILABLE)?;
             load_coordinate_region_bytes(File::open(cache_path)?, index, reference_name, window)
         }
     }
@@ -840,20 +954,28 @@ pub fn load_annotation_file_track(
     } else {
         if file_path.is_none() {
             if LocalAssetUri::is_local_path_or_file_uri(&request.entry.file_addition.asset_uri) {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "annotation asset is unavailable: {}",
-                        request.entry.file_addition.asset_uri
-                    ),
-                )
-                .into());
+                file_path = cache_asset_from_source(
+                    request.workspace,
+                    &request.entry.file_addition,
+                    "annotations",
+                )?;
+                if file_path.is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "annotation asset is unavailable: {}",
+                            request.entry.file_addition.asset_uri
+                        ),
+                    )
+                    .into());
+                }
+            } else {
+                file_path = Some(cache_remote_annotation_asset(
+                    request.workspace,
+                    &request.entry.file_addition,
+                    "annotations",
+                )?);
             }
-            file_path = Some(cache_remote_annotation_asset(
-                request.workspace,
-                &request.entry.file_addition,
-                "annotations",
-            )?);
         }
         (None, None)
     };
