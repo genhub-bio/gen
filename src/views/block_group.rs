@@ -10,7 +10,7 @@ use crossterm::{
     queue,
     terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
 };
-use gen_core::{HashId, Workspace, is_end_node, is_start_node};
+use gen_core::{HashId, Workspace};
 use gen_models::{block_group::BlockGroup, db::GraphConnection, history::dolt::active_branch};
 use gen_tui::{
     crawl::GraphSource,
@@ -38,7 +38,7 @@ use crate::{
             AnnotationLoadCoordinator, AnnotationLoadIdentity, AnnotationLoadResult,
             AnnotationLoadSpec,
         },
-        annotations::{AnnotationGroupTrackRequest, load_annotations_for_group},
+        annotations::{AnnotationGroupTrackRequest, AnnotationQuery, load_annotations_for_group},
         collection::{CollectionExplorer, CollectionExplorerState, FocusZone},
         gen_graph_controller::{
             ClickOutcome, GenGraphController, GraphKeyOutcome, WorldSync,
@@ -334,31 +334,6 @@ enum PanelMode {
     Messages,
 }
 
-/// Compute the coordinate window (min sequence start, max sequence end) spanned by the
-/// currently active crawled neighborhood.
-pub(crate) fn active_neighborhood_coordinate_window<S: GraphSource<ProjectedGraph>>(
-    engine: &LayoutEngine<ProjectedGraph, S>,
-) -> Option<(i64, i64)> {
-    let world = engine.active_world()?;
-    let mut start = i64::MAX;
-    let mut end = i64::MIN;
-
-    for node in world.members() {
-        if is_start_node(node.node_id) || is_end_node(node.node_id) {
-            continue;
-        }
-        start = start.min(node.sequence_start);
-        end = end.max(node.sequence_end);
-    }
-
-    (start <= end).then_some((start, end))
-}
-
-pub(crate) fn expand_query_window(window: (i64, i64)) -> (i64, i64) {
-    let span = (window.1 - window.0).max(1);
-    (window.0.saturating_sub(span), window.1.saturating_add(span))
-}
-
 /// Mirror a [`GroupReload`](crate::views::gen_graph_controller::GroupReload) into the
 /// sidebar's active annotation groups and the message bar.
 fn apply_group_reload(
@@ -390,6 +365,7 @@ struct AnnotationToggleContext<'a, S: GraphSource<ProjectedGraph>> {
     graph_engine: &'a LayoutEngine<ProjectedGraph, S>,
     explorer: &'a CollectionExplorer,
     is_loading: bool,
+    annotation_query: Option<AnnotationQuery>,
 }
 
 /// Service a pending annotation file or group toggle request left on `explorer_state` by
@@ -403,7 +379,7 @@ fn handle_annotation_toggle_requests<S: GraphSource<ProjectedGraph>>(
     overlays: &mut Vec<GraphOverlay>,
     annotation_loads: &mut AnnotationLoadCoordinator,
     annotation_file_index_available: &mut HashMap<HashId, bool>,
-    annotation_file_loaded_windows: &mut HashMap<HashId, (i64, i64)>,
+    annotation_file_covered_positions: &mut HashMap<HashId, (i64, i64)>,
     messages: &mut crate::views::messages::MessageBuffer,
 ) {
     if let Some(toggled_id) = explorer_state.annotation_file_toggle_requested.take() {
@@ -418,8 +394,7 @@ fn handle_annotation_toggle_requests<S: GraphSource<ProjectedGraph>>(
                     history_ref: ctx.history_ref,
                     block_group,
                     node_filter: &node_filter,
-                    query_window: active_neighborhood_coordinate_window(ctx.graph_engine)
-                        .map(expand_query_window),
+                    query: ctx.annotation_query,
                 };
                 annotation_loads.queue_activation(annotation_file_load_spec(&context, entry));
             }
@@ -427,7 +402,7 @@ fn handle_annotation_toggle_requests<S: GraphSource<ProjectedGraph>>(
             annotation_loads.cancel_file(toggled_id);
             remove_track_overlays(overlays, &file_track_key(&toggled_id));
             annotation_file_index_available.remove(&toggled_id);
-            annotation_file_loaded_windows.remove(&toggled_id);
+            annotation_file_covered_positions.remove(&toggled_id);
         }
     }
 
@@ -474,7 +449,7 @@ struct AnnotationFileActivationContext<'a> {
     history_ref: Option<&'a str>,
     block_group: &'a BlockGroup,
     node_filter: &'a HashSet<HashId>,
-    query_window: Option<(i64, i64)>,
+    query: Option<AnnotationQuery>,
 }
 
 fn annotation_file_load_spec(
@@ -487,7 +462,7 @@ fn annotation_file_load_spec(
         block_group_id: context.block_group.id,
         block_group_name: context.block_group.name.clone(),
         history_ref: context.history_ref.map(str::to_string),
-        query_window: context.query_window,
+        query: context.query,
         node_filter: context.node_filter.clone(),
         entry: entry.clone(),
     }
@@ -538,20 +513,15 @@ fn annotation_file_result_matches_view(
         })
 }
 
-fn annotation_result_window_covers(
+fn annotation_result_covers_position(
     indexed: bool,
-    loaded_window: Option<(i64, i64)>,
-    visible_window: Option<(i64, i64)>,
+    covered_positions: Option<(i64, i64)>,
+    position: Option<i64>,
 ) -> bool {
-    if !indexed || visible_window.is_none() {
+    let Some(position) = position.filter(|_| indexed) else {
         return true;
-    }
-    let (Some((loaded_start, loaded_end)), Some((visible_start, visible_end))) =
-        (loaded_window, visible_window)
-    else {
-        return false;
     };
-    loaded_start <= visible_start && loaded_end >= visible_end
+    covered_positions.is_some_and(|(low, high)| low <= position && position <= high)
 }
 
 struct AnnotationLoadView<'a> {
@@ -559,7 +529,7 @@ struct AnnotationLoadView<'a> {
     selected_block_group_id: Option<HashId>,
     block_group: Option<&'a BlockGroup>,
     history_ref: Option<&'a str>,
-    visible_window: Option<(i64, i64)>,
+    position: Option<i64>,
     explorer: &'a CollectionExplorer,
 }
 
@@ -567,7 +537,7 @@ struct AnnotationLoadUiState<'a> {
     explorer_state: &'a mut CollectionExplorerState,
     overlays: &'a mut Vec<GraphOverlay>,
     index_available: &'a mut HashMap<HashId, bool>,
-    loaded_windows: &'a mut HashMap<HashId, (i64, i64)>,
+    covered_positions: &'a mut HashMap<HashId, (i64, i64)>,
     messages: &'a mut crate::views::messages::MessageBuffer,
 }
 
@@ -595,10 +565,10 @@ fn apply_annotation_load_result(
     match result.result {
         Ok(load) => {
             state.index_available.insert(file_id, load.index_available);
-            if !annotation_result_window_covers(
+            if !annotation_result_covers_position(
                 load.index_available,
-                load.loaded_window,
-                view.visible_window,
+                load.covered_positions,
+                view.position,
             ) {
                 return;
             }
@@ -607,11 +577,11 @@ fn apply_annotation_load_result(
                 &file_track_key(&file_id),
                 load.track.annotations,
             );
-            if let Some(window) = load.loaded_window {
-                state.loaded_windows.insert(file_id, window);
+            if let Some(covered) = load.covered_positions {
+                state.covered_positions.insert(file_id, covered);
                 annotation_loads.cancel_pending_reloads(file_id);
             } else {
-                state.loaded_windows.remove(&file_id);
+                state.covered_positions.remove(&file_id);
             }
         }
         Err(error) => {
@@ -623,7 +593,7 @@ fn apply_annotation_load_result(
             state.explorer_state.deactivate_annotation_file(&file_id);
             remove_track_overlays(state.overlays, &file_track_key(&file_id));
             state.index_available.remove(&file_id);
-            state.loaded_windows.remove(&file_id);
+            state.covered_positions.remove(&file_id);
         }
     }
 }
@@ -843,7 +813,7 @@ pub fn view_block_group<'a>(
 
     let mut messages = crate::views::messages::MessageBuffer::new(MESSAGE_BUFFER_LIMIT);
     let mut annotation_file_index_available: HashMap<HashId, bool> = HashMap::new();
-    let mut annotation_file_loaded_windows: HashMap<HashId, (i64, i64)> = HashMap::new();
+    let mut annotation_file_covered_positions: HashMap<HashId, (i64, i64)> = HashMap::new();
     let mut current_block_group = controller.block_group().cloned();
     let mut current_collection_name = collection_name.to_string();
 
@@ -1157,6 +1127,7 @@ pub fn view_block_group<'a>(
                                 focus_zone = requested_zone;
                                 explorer_state.focus_change_requested = None;
                             }
+                            let annotation_query = controller.annotation_query();
                             let (graph_engine, overlays) = controller.engine_and_overlays_mut();
                             handle_annotation_toggle_requests(
                                 &AnnotationToggleContext {
@@ -1167,12 +1138,13 @@ pub fn view_block_group<'a>(
                                     graph_engine,
                                     explorer: &explorer,
                                     is_loading,
+                                    annotation_query,
                                 },
                                 &mut explorer_state,
                                 overlays,
                                 &mut annotation_loads,
                                 &mut annotation_file_index_available,
-                                &mut annotation_file_loaded_windows,
+                                &mut annotation_file_covered_positions,
                                 &mut messages,
                             );
                         }
@@ -1263,6 +1235,7 @@ pub fn view_block_group<'a>(
                         focus_zone = requested_zone;
                         explorer_state.focus_change_requested = None;
                     }
+                    let annotation_query = controller.annotation_query();
                     let (graph_engine, overlays) = controller.engine_and_overlays_mut();
                     handle_annotation_toggle_requests(
                         &AnnotationToggleContext {
@@ -1273,12 +1246,13 @@ pub fn view_block_group<'a>(
                             graph_engine,
                             explorer: &explorer,
                             is_loading,
+                            annotation_query,
                         },
                         &mut explorer_state,
                         overlays,
                         &mut annotation_loads,
                         &mut annotation_file_index_available,
-                        &mut annotation_file_loaded_windows,
+                        &mut annotation_file_covered_positions,
                         &mut messages,
                     );
                 }
@@ -1340,7 +1314,7 @@ pub fn view_block_group<'a>(
             pending_annotation_file_loads = annotation_file_ids(&explorer.data.annotation_files);
             explorer_state.retain_annotation_groups(&explorer.data.annotation_groups);
             annotation_file_index_available.clear();
-            annotation_file_loaded_windows.clear();
+            annotation_file_covered_positions.clear();
             explorer_state.active_annotation_groups.clear();
             is_loading = false;
             last_refresh = Instant::now();
@@ -1383,7 +1357,7 @@ pub fn view_block_group<'a>(
                 needs_redraw = true;
                 annotation_file_index_available
                     .retain(|id, _| explorer_state.is_annotation_file_active(id));
-                annotation_file_loaded_windows
+                annotation_file_covered_positions
                     .retain(|id, _| explorer_state.is_annotation_file_active(id));
                 let active_file_keys: HashSet<String> = explorer_state
                     .active_annotation_files
@@ -1406,7 +1380,7 @@ pub fn view_block_group<'a>(
                 if annotation_files_changed {
                     annotation_loads.invalidate_view();
                     annotation_file_index_available.clear();
-                    annotation_file_loaded_windows.clear();
+                    annotation_file_covered_positions.clear();
                     pending_annotation_file_loads =
                         annotation_file_ids(&explorer.data.annotation_files);
                 }
@@ -1414,10 +1388,10 @@ pub fn view_block_group<'a>(
             last_refresh = Instant::now();
         }
 
-        // Queue indexed file reloads after the viewport leaves their loaded window. Only one
-        // request per file can wait behind the worker, so repeated pan events replace that file's
-        // queued window instead of building a backlog. The neighborhood's window and node ids
-        // are only worth computing while an indexed file is active.
+        // Queue indexed file reloads once the reader nears the end of the records loaded. Only
+        // one request per file can wait behind the worker, so repeated pan events replace that
+        // file's queued query instead of building a backlog. The reader's position and the
+        // neighborhood's node ids are only worth computing while an indexed file is active.
         let has_indexed_annotation_file = explorer.data.annotation_files.iter().any(|entry| {
             let id = entry.file_addition.id;
             explorer_state.is_annotation_file_active(&id)
@@ -1429,9 +1403,9 @@ pub fn view_block_group<'a>(
         if !is_loading
             && has_indexed_annotation_file
             && let Some(block_group) = current_block_group.as_ref()
-            && let Some(visible_window) = active_neighborhood_coordinate_window(controller.engine())
+            && let query = controller.annotation_query()
+            && let Some(position) = query.and_then(|query| query.position())
         {
-            let query_window = expand_query_window(visible_window);
             let node_filter = active_neighborhood_node_ids(controller.engine());
             for entry in &explorer.data.annotation_files {
                 let id = entry.file_addition.id;
@@ -1446,17 +1420,14 @@ pub fn view_block_group<'a>(
                     continue;
                 }
 
-                let needs_reload = match annotation_file_loaded_windows.get(&id) {
-                    Some((loaded_start, loaded_end)) => {
-                        visible_window.0 < *loaded_start || visible_window.1 > *loaded_end
-                    }
-                    None => true,
-                };
+                let needs_reload = annotation_file_covered_positions
+                    .get(&id)
+                    .is_none_or(|&(low, high)| position < low || position > high);
 
                 if !needs_reload {
                     continue;
                 }
-                if annotation_loads.has_current_request_covering(id, visible_window) {
+                if annotation_loads.has_current_request_covering(id, position) {
                     continue;
                 }
                 let context = AnnotationFileActivationContext {
@@ -1464,7 +1435,7 @@ pub fn view_block_group<'a>(
                     collection_name: &current_collection_name,
                     block_group,
                     node_filter: &node_filter,
-                    query_window: Some(query_window),
+                    query,
                 };
                 annotation_loads.queue_reload(annotation_file_load_spec(&context, entry));
             }
@@ -1482,46 +1453,49 @@ pub fn view_block_group<'a>(
         {
             annotation_files_batch = active_batch;
             let node_filter = active_neighborhood_node_ids(controller.engine());
-            let query_window =
-                active_neighborhood_coordinate_window(controller.engine()).map(expand_query_window);
+            let query = controller.annotation_query();
             let context = AnnotationFileActivationContext {
                 history_ref,
                 collection_name: &current_collection_name,
                 block_group,
                 node_filter: &node_filter,
-                query_window,
+                query,
             };
             for entry in &explorer.data.annotation_files {
                 let id = entry.file_addition.id;
                 if explorer_state.is_annotation_file_active(&id) {
-                    annotation_file_loaded_windows.remove(&id);
+                    annotation_file_covered_positions.remove(&id);
                     annotation_loads.queue_reload(annotation_file_load_spec(&context, entry));
                 }
             }
         }
 
-        let visible_window = active_neighborhood_coordinate_window(controller.engine());
+        let position = controller
+            .annotation_query()
+            .and_then(|query| query.position());
         while let Some(result) = annotation_loads.try_receive() {
             needs_redraw = true;
-            apply_annotation_load_result(
-                result,
-                &mut annotation_loads,
-                AnnotationLoadView {
-                    collection_name: &current_collection_name,
-                    selected_block_group_id: explorer_state.selected_block_group_id,
-                    block_group: current_block_group.as_ref(),
-                    history_ref,
-                    visible_window,
-                    explorer: &explorer,
-                },
-                AnnotationLoadUiState {
-                    explorer_state: &mut explorer_state,
-                    overlays: controller.overlays_mut(),
-                    index_available: &mut annotation_file_index_available,
-                    loaded_windows: &mut annotation_file_loaded_windows,
-                    messages: &mut messages,
-                },
-            );
+            controller.change_overlays_in_place(|overlays| {
+                apply_annotation_load_result(
+                    result,
+                    &mut annotation_loads,
+                    AnnotationLoadView {
+                        collection_name: &current_collection_name,
+                        selected_block_group_id: explorer_state.selected_block_group_id,
+                        block_group: current_block_group.as_ref(),
+                        history_ref,
+                        position,
+                        explorer: &explorer,
+                    },
+                    AnnotationLoadUiState {
+                        explorer_state: &mut explorer_state,
+                        overlays,
+                        index_available: &mut annotation_file_index_available,
+                        covered_positions: &mut annotation_file_covered_positions,
+                        messages: &mut messages,
+                    },
+                );
+            });
         }
         annotation_loads.dispatch_pending();
         if annotation_loads.is_busy() != annotation_loads_were_busy {
@@ -2118,8 +2092,7 @@ pub fn view_block_group<'a>(
                     history_ref,
                     block_group,
                     node_filter: &node_filter,
-                    query_window: active_neighborhood_coordinate_window(controller.engine())
-                        .map(expand_query_window),
+                    query: controller.annotation_query(),
                 };
                 auto_activate_annotation_files_for_viewport(
                     &context,
@@ -2155,7 +2128,7 @@ pub fn view_block_group<'a>(
                 explorer_state.retain_annotation_groups(&explorer.data.annotation_groups);
             }
             annotation_file_index_available.clear();
-            annotation_file_loaded_windows.clear();
+            annotation_file_covered_positions.clear();
             explorer_state.active_annotation_groups.clear();
             explorer_state.active_annotation_files.clear();
             pending_annotation_file_loads = annotation_file_ids(&explorer.data.annotation_files);

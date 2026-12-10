@@ -9,11 +9,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gen_core::{HashId, Workspace, is_terminal};
+use gen_core::{HashId, Workspace};
 use gen_models::{block_group::BlockGroup, db::GraphConnection, port_crawl::LocateError};
 use gen_tui::{
     LayoutMode, LineStyle, RasterConfig, highlight_style::PathStyle, layout::VisualDetail,
-    theme::current_theme,
+    layout_engine::BatchId, theme::current_theme,
 };
 use ratatui::{
     buffer::Buffer,
@@ -27,7 +27,7 @@ use thiserror::Error;
 use crate::views::{
     annotation_files::{AnnotationFileEntry, load_annotation_file_entries},
     annotation_track::AnnotationSpan,
-    annotations::{AnnotationFileTrackRequest, load_annotation_file_track},
+    annotations::{AnnotationFileTrackRequest, AnnotationQuery, load_annotation_file_track},
     gen_graph_controller::{ClickOutcome, GenGraphController},
     graph_database::GraphDatabase,
     graph_overlay::{
@@ -170,7 +170,10 @@ pub struct FileTrack {
     entry: AnnotationFileEntry,
     shown: bool,
     index_available: bool,
-    loaded_window: Option<(i64, i64)>,
+    /// The path positions the loaded records serve; see `AnnotationQuery::Around`.
+    covered_positions: Option<(i64, i64)>,
+    /// The batch whose nodes the records were projected onto.
+    batch: Option<BatchId>,
 }
 
 /// How `plot()` loads and lays out a page.
@@ -319,14 +322,9 @@ impl GraphPage {
     }
 
     /// Add `spans` as the file or ad hoc track `name`; `reapply_overlays` colors them.
-    pub fn push_track(&mut self, name: &str, mut spans: Vec<AnnotationSpan>) {
-        spans.sort_by_key(sort_key_longest_first);
-        let overlays = self.controller.overlays_mut();
-        overlays.extend(spans.into_iter().map(|span| GraphOverlay {
-            content: OverlayContent::Span(span),
-            source: OverlaySource::Track(name.to_string()),
-            style: annotation_style(Color::Reset),
-        }));
+    pub fn push_track(&mut self, name: &str, spans: Vec<AnnotationSpan>) {
+        let overlays = track_overlays(name, spans);
+        self.controller.overlays_mut().extend(overlays);
     }
 
     /// The annotation group named `name`, as the entry id its overlays are keyed by.
@@ -339,9 +337,17 @@ impl GraphPage {
     }
 }
 
-pub fn expand_query_window(window: (i64, i64)) -> (i64, i64) {
-    let span = (window.1 - window.0).max(1);
-    (window.0.saturating_sub(span), window.1.saturating_add(span))
+/// The overlays of the track `name`, longest first.
+fn track_overlays(name: &str, mut spans: Vec<AnnotationSpan>) -> Vec<GraphOverlay> {
+    spans.sort_by_key(sort_key_longest_first);
+    spans
+        .into_iter()
+        .map(|span| GraphOverlay {
+            content: OverlayContent::Span(span),
+            source: OverlaySource::Track(name.to_string()),
+            style: annotation_style(Color::Reset),
+        })
+        .collect()
 }
 
 pub fn annotation_style(color: Color) -> PathStyle {
@@ -681,8 +687,8 @@ impl GraphPage {
             .position(|file| file.entry.file_addition.id.to_string() == id)
             .ok_or_else(|| GraphSessionError::operation("That annotation file is not recorded"))?;
         if enabled {
-            let window = self.annotation_query_window();
-            if !self.load_annotation_file(&conn, index, window) {
+            let query = self.controller.annotation_query();
+            if !self.load_annotation_file(&conn, index, query) {
                 return Err(GraphSessionError::operation(
                     "Could not read that annotation file",
                 ));
@@ -730,19 +736,6 @@ impl GraphPage {
 }
 
 impl GraphPage {
-    pub fn visible_coordinate_window(&self) -> Option<(i64, i64)> {
-        let world = self.controller.engine().active_world()?;
-        let mut start = i64::MAX;
-        let mut end = i64::MIN;
-        for node in world.members() {
-            if !is_terminal(node.node_id) {
-                start = start.min(node.sequence_start);
-                end = end.max(node.sequence_end);
-            }
-        }
-        (start <= end).then_some((start, end))
-    }
-
     /// Read the repository's annotation files, keeping the display state of ones already known.
     pub fn sync_annotation_files(&mut self, conn: &GraphConnection) {
         let entries = load_annotation_file_entries(conn, None);
@@ -762,19 +755,20 @@ impl GraphPage {
                         entry,
                         shown: false,
                         index_available: false,
-                        loaded_window: None,
+                        covered_positions: None,
+                        batch: None,
                     },
                 }
             })
             .collect();
     }
 
-    /// Load one file for `window`, replacing whatever it showed before.
+    /// Load what `query` asks of one file, replacing whatever it showed before.
     pub fn load_annotation_file(
         &mut self,
         conn: &GraphConnection,
         index: usize,
-        window: Option<(i64, i64)>,
+        query: Option<AnnotationQuery>,
     ) -> bool {
         let Some(block_group_id) = self.block_group_id() else {
             return false;
@@ -794,7 +788,7 @@ impl GraphPage {
             collection_name: &block_group.collection_name,
             sample_name: &block_group.sample_name,
             block_group_name: Some(&block_group.name),
-            query_window: window,
+            query,
             node_filter: &node_filter,
             entry: &entry,
         });
@@ -802,30 +796,30 @@ impl GraphPage {
             return false;
         };
         let name = entry.display_name.clone();
-        self.controller.overlays_mut().retain(
-            |overlay| !matches!(&overlay.source, OverlaySource::Track(track) if *track == name),
-        );
-        self.push_track(&loaded.track.name, loaded.track.annotations);
+        let batch = self.controller.engine().active_batch();
+        let track = loaded.track;
+        let overlays = track_overlays(&track.name, track.annotations);
+        self.controller.change_overlays_in_place(|shown| {
+            shown.retain(
+                |overlay| !matches!(&overlay.source, OverlaySource::Track(track) if *track == name),
+            );
+            shown.extend(overlays);
+        });
         let file = &mut self.annotation_files[index];
         file.shown = true;
         file.index_available = loaded.index_available;
-        file.loaded_window = loaded.loaded_window;
+        file.covered_positions = loaded.covered_positions;
+        file.batch = batch;
         true
-    }
-
-    /// The window of sequence coordinates to read an indexed file for: the viewport and as much
-    /// again on each side, so small camera moves don't reload.
-    pub fn annotation_query_window(&self) -> Option<(i64, i64)> {
-        self.visible_coordinate_window().map(expand_query_window)
     }
 
     /// Show every annotation file, as database groups are all shown when a graph is plotted.
     /// A file that can't be read is skipped so it doesn't hide the others.
     pub fn show_all_annotation_files(&mut self, conn: &GraphConnection) {
         self.sync_annotation_files(conn);
-        let window = self.annotation_query_window();
+        let query = self.controller.annotation_query();
         for index in 0..self.annotation_files.len() {
-            self.load_annotation_file(conn, index, window);
+            self.load_annotation_file(conn, index, query);
         }
     }
 
@@ -839,24 +833,28 @@ impl GraphPage {
         else {
             return false;
         };
-        let window = self.annotation_query_window();
-        self.load_annotation_file(conn, index, window)
+        let query = self.controller.annotation_query();
+        self.load_annotation_file(conn, index, query)
     }
 
-    /// Reload shown, indexed files whose loaded window no longer covers the viewport.
+    /// Reload shown, indexed files once the reader nears the end of the records loaded, or
+    /// moves to a batch whose nodes they weren't projected onto.
     pub fn refresh_annotation_files_for_viewport(&mut self) -> bool {
-        let Some(visible) = self.visible_coordinate_window() else {
+        let query = self.controller.annotation_query();
+        let Some(position) = query.and_then(|query| query.position()) else {
             return false;
         };
-        let window = expand_query_window(visible);
+        let batch = self.controller.engine().active_batch();
         let stale: Vec<usize> = self
             .annotation_files
             .iter()
             .enumerate()
             .filter(|(_, file)| file.shown && file.index_available)
-            .filter(|(_, file)| match file.loaded_window {
-                Some((start, end)) => visible.0 < start || visible.1 > end,
-                None => true,
+            .filter(|(_, file)| {
+                file.batch != batch
+                    || file
+                        .covered_positions
+                        .is_none_or(|(low, high)| position < low || position > high)
             })
             .map(|(index, _)| index)
             .collect();
@@ -869,7 +867,7 @@ impl GraphPage {
         };
         let mut reloaded = false;
         for index in stale {
-            reloaded |= self.load_annotation_file(&conn, index, Some(window));
+            reloaded |= self.load_annotation_file(&conn, index, query);
         }
         reloaded
     }
@@ -1153,17 +1151,30 @@ mod tests {
         },
     };
 
-    use gen_core::{AssetReadRequest, AssetReadSeek, AssetReaderSource, HashId, Workspace};
-    use gen_models::annotations::{AnnotationFileChecksumOverrides, add_annotation_file};
+    use gen_core::{
+        AssetReadRequest, AssetReadSeek, AssetReaderSource, HashId, PATH_END_NODE_ID,
+        PATH_START_NODE_ID, Strand, Workspace,
+    };
+    use gen_models::{
+        annotations::{AnnotationFileChecksumOverrides, add_annotation_file},
+        block_group_edge::{BlockGroupEdge, BlockGroupEdgeData},
+        collection::Collection,
+        edge::Edge,
+        node::Node,
+        path::Path,
+        sequence::Sequence,
+    };
 
     use super::{
         GraphPage, GraphSession, GraphSessionError, MAX_SCALE, OverlaySource, PlotOptions,
         TrackKind, load_annotation_file_entries, validated_png_scale, workspace_for_connection,
     };
     use crate::{
-        test_helpers::{setup_block_group, setup_gen_on_disk},
+        test_helpers::{TestContext, create_bg, setup_block_group, setup_gen_on_disk},
         views::{
-            annotations::{AnnotationFileTrackRequest, load_annotation_file_track},
+            annotations::{
+                AnnotationFileTrackRequest, AnnotationQuery, load_annotation_file_track,
+            },
             graph_database::GraphDatabase,
         },
     };
@@ -1431,7 +1442,7 @@ mod tests {
             collection_name: "test",
             sample_name: "test",
             block_group_name: Some("chr1"),
-            query_window: Some((0, 40)),
+            query: Some(AnnotationQuery::Window(0, 40)),
             node_filter: &HashSet::new(),
             entry: &unindexed,
         }) {
@@ -1439,5 +1450,159 @@ mod tests {
             Err(error) => error.to_string(),
         };
         assert!(error.contains("no coordinate index"), "{error}");
+    }
+
+    /// A 1 Mb chromosome held in one node, with a 100 bp feature every 1,000 bp.
+    fn setup_long_chromosome(context: &TestContext) -> (HashId, HashId) {
+        let conn = context.graph().conn();
+        let _collection = Collection::create(conn, "test");
+        let block_group = create_bg(conn, "test", "test", "chr1");
+        let sequence = Sequence::new()
+            .sequence_type("DNA")
+            .sequence(&"ACGT".repeat(250_000))
+            .save(conn)
+            .expect("should save the sequence");
+        let node_id = Node::create(conn, &sequence.hash, &HashId::convert_str("long-node"))
+            .expect("should create the node");
+        let edge_ids: Vec<HashId> = [
+            (PATH_START_NODE_ID, 0, node_id, 0),
+            (node_id, 1_000_000, PATH_END_NODE_ID, 0),
+        ]
+        .into_iter()
+        .map(|(source, source_coordinate, target, target_coordinate)| {
+            Edge::create(
+                conn,
+                source,
+                source_coordinate,
+                Strand::Forward,
+                target,
+                target_coordinate,
+                Strand::Forward,
+            )
+            .expect("should create the edge")
+            .id
+        })
+        .collect();
+        let block_group_edges: Vec<BlockGroupEdgeData> = edge_ids
+            .iter()
+            .map(|edge_id| BlockGroupEdgeData {
+                block_group_id: block_group.id,
+                edge_id: *edge_id,
+                chromosome_index: 0,
+                phased: 0,
+            })
+            .collect();
+        BlockGroupEdge::bulk_create(conn, &block_group_edges);
+        Path::create(conn, "chr1", &block_group.id, &edge_ids).expect("should create the path");
+
+        let directory = tempfile::tempdir().expect("should create the annotation directory");
+        let bed_path = directory.path().join("features.bed");
+        let records: String = (0..1_000)
+            .map(|feature| {
+                let start = feature * 1_000;
+                format!("chr1\t{start}\t{}\tfeature{feature}\t0\t+\n", start + 100)
+            })
+            .collect();
+        std::fs::write(&bed_path, records).expect("should write the BED file");
+        add_annotation_file(
+            context,
+            bed_path.to_str().expect("should encode the BED path"),
+            Some("bed"),
+            None,
+            Some("features.bed"),
+            None,
+            AnnotationFileChecksumOverrides::default(),
+        )
+        .expect("should record the annotation file");
+        (block_group.id, node_id)
+    }
+
+    fn loaded_features(page: &GraphPage) -> Vec<usize> {
+        let mut features: Vec<usize> = page
+            .controller
+            .overlays()
+            .iter()
+            .filter_map(|overlay| overlay.span()?.name.strip_prefix("feature")?.parse().ok())
+            .collect();
+        features.sort_unstable();
+        features
+    }
+
+    fn render_text(session: &mut GraphSession) -> String {
+        let buffer = session
+            .render_graph_buffer(100, 12)
+            .expect("should render the graph");
+        buffer.content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    #[test]
+    fn test_long_chromosome_reads_only_the_annotations_around_the_reader() {
+        let context = setup_gen_on_disk();
+        let (block_group_id, node_id) = setup_long_chromosome(&context);
+        let database = GraphDatabase::for_connection(context.graph().conn(), context.workspace())
+            .expect("should open the graph database");
+        let page = GraphPage::new(
+            "test".to_string(),
+            database,
+            block_group_id,
+            PlotOptions::default(),
+        )
+        .expect("should open the block group");
+        let mut session = GraphSession::single(page);
+
+        render_text(&mut session);
+        let features = loaded_features(session.active().expect("should have a page"));
+        assert_eq!(features.first(), Some(&0));
+        assert!((10..100).contains(&features.len()), "{}", features.len());
+
+        session
+            .active()
+            .expect("should have a page")
+            .go_to_coordinate(node_id, 500_050, true)
+            .expect("should go to the middle");
+        render_text(&mut session);
+        let arrived = render_text(&mut session);
+        let features = loaded_features(session.active().expect("should have a page"));
+        assert!(features.contains(&490) && features.contains(&510));
+        assert!(!features.contains(&0) && !features.contains(&999));
+        assert!(arrived.contains("feature500"), "{arrived}");
+        // Loading around the new position must leave the view on it.
+        assert_eq!(render_text(&mut session), arrived);
+
+        // Drag toward the end until the track has been read again several times over.
+        let mut position = 500_050;
+        for _ in 0..150 {
+            let page = session.active().expect("should have a page");
+            page.move_by(-40, 0);
+            render_text(&mut session);
+            let page = session.active().expect("should have a page");
+            let moved_to = page
+                .controller
+                .annotation_query()
+                .and_then(|query| query.position())
+                .expect("should have a position");
+            // A reload that shifted the view would show up as a jump.
+            assert!(
+                (position..position + 20_000).contains(&moved_to),
+                "{position} to {moved_to}"
+            );
+            position = moved_to;
+            assert!(
+                loaded_features(page).contains(&((position / 1_000) as usize)),
+                "the records around {position} should be loaded"
+            );
+        }
+        assert!(position > 900_000, "should be near the end: {position}");
+
+        // Dragging past the end leaves nothing on screen; what was loaded stays.
+        for _ in 0..100 {
+            session
+                .active()
+                .expect("should have a page")
+                .move_by(-40, 0);
+            render_text(&mut session);
+        }
+        let features = loaded_features(session.active().expect("should have a page"));
+        assert_eq!(features.last(), Some(&999));
     }
 }

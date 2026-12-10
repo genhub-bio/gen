@@ -24,9 +24,7 @@ use ratatui::{
 use crate::views::{
     annotation_files::load_annotation_file_entries,
     annotations::{AnnotationFileTrackRequest, load_annotation_file_track},
-    block_group::{
-        active_neighborhood_coordinate_window, discard_pending_input, expand_query_window,
-    },
+    block_group::discard_pending_input,
     diff_graph::{DiffLegend, apply_diff_highlights, build_diff_graph_component, handle_diff_key},
     gen_graph_controller::{GenGraphController, GraphKeyOutcome},
     gen_graph_widget::{ZoomLevels, create_gen_graph_engine},
@@ -462,8 +460,7 @@ fn show_annotation_files(
         return false;
     };
     let node_filter = controller.loaded_node_ids();
-    let query_window =
-        active_neighborhood_coordinate_window(controller.engine()).map(expand_query_window);
+    let query = controller.annotation_query();
     let mut shown = false;
     for entry in load_annotation_file_entries(conn, history_ref) {
         let Ok(loaded) = load_annotation_file_track(&AnnotationFileTrackRequest {
@@ -473,7 +470,7 @@ fn show_annotation_files(
             collection_name: &block_group.collection_name,
             sample_name: &block_group.sample_name,
             block_group_name: Some(&block_group.name),
-            query_window,
+            query,
             node_filter: &node_filter,
             entry: &entry,
         }) else {
