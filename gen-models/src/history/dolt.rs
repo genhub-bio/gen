@@ -783,6 +783,29 @@ pub fn is_ancestor(
     )
 }
 
+/// Returns whether the ancestor is on the descendant's first-parent chain, including equality.
+pub fn is_first_parent_ancestor(
+    conn: &GraphConnection,
+    ancestor_hash: &DoltHashId,
+    descendant_hash: &DoltHashId,
+) -> SqlResult<bool> {
+    conn.query_row(
+        "WITH RECURSIVE ancestry(commit_hash) AS ( \
+             SELECT ?2 \
+             UNION ALL \
+             SELECT parents.parent_hash \
+             FROM ancestry \
+             JOIN dolt_commit_ancestors AS parents \
+               ON parents.commit_hash = ancestry.commit_hash \
+              AND parents.parent_index = 0 \
+             WHERE parents.parent_hash IS NOT NULL AND ancestry.commit_hash <> ?1 \
+         ) \
+         SELECT EXISTS(SELECT 1 FROM ancestry WHERE commit_hash = ?1)",
+        [ancestor_hash, descendant_hash],
+        |row| row.get(0),
+    )
+}
+
 pub fn merge_base(
     conn: &GraphConnection,
     source_ref: &str,
@@ -1138,9 +1161,9 @@ mod tests {
         DoltHistoryStore, active_branch, add_remote, branch_exists, branch_hash, branch_rows,
         branches_exist, checkout, commit_all, commit_exists, commit_parents, commit_staged_all,
         conflict_rows, connect_branch, create_branch, delete_branch_force, diff_row_count,
-        get_branch, hash_of, is_ancestor, is_current_branch_dirty, log_entries,
-        log_entries_for_hashes, log_entries_for_revision, merge, merge_base, remote_rows,
-        remove_remote, reset_hard, search_branch_names, set_commit_author_email,
+        get_branch, hash_of, is_ancestor, is_current_branch_dirty, is_first_parent_ancestor,
+        log_entries, log_entries_for_hashes, log_entries_for_revision, merge, merge_base,
+        remote_rows, remove_remote, reset_hard, search_branch_names, set_commit_author_email,
         set_commit_author_name, status_rows,
     };
     use crate::{
@@ -1432,6 +1455,18 @@ mod tests {
             .current_head()
             .expect("should query merged head")
             .expect("should create a merge commit");
+        assert!(
+            is_first_parent_ancestor(&conn, &merge_commit, &merge_commit)
+                .expect("should check the target commit itself")
+        );
+        assert!(
+            is_first_parent_ancestor(&conn, &main_commit, &merge_commit)
+                .expect("should check the first parent")
+        );
+        assert!(
+            !is_first_parent_ancestor(&conn, &feature_commit, &merge_commit)
+                .expect("should check the second parent")
+        );
         let entries = history_store.log(None).expect("should load merged history");
         let parent_for = |commit_hash| {
             entries

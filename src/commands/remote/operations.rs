@@ -87,8 +87,8 @@ use gen_models::{
     db::{ConfigConnection, GraphConnection},
     errors::{QueryError, RemoteError as ModelRemoteError},
     history::dolt::{
-        active_branch, add_remote, branch_hash, checkout, clone_remote, fetch, hash_of, pull, push,
-        push_force, remote_rows, set_remote_url,
+        active_branch, add_remote, branch_hash, checkout, clone_remote, fetch, hash_of,
+        is_first_parent_ancestor, pull, push, push_force, remote_rows, set_remote_url,
     },
     operations::{
         Defaults, Remote, RemoteBranch, RemoteOperationKind as StoredRemoteOperationKind,
@@ -2569,11 +2569,24 @@ pub fn execute_push(
         };
         Some((operation, renewal, destination_hash))
     };
-    let assets_transfer_checkpoint = if let Some((operation, _, _)) = push_context.as_ref() {
-        operation.assets_transfer_checkpoint
-    } else {
-        previous_hash
-    };
+    let destination_ref = push_context
+        .as_ref()
+        .map(|(_, _, destination_hash)| destination_hash.to_string());
+    let assets_transfer_checkpoint =
+        if let Some((operation, _, destination_hash)) = push_context.as_ref() {
+            // A reset can leave the saved checkpoint outside the published asset history.
+            // In that case both Gen and GenHub need to plan from the root.
+            match operation.assets_transfer_checkpoint {
+                Some(checkpoint)
+                    if is_first_parent_ancestor(&graph, &checkpoint, destination_hash)? =>
+                {
+                    Some(checkpoint)
+                }
+                _ => None,
+            }
+        } else {
+            previous_hash
+        };
     let upload_receipts_result = {
         let mut refresh_push_lease = || {
             if let Some((operation, renewal, destination_hash)) = push_context.as_mut() {
@@ -2589,7 +2602,7 @@ pub fn execute_push(
             AssetTransferRun {
                 target: AssetTransferTarget {
                     branch: &branch,
-                    history_ref: &branch,
+                    history_ref: destination_ref.as_deref().unwrap_or(&branch),
                     range: AssetTransferRange {
                         from_commit: assets_transfer_checkpoint.as_ref(),
                         previous_hash: previous_hash.as_ref(),
@@ -2859,7 +2872,7 @@ mod tests {
         collection::Collection,
         db::{ConfigConnection, GraphConnection},
         file_types::FileTypes,
-        history::dolt::{clone_remote, commit_all, remote_rows, remove_remote},
+        history::dolt::{clone_remote, commit_all, remote_rows, remove_remote, reset_hard},
         operations::{
             Defaults, FileAddition, OperationFile, Remote,
             RemoteOperationKind as StoredRemoteOperationKind, RemoteOperationRecord,
@@ -3214,6 +3227,8 @@ mod tests {
         Drop,
         Http(u16, String),
         DirectPushCapability(Uuid),
+        AssetUploads(Vec<HashId>),
+        AssetUpload,
         EmptySuccess,
     }
 
@@ -3306,6 +3321,34 @@ mod tests {
                             body.len()
                         )
                         .expect("should write direct-push capability");
+                    }
+                    MockGenHubReply::AssetUploads(mut asset_ids) => {
+                        if !request.contains("\"from_commit\":null") {
+                            asset_ids.clear();
+                        }
+                        let assets: Vec<_> = asset_ids.iter().map(|id| {
+                            json!({"id": id, "url": format!("http://{address}/upload/{id}")})
+                        }).collect();
+                        let body = json!({"assets": assets}).to_string();
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .expect("should write asset upload URLs");
+                    }
+                    MockGenHubReply::AssetUpload => {
+                        let (status, body) = if request.starts_with("PUT /upload/") {
+                            ("200 OK", "")
+                        } else {
+                            ("409 Conflict", r#"{"code":409,"message":"required asset objects are missing"}"#)
+                        };
+                        write!(
+                            stream,
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .expect("should respond to asset upload or reject premature completion");
                     }
                     MockGenHubReply::EmptySuccess => stream
                         .write_all(
@@ -6648,6 +6691,100 @@ mod tests {
             state.failed_at.is_none(),
             "retryable capability failure should keep the operation pending"
         );
+    }
+
+    #[test]
+    fn test_force_push_uploads_recommitted_assets_after_reset() {
+        let _environment_lock = ENVIRONMENT_LOCK
+            .lock()
+            .expect("should lock process environment");
+        let _api_key = EnvironmentGuard::set("GENHUB_API_KEY", "push-test-key");
+        let histories = [
+            [
+                ("first.txt", "original first"),
+                ("second.txt", "original second"),
+            ],
+            [
+                ("first.txt", "rewritten first"),
+                ("second.txt", "rewritten second"),
+            ],
+        ]
+        .map(|files| {
+            files.map(|(path, contents)| (test_asset(contents.as_bytes(), path, 1), contents))
+        });
+        let transfer_ids = [TEST_TRANSFER_ID, RETRIED_TRANSFER_ID];
+        let replies = histories
+            .iter()
+            .zip(transfer_ids)
+            .flat_map(|(assets, transfer_id)| {
+                [
+                    MockGenHubReply::DirectPushCapability(transfer_id),
+                    MockGenHubReply::AssetUploads(
+                        assets.iter().map(|(asset, _)| asset.id).collect(),
+                    ),
+                    MockGenHubReply::AssetUpload,
+                    MockGenHubReply::AssetUpload,
+                    MockGenHubReply::EmptySuccess,
+                    MockGenHubReply::Http(503, "tracking fetch unavailable".to_string()),
+                ]
+            });
+        let (remote_url, server) = serve_capability_replies(replies.collect());
+        let temp = tempdir().expect("should create force-push workspace");
+        let (workspace, config, baseline) = create_http_push_fixture(temp.path(), &remote_url);
+        let graph_path = workspace
+            .graph_db_path()
+            .expect("should resolve graph path");
+
+        for (index, (assets, transfer_id)) in histories.iter().zip(transfer_ids).enumerate() {
+            let force = index == 1;
+            let graph = get_connection(&graph_path).expect("should open push graph");
+            if force {
+                reset_hard(&graph, &baseline.to_string()).expect("should reset to baseline");
+            }
+            for (asset, contents) in assets {
+                let path = asset
+                    .logical_path
+                    .as_deref()
+                    .expect("should have an asset path");
+                fs::write(workspace.base_dir().join(path), contents)
+                    .expect("should write asset bytes");
+                AssetRef::create(&graph, asset).expect("should record asset");
+                commit_all(&graph, contents).expect("should commit asset");
+            }
+            let destination = super::hash_of(&graph, "main").expect("should resolve push tip");
+            drop(graph);
+
+            // Represent the published graph with a lease so the test can exercise GenHub's
+            // asset protocol without staging a graph in cloud storage.
+            let mut operation = seed_push_session(&config, "main", &destination, force);
+            operation
+                .set_push_destination(
+                    &config,
+                    &destination,
+                    transfer_id,
+                    Utc::now().timestamp() + 3600,
+                )
+                .expect("should record graph publication");
+            execute_push(&workspace, None, None, force)
+                .expect("should upload assets and finish push");
+            let completed = reload_push_operation(&config, operation.id);
+            assert!(completed.completed_at.is_some());
+            assert_eq!(completed.assets_transfer_checkpoint, Some(destination));
+        }
+
+        let requests = server.join().expect("should finish mock GenHub requests");
+        for (assets, requests) in histories.iter().zip(requests.chunks_exact(6)) {
+            assert!(requests[1].starts_with("POST /api/repos/alice/example/asset-transfers "));
+            assert!(requests[1].contains("\"from_commit\":null"));
+            assert!(
+                requests[4].starts_with("POST /api/repos/alice/example/asset-transfers/complete ")
+            );
+            for ((asset, contents), request) in assets.iter().zip(&requests[2..4]) {
+                assert!(request.starts_with(&format!("PUT /upload/{} ", asset.id)));
+                assert!(request.ends_with(contents));
+                assert!(requests[4].contains(&format!("\"id\":\"{}\"", asset.id)));
+            }
+        }
     }
 
     #[test]
