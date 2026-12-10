@@ -21,7 +21,7 @@ use ratatui::{
     style::{Color, Style},
     widgets::{Clear, Widget},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::views::{
@@ -140,6 +140,30 @@ pub struct GraphPage {
     /// cloning so that cell-display clones do not set them up again.
     pub annotation_groups_loaded: bool,
     pub annotation_files: Vec<FileTrack>,
+    /// Set once the first draw has loaded every annotation file, so listing the files before
+    /// that draw does not keep them from being shown, and a repository without files is not
+    /// queried again on every draw.
+    annotation_files_initialized: bool,
+}
+
+/// Which kind of annotation track a [`TrackSummary`] is: a group stored in the graph database
+/// or an annotation file recorded in the repository.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TrackKind {
+    Group,
+    File,
+}
+
+/// An annotation track a viewer can switch on or off, as a page lists it. `id` names it for
+/// [`GraphPage::set_track_enabled`]; unlike `name` it is unique across groups and files.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackSummary {
+    pub kind: TrackKind,
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
 }
 
 #[derive(Clone)]
@@ -217,6 +241,7 @@ impl GraphPage {
             controller,
             annotation_groups_loaded: false,
             annotation_files: Vec::new(),
+            annotation_files_initialized: false,
         })
     }
 
@@ -232,7 +257,8 @@ impl GraphPage {
         // Annotation files are read for the nodes already loaded, so the first load has to
         // follow a first draw; a file loaded against an empty graph would find nothing.
         let mut redraw = false;
-        if self.annotation_files.is_empty() {
+        if !self.annotation_files_initialized {
+            self.annotation_files_initialized = true;
             let mut database = self.controller.database_mut().clone();
             if let Ok(conn) = database.connection() {
                 self.show_all_annotation_files(&conn);
@@ -590,6 +616,89 @@ impl GraphPage {
             .retain(|overlay| !matches!(&overlay.source, OverlaySource::Track(key) if key == name));
     }
 
+    /// Every annotation group and annotation file this page can show, with whether each is
+    /// switched on. A file counts as on once it has been loaded and not hidden since.
+    pub fn track_summaries(&mut self) -> Result<Vec<TrackSummary>, GraphSessionError> {
+        let mut database = self.controller.database_mut().clone();
+        let conn = database.connection().map_err(operation_error)?;
+        self.sync_annotation_files(&conn);
+        let groups = self
+            .controller
+            .annotation_group_entries()
+            .iter()
+            .map(|entry| TrackSummary {
+                kind: TrackKind::Group,
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                enabled: self.controller.annotation_group_enabled(&entry.id),
+            });
+        let files = self.annotation_files.iter().map(|file| TrackSummary {
+            kind: TrackKind::File,
+            id: file.entry.file_addition.id.to_string(),
+            name: file.entry.display_name.clone(),
+            enabled: file.shown,
+        });
+        Ok(groups.chain(files).collect())
+    }
+
+    /// Switch the track `id` of `kind` on or off. A group's overlays come and go with the
+    /// controller's next sync; a file is read for the viewport now when switched on.
+    pub fn set_track_enabled(
+        &mut self,
+        kind: TrackKind,
+        id: &str,
+        enabled: bool,
+    ) -> Result<(), GraphSessionError> {
+        match kind {
+            TrackKind::Group => {
+                let known = self
+                    .controller
+                    .annotation_group_entries()
+                    .iter()
+                    .any(|entry| entry.id == id);
+                if !known {
+                    return Err(GraphSessionError::operation(
+                        "That annotation group is not on this page",
+                    ));
+                }
+                self.controller.set_annotation_group_enabled(id, enabled);
+                Ok(())
+            }
+            TrackKind::File => self.set_annotation_file_enabled(id, enabled),
+        }
+    }
+
+    fn set_annotation_file_enabled(
+        &mut self,
+        id: &str,
+        enabled: bool,
+    ) -> Result<(), GraphSessionError> {
+        let mut database = self.controller.database_mut().clone();
+        let conn = database.connection().map_err(operation_error)?;
+        self.sync_annotation_files(&conn);
+        let index = self
+            .annotation_files
+            .iter()
+            .position(|file| file.entry.file_addition.id.to_string() == id)
+            .ok_or_else(|| GraphSessionError::operation("That annotation file is not recorded"))?;
+        if enabled {
+            let window = self.annotation_query_window();
+            if !self.load_annotation_file(&conn, index, window) {
+                return Err(GraphSessionError::operation(
+                    "Could not read that annotation file",
+                ));
+            }
+            return Ok(());
+        }
+        let file = &mut self.annotation_files[index];
+        file.shown = false;
+        let name = file.entry.display_name.clone();
+        self.controller.overlays_mut().retain(
+            |overlay| !matches!(&overlay.source, OverlaySource::Track(key) if *key == name),
+        );
+        Ok(())
+    }
+
     /// Clear all annotations from the graph, hiding every annotation group.
     pub fn clear_all_annotations(&mut self) {
         for file in &mut self.annotation_files {
@@ -676,9 +785,9 @@ impl GraphPage {
         };
         let node_filter = self.controller.loaded_node_ids();
         let entry = self.annotation_files[index].entry.clone();
-        let Ok(workspace) = workspace_for_connection(conn) else {
-            return false;
-        };
+        // The database's own workspace carries how its assets are read; one rebuilt from the
+        // connection's path would lose the browser's cloud reader.
+        let workspace = self.controller.database_mut().workspace().clone();
         let loaded = load_annotation_file_track(&AnnotationFileTrackRequest {
             conn,
             history_ref: None,
@@ -1036,9 +1145,21 @@ impl PageRef {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::HashMap,
+        io::{self, Cursor},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    use gen_core::{AssetReadRequest, AssetReadSeek, AssetReaderSource, HashId, Workspace};
+    use gen_models::annotations::{AnnotationFileChecksumOverrides, add_annotation_file};
+
     use super::{
-        GraphPage, GraphSession, GraphSessionError, MAX_SCALE, PlotOptions, validated_png_scale,
-        workspace_for_connection,
+        GraphPage, GraphSession, GraphSessionError, MAX_SCALE, OverlaySource, PlotOptions,
+        TrackKind, load_annotation_file_entries, validated_png_scale, workspace_for_connection,
     };
     use crate::{
         test_helpers::{setup_block_group, setup_gen_on_disk},
@@ -1130,5 +1251,170 @@ mod tests {
 
         assert!(width > 0 && height > 0);
         assert!(GraphSession::png_background_color().starts_with('#'));
+    }
+
+    #[test]
+    fn test_annotation_file_tracks_list_and_switch_off_and_on() {
+        let (context, mut session) = session_with_one_page();
+        let directory = tempfile::tempdir().expect("should create the annotation directory");
+        let bed_path = directory.path().join("features.bed");
+        std::fs::write(&bed_path, "chr1\t4\t10\tfeature\t0\t+\n")
+            .expect("should write the BED file");
+        add_annotation_file(
+            &context,
+            bed_path.to_str().expect("should encode the BED path"),
+            Some("bed"),
+            None,
+            Some("features.bed"),
+            None,
+            AnnotationFileChecksumOverrides::default(),
+        )
+        .expect("should record the annotation file");
+        // The first draw loads every file, as it does for a freshly opened viewer.
+        session
+            .render_png((60, 12), false, 1)
+            .expect("should render the first frame");
+
+        let page = session.active().expect("should have an active page");
+        let tracks = page.track_summaries().expect("should list the tracks");
+        let file = tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::File)
+            .expect("should list the annotation file");
+        assert_eq!(file.name, "features.bed");
+        assert!(file.enabled);
+        let id = file.id.clone();
+
+        page.set_track_enabled(TrackKind::File, &id, false)
+            .expect("should switch the file off");
+        let shown = |page: &mut GraphPage| {
+            page.track_summaries()
+                .expect("should list the tracks")
+                .iter()
+                .any(|track| track.id == id && track.enabled)
+        };
+        assert!(!shown(page));
+        assert!(
+            page.controller
+                .overlays_mut()
+                .iter()
+                .all(|overlay| !matches!(&overlay.source, OverlaySource::Track(name) if name == "features.bed"))
+        );
+
+        page.set_track_enabled(TrackKind::File, &id, true)
+            .expect("should switch the file back on");
+        assert!(shown(page));
+    }
+
+    /// Serves archived assets by id, standing in for the browser's range reader.
+    struct FakeAssetSource {
+        assets: HashMap<HashId, Vec<u8>>,
+        opened: AtomicUsize,
+    }
+
+    impl AssetReaderSource for FakeAssetSource {
+        fn set_ref(&self, _branch: &str, _snapshot_hash: &str) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn close(&self) {}
+
+        fn open(&self, request: &AssetReadRequest<'_>) -> io::Result<Box<dyn AssetReadSeek>> {
+            self.opened.fetch_add(1, Ordering::SeqCst);
+            self.assets
+                .get(&request.id)
+                .map(|bytes| Box::new(Cursor::new(bytes.clone())) as Box<dyn AssetReadSeek>)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "asset is not archived"))
+        }
+    }
+
+    fn file_track_enabled(page: &mut GraphPage) -> bool {
+        page.track_summaries()
+            .expect("should list the tracks")
+            .iter()
+            .any(|track| track.kind == TrackKind::File && track.enabled)
+    }
+
+    #[test]
+    fn test_annotation_files_load_through_the_asset_reader_source() {
+        let context = setup_gen_on_disk();
+        let conn = context.graph().conn();
+        let (block_group_id, _) = setup_block_group(conn);
+        let directory = tempfile::tempdir().expect("should create the annotation directory");
+        let bed_path = directory.path().join("features.bed");
+        std::fs::write(&bed_path, "chr1\t4\t10\tfeature\t0\t+\n")
+            .expect("should write the BED file");
+        add_annotation_file(
+            &context,
+            bed_path.to_str().expect("should encode the BED path"),
+            Some("bed"),
+            None,
+            Some("features.bed"),
+            None,
+            AnnotationFileChecksumOverrides::default(),
+        )
+        .expect("should record the annotation file");
+
+        // Archive every asset of the file, then drop the local copies: a browser graph has
+        // the records but none of the bytes.
+        let asset_dir = context.workspace().asset_dir().expect("should have assets");
+        let mut archived = HashMap::new();
+        for entry in load_annotation_file_entries(conn, None) {
+            for asset in [
+                Some(&entry.file_addition),
+                entry.index_file_addition.as_ref(),
+                entry.attribute_index_file_addition.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let path = asset_dir.join(asset.hashed_filename().expect("should be checksummed"));
+                archived.insert(
+                    asset.id,
+                    std::fs::read(&path).expect("should read the asset"),
+                );
+                std::fs::remove_file(path).expect("should remove the local copy");
+            }
+        }
+        let source = Arc::new(FakeAssetSource {
+            assets: archived,
+            opened: AtomicUsize::new(0),
+        });
+
+        let open_page = |workspace: &Workspace| {
+            let database = GraphDatabase::for_connection(conn, workspace)
+                .expect("should open the graph database");
+            let mut session = GraphSession::single(
+                GraphPage::new(
+                    "test".to_string(),
+                    database,
+                    block_group_id,
+                    PlotOptions::default(),
+                )
+                .expect("should open the block group"),
+            );
+            session
+                .render_png((60, 12), false, 1)
+                .expect("should render the first frame");
+            session
+        };
+
+        let mut without_source = open_page(context.workspace());
+        assert!(
+            !file_track_enabled(without_source.active().expect("should have a page")),
+            "a file with no local copy and no reader source cannot be shown"
+        );
+
+        let workspace = context
+            .workspace()
+            .clone()
+            .with_asset_reader_source(Arc::clone(&source) as Arc<dyn AssetReaderSource>);
+        let mut with_source = open_page(&workspace);
+        let page = with_source.active().expect("should have a page");
+        assert!(file_track_enabled(page));
+        assert!(source.opened.load(Ordering::SeqCst) > 0);
+        assert!(page.controller.overlays_mut().iter().any(
+            |overlay| matches!(&overlay.source, OverlaySource::Track(name) if name == "features.bed")
+        ));
     }
 }

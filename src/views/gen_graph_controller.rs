@@ -509,6 +509,11 @@ impl GenGraphController {
         &self.annotation_group_entries
     }
 
+    /// Whether annotation group `group_id` (an entry id) is switched on.
+    pub fn annotation_group_enabled(&self, group_id: &str) -> bool {
+        !self.disabled_annotation_groups.contains(group_id)
+    }
+
     /// Switch annotation group `group_id` (an entry id) on or off. Switching it off removes
     /// its overlays and keeps later batches from loading it; switching it on loads it for the
     /// active batch at the next sync.
