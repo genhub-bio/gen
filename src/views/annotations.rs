@@ -821,9 +821,9 @@ where
 /// Runs an indexed query against a repository-stored annotation the local store lacks, reading
 /// it through the workspace's asset reader source.
 ///
-/// The source's reader is seekable, so a browser transfers only the blocks the window needs. If
-/// that read fails, the whole file is cached from the source and queried locally, as a remote
-/// annotation is.
+/// The source's reader is seekable, so a browser transfers only the blocks the window needs.
+/// There is no whole-file fallback: the source's reader already requires range support, so a
+/// failure here would repeat when copying the file through the same reader.
 fn load_indexed_annotation_bytes_from_asset_source<I>(
     workspace: &Workspace,
     file_addition: &AnnotationAssetEntry,
@@ -832,32 +832,11 @@ fn load_indexed_annotation_bytes_from_asset_source<I>(
     window: (i64, i64),
 ) -> Result<Vec<u8>, Box<dyn Error>>
 where
-    I: csi::BinningIndex + Clone,
+    I: csi::BinningIndex,
 {
-    const UNAVAILABLE: &str = "Annotation file not found in repo or assets";
-    let cache_path = remote_annotation_cache_path(workspace, file_addition, "annotations")?;
-    if cache_path.exists() {
-        return load_coordinate_region_bytes(
-            File::open(cache_path)?,
-            index,
-            reference_name,
-            window,
-        );
-    }
-    let opened = open_from_asset_source(workspace, file_addition).ok_or(UNAVAILABLE)?;
-    let ranged_result = opened
-        .map_err(|error| Box::new(error) as Box<dyn Error>)
-        .and_then(|reader| {
-            load_coordinate_region_bytes(reader, index.clone(), reference_name, window)
-        });
-    match ranged_result {
-        Ok(bytes) => Ok(bytes),
-        Err(_) => {
-            let cache_path = cache_asset_from_source(workspace, file_addition, "annotations")?
-                .ok_or(UNAVAILABLE)?;
-            load_coordinate_region_bytes(File::open(cache_path)?, index, reference_name, window)
-        }
-    }
+    let reader = open_from_asset_source(workspace, file_addition)
+        .ok_or("Annotation file not found in repo or assets")??;
+    load_coordinate_region_bytes(reader, index, reference_name, window)
 }
 
 /// Adapts the selected annotation representation for translation and parsing.
@@ -954,21 +933,21 @@ pub fn load_annotation_file_track(
     } else {
         if file_path.is_none() {
             if LocalAssetUri::is_local_path_or_file_uri(&request.entry.file_addition.asset_uri) {
-                file_path = cache_asset_from_source(
-                    request.workspace,
-                    &request.entry.file_addition,
-                    "annotations",
-                )?;
-                if file_path.is_none() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!(
-                            "annotation asset is unavailable: {}",
-                            request.entry.file_addition.asset_uri
-                        ),
-                    )
-                    .into());
-                }
+                // Import always indexes a local annotation, and the reader source can only
+                // copy a file through bounded ranges, so an unindexed one is not read whole.
+                let reason = if request.workspace.asset_reader_source().is_some() {
+                    "it has no coordinate index to read ranges with; add the file again"
+                } else {
+                    "it is not in the local asset store"
+                };
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "annotation asset is unavailable: {} ({reason})",
+                        request.entry.file_addition.asset_uri
+                    ),
+                )
+                .into());
             } else {
                 file_path = Some(cache_remote_annotation_asset(
                     request.workspace,

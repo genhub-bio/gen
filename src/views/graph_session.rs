@@ -1146,7 +1146,7 @@ impl PageRef {
 #[cfg(test)]
 mod tests {
     use std::{
-        collections::HashMap,
+        collections::{HashMap, HashSet},
         io::{self, Cursor},
         sync::{
             Arc,
@@ -1163,7 +1163,10 @@ mod tests {
     };
     use crate::{
         test_helpers::{setup_block_group, setup_gen_on_disk},
-        views::graph_database::GraphDatabase,
+        views::{
+            annotations::{AnnotationFileTrackRequest, load_annotation_file_track},
+            graph_database::GraphDatabase,
+        },
     };
 
     fn session_with_one_page() -> (crate::test_helpers::TestContext, GraphSession) {
@@ -1416,5 +1419,26 @@ mod tests {
         assert!(page.controller.overlays_mut().iter().any(
             |overlay| matches!(&overlay.source, OverlaySource::Track(name) if name == "features.bed")
         ));
+        // An unindexed record is refused rather than copied whole through bounded ranges.
+        let mut unindexed = load_annotation_file_entries(conn, None)
+            .into_iter()
+            .next()
+            .expect("should have the recorded annotation file");
+        unindexed.index_file_addition = None;
+        let error = match load_annotation_file_track(&AnnotationFileTrackRequest {
+            conn,
+            history_ref: None,
+            workspace: &workspace,
+            collection_name: "test",
+            sample_name: "test",
+            block_group_name: Some("chr1"),
+            query_window: Some((0, 40)),
+            node_filter: &HashSet::new(),
+            entry: &unindexed,
+        }) {
+            Ok(_) => panic!("an unindexed annotation should not load through the source"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("no coordinate index"), "{error}");
     }
 }
