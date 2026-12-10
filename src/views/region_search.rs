@@ -26,11 +26,9 @@ use gen_models::{
     file_types::FileTypes,
     interval_tree::IntervalTreeSource as _,
     reference_alias::ReferenceAlias,
-    region::{GenRegionError, ResolvedGenRegion, ResolvedRegionKind},
+    region::ResolvedGenRegion,
 };
-use gen_tui::{LineStyle, highlight_style::PathStyle};
 use intervaltree::IntervalTree;
-use ratatui::style::Color;
 
 #[cfg(test)]
 use crate::test_helpers::TestContext;
@@ -38,11 +36,10 @@ use crate::test_helpers::TestContext;
 use crate::views::graph_database::GraphDatabase;
 use crate::views::{
     annotation_files::{AnnotationAssetEntry, AnnotationFileEntry},
-    annotation_track::{AnnotationSpan, annotation_span_from_resolved_region},
     annotations::resolve_annotation_search_paths,
     gen_graph_controller::GenGraphController,
-    graph_overlay::{GraphOverlay, OverlayContent, OverlaySource},
     helpers::open_worker_connection,
+    region_match::{activate_region, resolve_model_matches, translate_user_region},
 };
 #[cfg(test)]
 use crate::{imports::fasta::import_fasta, test_helpers::setup_gen_on_disk};
@@ -285,30 +282,6 @@ impl RegionSearchWorker {
     }
 }
 
-fn resolved_match_label(query: &str, kind: ResolvedRegionKind) -> String {
-    let source = match kind {
-        ResolvedRegionKind::Path => "path",
-        ResolvedRegionKind::Annotation => "model annotation",
-        ResolvedRegionKind::Accession => "accession",
-        ResolvedRegionKind::BlockGroup => "block group",
-    };
-    format!("{query} ({source})")
-}
-
-fn translate_user_region(region: &Region) -> Region {
-    Region {
-        name: region.name.clone(),
-        start: region.start.map(|coordinate| {
-            if coordinate > 0 {
-                coordinate - 1
-            } else {
-                coordinate
-            }
-        }),
-        end: region.end,
-    }
-}
-
 pub(super) fn resolve_region_search_matches(
     request: &RegionSearchRequest<'_>,
     query: &str,
@@ -366,26 +339,20 @@ pub(super) fn resolve_region_search_matches(
     } else {
         literal_file_records
     };
-    let resolved_regions = match gen_models::region::resolve_all(
-        &region,
+    let mut matches = resolve_model_matches(
         request.conn,
         request.collection_name,
         request.sample_name,
-    ) {
-        Ok(resolved_regions) => resolved_regions,
-        Err(GenRegionError::NotFound(_)) => Vec::new(),
-        Err(error) => {
-            file_search_errors.push(error.to_string());
-            Vec::new()
-        }
-    };
-    let mut matches = resolved_regions
-        .into_iter()
-        .map(|region| RegionSearchMatch {
-            label: resolved_match_label(query, region.kind),
-            target: RegionSearchTarget::Resolved(Box::new(region)),
-        })
-        .collect::<Vec<_>>();
+        &region,
+        query,
+        &mut file_search_errors,
+    )
+    .into_iter()
+    .map(|model_match| RegionSearchMatch {
+        label: model_match.label,
+        target: RegionSearchTarget::Resolved(Box::new(model_match.region)),
+    })
+    .collect::<Vec<_>>();
 
     for file_records in file_records {
         matches.push(RegionSearchMatch {
@@ -773,66 +740,6 @@ impl RegionSearchMatch {
     }
 }
 
-pub(super) fn replace_search_overlay(overlays: &mut Vec<GraphOverlay>, span: AnnotationSpan) {
-    remove_search_overlay(overlays);
-    overlays.push(GraphOverlay {
-        content: OverlayContent::Span(span),
-        source: OverlaySource::Search,
-        style: PathStyle::new(Color::LightYellow)
-            .with_line_style(LineStyle::Bold)
-            .with_merge_glyphs(true),
-    });
-}
-
-pub(super) fn remove_search_overlay(overlays: &mut Vec<GraphOverlay>) {
-    overlays.retain(|overlay| !matches!(&overlay.source, OverlaySource::Search));
-}
-
-/// A zero-width region has no span to take a midpoint of, so it resolves to the backing-node
-/// coordinate where the region would sit.
-fn fallback_position_for_empty_span(
-    region: &ResolvedGenRegion,
-    conn: &GraphConnection,
-    workspace: &Workspace,
-) -> Result<(HashId, i64), String> {
-    let midpoint = region
-        .start
-        .saturating_add(region.end.saturating_sub(region.start) / 2);
-    let offset = midpoint.saturating_sub(region.start);
-    let positioned = region
-        .find_graph_positions(conn, workspace, offset, 0)
-        .map_err(|error| format!("failed to locate region on graph: {error}"))?;
-    let position = positioned
-        .start_anchors
-        .and_then(|positions| positions.into_iter().next())
-        .ok_or_else(|| "region did not map to a graph position".to_string())?;
-    Ok((position.graph_node.node_id, position.coordinate()))
-}
-
-/// The base halfway through the span in reading order, as a backing-node coordinate. A reverse
-/// segment counts down from its end, matching `GraphLocus::midpoint`.
-fn span_midpoint(span: &AnnotationSpan) -> Option<(HashId, i64)> {
-    let length: i64 = span
-        .segments
-        .iter()
-        .map(|segment| segment.range.end - segment.range.start)
-        .sum();
-    let mut offset = length / 2;
-    for segment in &span.segments {
-        let width = segment.range.end - segment.range.start;
-        if offset < width {
-            let coordinate = if segment.strand == Strand::Reverse {
-                segment.range.end - 1 - offset
-            } else {
-                segment.range.start + offset
-            };
-            return Some((segment.node_id, coordinate));
-        }
-        offset -= width;
-    }
-    None
-}
-
 /// Move the viewer to a search match and highlight it. The target is a backing-node coordinate,
 /// so the controller locates it itself and a match in a batch the crawl has not reached opens
 /// that batch. The zoom level is left as the user set it.
@@ -842,18 +749,7 @@ pub(super) fn activate_search_match(
     conn: &GraphConnection,
     workspace: &Workspace,
 ) -> Result<(), String> {
-    let region = search_match.resolved_region()?;
-    let span = annotation_span_from_resolved_region(conn, workspace, region)?;
-    let (node_id, coordinate) = if span.segments.is_empty() {
-        fallback_position_for_empty_span(region, conn, workspace)?
-    } else {
-        span_midpoint(&span).ok_or_else(|| "region did not map to a graph position".to_string())?
-    };
-    controller
-        .go_to_coordinate(node_id, coordinate, true)
-        .map_err(|error| format!("region did not map to a graph position: {error}"))?;
-    replace_search_overlay(controller.overlays_mut(), span);
-    Ok(())
+    activate_region(controller, search_match.resolved_region()?, conn, workspace)
 }
 
 #[cfg(test)]
@@ -953,26 +849,20 @@ pub(super) fn search_request_fixture() -> RegionSearchFixture {
 mod tests {
     use std::{collections::HashSet, fs, path::PathBuf};
 
-    use gen_annotations::projection::AnnotationSegment;
-    use gen_core::{HashId, Strand, range::Range, region::Region};
+    use gen_core::{HashId, Strand};
     use gen_models::annotations::AnnotationFileChecksumOverrides;
-    use gen_tui::{highlight_style::PathStyle, layout::VisualDetail};
-    use ratatui::{
-        buffer::Buffer,
-        layout::Rect,
-        style::{Color, Style},
-    };
+    use gen_tui::layout::VisualDetail;
+    use ratatui::{buffer::Buffer, layout::Rect, style::Style};
     use tempfile::tempdir;
 
     use super::{
         RegionSearchFixture, RegionSearchMatch, activate_search_match, query_annotation_file,
-        remove_search_overlay, resolve_region_search_matches, resolve_selected_search_match,
-        search_request_fixture, span_midpoint, translate_user_region,
+        resolve_region_search_matches, resolve_selected_search_match, search_request_fixture,
     };
     use crate::views::{
         annotation_track::{AnnotationSpan, annotation_span_from_resolved_region},
         gen_graph_controller::GenGraphController,
-        graph_overlay::{GraphOverlay, OverlayContent, OverlaySource, PathMembership},
+        graph_overlay::{OverlayContent, OverlaySource},
     };
 
     fn match_for_query(fixture: &RegionSearchFixture, query: &str) -> RegionSearchMatch {
@@ -1233,76 +1123,6 @@ mod tests {
             &negative_view_state.overlays()[0].content,
             OverlayContent::Span(span) if span.segments.is_empty()
         ));
-    }
-
-    #[test]
-    fn test_user_region_coordinates_translate_to_zero_based_half_open() {
-        assert_eq!(
-            translate_user_region(&Region::parse("foo:5-10").expect("should parse range")),
-            Region {
-                name: "foo".to_string(),
-                start: Some(4),
-                end: Some(10),
-            }
-        );
-        assert_eq!(
-            translate_user_region(&Region::parse("foo:5-5").expect("should parse single base")),
-            Region {
-                name: "foo".to_string(),
-                start: Some(4),
-                end: Some(5),
-            }
-        );
-        assert_eq!(
-            translate_user_region(&Region::parse("foo:5").expect("should parse point")),
-            Region {
-                name: "foo".to_string(),
-                start: Some(4),
-                end: Some(5),
-            }
-        );
-        assert_eq!(
-            translate_user_region(&Region::parse("foo:5..").expect("should parse open range")),
-            Region {
-                name: "foo".to_string(),
-                start: Some(4),
-                end: None,
-            }
-        );
-        assert_eq!(
-            translate_user_region(&Region::parse("foo").expect("should parse name")),
-            Region {
-                name: "foo".to_string(),
-                start: None,
-                end: None,
-            }
-        );
-        assert_eq!(
-            translate_user_region(&Region::parse("foo:0").expect("should parse zero")),
-            Region {
-                name: "foo".to_string(),
-                start: Some(0),
-                end: Some(0),
-            }
-        );
-        assert_eq!(
-            translate_user_region(&Region::parse("foo:0-5").expect("should parse mixed range")),
-            Region {
-                name: "foo".to_string(),
-                start: Some(0),
-                end: Some(5),
-            }
-        );
-        assert_eq!(
-            translate_user_region(
-                &Region::parse("foo:-5--1").expect("should parse negative range")
-            ),
-            Region {
-                name: "foo".to_string(),
-                start: Some(-5),
-                end: Some(-1),
-            }
-        );
     }
 
     #[test]
@@ -1788,108 +1608,5 @@ mod tests {
             (span.segments[0].range.start, span.segments[0].range.end),
             (4, 20)
         );
-    }
-
-    #[test]
-    fn test_remove_search_overlay_preserves_path_and_track_overlays() {
-        let span = AnnotationSpan {
-            id: gen_core::HashId::convert_str("overlay-span"),
-            name: "overlay".to_string(),
-            segments: vec![],
-        };
-        let mut overlays = vec![
-            GraphOverlay {
-                content: OverlayContent::Span(span.clone()),
-                source: OverlaySource::Track("gff".to_string()),
-                style: PathStyle::new(Color::Cyan),
-            },
-            GraphOverlay {
-                content: OverlayContent::Path(PathMembership::default()),
-                source: OverlaySource::Path,
-                style: PathStyle::new(Color::Blue),
-            },
-            GraphOverlay {
-                content: OverlayContent::Span(span),
-                source: OverlaySource::Adhoc,
-                style: PathStyle::new(Color::Yellow),
-            },
-            GraphOverlay {
-                content: OverlayContent::Span(AnnotationSpan {
-                    id: gen_core::HashId::convert_str("search-span"),
-                    name: "search".to_string(),
-                    segments: vec![],
-                }),
-                source: OverlaySource::Search,
-                style: PathStyle::new(Color::LightYellow),
-            },
-        ];
-
-        remove_search_overlay(&mut overlays);
-
-        assert_eq!(overlays.len(), 3);
-        assert!(
-            overlays
-                .iter()
-                .any(|overlay| matches!(overlay.source, OverlaySource::Track(_)))
-        );
-        assert!(
-            overlays
-                .iter()
-                .any(|overlay| matches!(overlay.source, OverlaySource::Path))
-        );
-        assert!(
-            overlays
-                .iter()
-                .any(|overlay| matches!(overlay.source, OverlaySource::Adhoc))
-        );
-        assert!(
-            !overlays
-                .iter()
-                .any(|overlay| matches!(overlay.source, OverlaySource::Search))
-        );
-    }
-
-    fn span_of(segments: Vec<(&str, i64, i64, Strand)>) -> AnnotationSpan {
-        AnnotationSpan {
-            id: HashId::convert_str("span"),
-            name: String::new(),
-            segments: segments
-                .into_iter()
-                .map(|(label, start, end, strand)| AnnotationSegment {
-                    node_id: HashId::convert_str(label),
-                    range: Range { start, end },
-                    strand,
-                })
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn test_span_midpoint_counts_down_from_the_end_of_a_reverse_segment() {
-        let forward = span_of(vec![("a", 4, 10, Strand::Forward)]);
-        let reverse = span_of(vec![("a", 4, 10, Strand::Reverse)]);
-        let odd_reverse = span_of(vec![("a", 4, 9, Strand::Reverse)]);
-
-        assert_eq!(span_midpoint(&forward), Some((HashId::convert_str("a"), 7)));
-        assert_eq!(span_midpoint(&reverse), Some((HashId::convert_str("a"), 6)));
-        assert_eq!(
-            span_midpoint(&odd_reverse),
-            Some((HashId::convert_str("a"), 6))
-        );
-    }
-
-    #[test]
-    fn test_span_midpoint_walks_segments_in_reading_order() {
-        let span = span_of(vec![
-            ("a", 0, 3, Strand::Forward),
-            ("b", 10, 15, Strand::Forward),
-        ]);
-
-        assert_eq!(span_midpoint(&span), Some((HashId::convert_str("b"), 11)));
-    }
-
-    #[test]
-    fn test_span_midpoint_is_none_for_an_empty_span() {
-        assert_eq!(span_midpoint(&span_of(Vec::new())), None);
     }
 }

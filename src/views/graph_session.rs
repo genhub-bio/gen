@@ -36,6 +36,7 @@ use crate::views::{
     },
     path_scale::ScalePlacement,
     png_export::{MAX_SCALE, write_cropped_png, write_uncropped_png},
+    region_match::{ModelRegionMatch, activate_region, resolve_model_region_matches},
 };
 
 /// Why a session operation failed, split the way bindings report it: a bad argument is a
@@ -325,6 +326,53 @@ pub fn annotation_style(color: Color) -> PathStyle {
 }
 
 impl GraphPage {
+    /// Match `query` against the model regions of this page's sample, the browser's region
+    /// search. Matches on other block groups of the sample are kept so the caller can say where
+    /// they are, but only matches on this page can be activated.
+    pub fn search_regions(
+        &mut self,
+        query: &str,
+    ) -> Result<Vec<ModelRegionMatch>, GraphSessionError> {
+        let block_group = self
+            .controller
+            .block_group()
+            .ok_or_else(|| GraphSessionError::operation("No block group is open"))?;
+        let collection_name = block_group.collection_name.clone();
+        let sample_name = block_group.sample_name.clone();
+        let conn = self
+            .controller
+            .database_mut()
+            .connection()
+            .map_err(operation_error)?;
+        resolve_model_region_matches(&conn, &collection_name, &sample_name, query)
+            .map_err(GraphSessionError::operation)
+    }
+
+    /// Centre the view on `search_match` and highlight it, replacing any earlier search
+    /// highlight. The zoom level stays as the reader set it.
+    pub fn activate_region_match(
+        &mut self,
+        search_match: &ModelRegionMatch,
+    ) -> Result<(), GraphSessionError> {
+        let block_group = &search_match.region.block_group;
+        if self.block_group_id() != Some(block_group.id) {
+            return Err(GraphSessionError::operation(format!(
+                "That match is on {}; open that page to show it",
+                block_group.name
+            )));
+        }
+        let mut database = self.controller.database_mut().clone();
+        let workspace = database.workspace().clone();
+        let conn = database.connection().map_err(operation_error)?;
+        activate_region(
+            &mut self.controller,
+            &search_match.region,
+            &conn,
+            &workspace,
+        )
+        .map_err(GraphSessionError::operation)
+    }
+
     /// Whether Python has already set up this page's annotation groups.
     ///
     /// Returns ``true`` after either [`Self::trigger_auto_load`] or

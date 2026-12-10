@@ -52,10 +52,10 @@ use crate::{
         input_coalescing::coalesce_movement_events,
         junction_projection::ProjectedGraph,
         panels::{render_status_bar, render_with_optional_clear},
+        region_match::remove_search_overlay,
         region_search::{
             RegionSearchContext, RegionSearchMatch, RegionSearchTask, RegionSearchWorker,
             RegionSearchWorkerPoll, RegionSearchWorkerResult, activate_search_match,
-            remove_search_overlay,
         },
         tui_runtime::{TuiSession, poll_immediate_event, wait_for_event},
     },
