@@ -17,9 +17,9 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use r#gen::views::{
+    annotation_search::RegionSearchMatch,
     graph_database::GraphDatabase,
     graph_session::{GraphPage, GraphSession, PageRef, PlotOptions, TrackKind},
-    region_match::ModelRegionMatch,
 };
 #[cfg(target_os = "emscripten")]
 use gen_core::config::Workspace;
@@ -161,7 +161,7 @@ pub(crate) struct ViewerRegistry {
 /// only be shown on the block group it lies on.
 struct ViewerSearch {
     page_index: usize,
-    matches: Vec<ModelRegionMatch>,
+    matches: Vec<RegionSearchMatch>,
 }
 
 thread_local! {
@@ -312,6 +312,7 @@ impl ViewerRegistry {
         let page_index = session.page_index();
         let page = session.active().map_err(|error| error.to_string())?;
         let open_block_group = page.block_group_id();
+        let open_name = page.name.clone();
         let matches = page
             .search_regions(query.trim())
             .map_err(|error| error.to_string())?;
@@ -319,12 +320,13 @@ impl ViewerRegistry {
             .iter()
             .enumerate()
             .map(|(index, search_match)| {
-                let block_group = &search_match.region.block_group;
+                let block_group = search_match.block_group();
                 json!({
                     "index": index,
                     "label": search_match.label,
-                    "blockGroup": block_group.name,
-                    "onThisPage": Some(block_group.id) == open_block_group,
+                    "blockGroup": block_group.map_or(&open_name, |block_group| &block_group.name),
+                    "onThisPage": block_group
+                        .is_none_or(|block_group| Some(block_group.id) == open_block_group),
                 })
             })
             .collect::<Vec<_>>();

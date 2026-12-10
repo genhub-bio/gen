@@ -1370,7 +1370,11 @@ class SequenceGraph:
         Pass it to editing methods, `graph.subgraph()`, `repo.stitch()` or a widget's `go_to()`. Raises
         `ValueError` if the span is empty, outside the path, or maps to more than one route.
         """
-    def region(self, region: builtins.str) -> Locus:
+    def region(
+        self,
+        region: builtins.str,
+        annotation_files: typing.Optional[typing.Sequence[builtins.str]] = None,
+    ) -> Locus:
         r"""
         Resolve a region string (e.g. ``"chr1:100-110"``) to a ``Locus`` in this sequence graph.
 
@@ -1378,6 +1382,16 @@ class SequenceGraph:
         performs no edit — it only looks up the coordinates, for inspection (``.sequence``) or as
         an argument to a widget's ``go_to()``. Raises ``ValueError`` if the region cannot be
         resolved in this sequence graph.
+
+        Names are looked up in the database. To also find a name from an imported GFF3 or BED
+        file, list the file in ``annotation_files``, by the name it was imported under::
+
+            locus = graph.region("thrA", annotation_files=["genes"])
+            graph.replace(locus, "ACGT")
+
+        A file says which sequence its coordinates are on but not which sample, so listing it
+        asserts that it fits this sequence graph. The name must match exactly, and coordinates
+        after it (``"thrA:0-10"``) count from the start of the annotation.
         """
     def all_sequences(self) -> builtins.list[Sequence]:
         r"""

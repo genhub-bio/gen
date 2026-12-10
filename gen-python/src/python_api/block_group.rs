@@ -430,7 +430,7 @@ impl PySequenceGraph {
                 "locus needs 0 <= start < end, got start={start}, end={end}"
             )));
         }
-        self.region(&format!("{}:{start}-{end}", self.name))
+        self.region(&format!("{}:{start}-{end}", self.name), None)
     }
 
     /// Resolve a region string (e.g. ``"chr1:100-110"``) to a ``Locus`` in this sequence graph.
@@ -439,19 +439,31 @@ impl PySequenceGraph {
     /// performs no edit — it only looks up the coordinates, for inspection (``.sequence``) or as
     /// an argument to a widget's ``go_to()``. Raises ``ValueError`` if the region cannot be
     /// resolved in this sequence graph.
-    pub fn region(&self, region: &str) -> PyResult<PyGraphLocus> {
+    ///
+    /// Names are looked up in the database. To also find a name from an imported GFF3 or BED
+    /// file, list the file in ``annotation_files``, by the name it was imported under::
+    ///
+    ///     locus = graph.region("thrA", annotation_files=["genes"])
+    ///     graph.replace(locus, "ACGT")
+    ///
+    /// A file says which sequence its coordinates are on but not which sample, so listing it
+    /// asserts that it fits this sequence graph. The name must match exactly, and coordinates
+    /// after it (``"thrA:0-10"``) count from the start of the annotation.
+    #[pyo3(signature = (region, annotation_files=None))]
+    pub fn region(
+        &self,
+        region: &str,
+        annotation_files: Option<Vec<String>>,
+    ) -> PyResult<PyGraphLocus> {
         let context = self.require_context("region()")?;
-        let target = locus_from_region(context, region, &self.collection_name, &self.sample_name)?;
-        if let Some(block_group_id) = target.block_group_id
-            && block_group_id != self.id
-        {
-            return Err(PyValueError::new_err(format!(
-                "region resolves outside sequence graph '{}'",
-                self.name
-            )));
-        }
+        let locus = locus_from_region(
+            context,
+            region,
+            &self.id,
+            &annotation_files.unwrap_or_default(),
+        )?;
         Ok(
-            PyGraphLocus::with_context(target.locus, Some(context.clone()))
+            PyGraphLocus::with_context(locus, Some(context.clone()))
                 .attached_to(Some(self.clone())),
         )
     }
