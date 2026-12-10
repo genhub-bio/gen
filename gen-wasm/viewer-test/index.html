@@ -32,7 +32,6 @@ const draw = async () => {
   document.getElementById("frame").src = URL.createObjectURL(new Blob([png], { type: "image/png" }));
   return png.length;
 };
-// One checkbox per annotation group and file of the open page; toggling redraws.
 const listTracks = async () => {
   const { tracks } = await call("listViewerTracks", viewerId);
   document.getElementById("tracks").replaceChildren(...tracks.map((track) => {
@@ -64,7 +63,6 @@ window.run = async (open) => {
   await listTracks();
   return { opened, bytes };
 };
-// Search, then show the match at `index` (the first by default) and redraw.
 window.search = async (query, index = 0) => {
   const { matches } = await call("searchViewer", viewerId, query);
   const list = document.getElementById("matches");

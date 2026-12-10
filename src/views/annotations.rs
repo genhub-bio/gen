@@ -541,13 +541,15 @@ fn cache_from_reader<R: Read + 'static>(
         .into());
     }
 
-    match cache_file.persist_noclobber(cache_path) {
-        Ok(_) => Ok(cache_path.to_path_buf()),
-        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-            Ok(cache_path.to_path_buf())
-        }
-        Err(error) => Err(error.error.into()),
+    // Emscripten's in-memory filesystem has no hard links, so the file is renamed into place.
+    // The content is checksum-verified, so a concurrent writer of the same path stores
+    // identical bytes.
+    if !cache_path.exists() {
+        cache_file
+            .persist(cache_path)
+            .map_err(|error| error.error)?;
     }
+    Ok(cache_path.to_path_buf())
 }
 
 /// Opens an archived asset through the workspace's asset reader source, the way a browser
@@ -572,7 +574,7 @@ fn open_from_asset_source(
 }
 
 /// Materializes a repository-stored asset that is missing locally from the asset reader
-/// source, for an index or an unindexed annotation that has to be read whole. `None` when the
+/// source, for files that must be read whole, such as a coordinate index. `None` when the
 /// workspace has no source.
 fn cache_asset_from_source(
     workspace: &Workspace,
@@ -715,8 +717,16 @@ where
     R: Read + Seek,
     I: csi::BinningIndex,
 {
+    // A window widened around a whole chromosome can run past what the index can address, and
+    // the index rejects such a query rather than returning what it does cover.
+    let maximum = 1i64
+        .checked_shl(u32::from(index.min_shift()) + 3 * u32::from(index.depth()))
+        .unwrap_or(i64::MAX);
     let start = (window.0 + 1).max(1);
-    let end = window.1.max(start);
+    if start > maximum {
+        return Ok(Vec::new());
+    }
+    let end = window.1.max(start).min(maximum - 1);
     let region = format!("{reference_name}:{start}-{end}").parse::<Region>()?;
 
     let mut reader = csi::io::IndexedReader::new(reader, index);
@@ -821,9 +831,8 @@ where
 /// Runs an indexed query against a repository-stored annotation the local store lacks, reading
 /// it through the workspace's asset reader source.
 ///
-/// The source's reader is seekable, so a browser transfers only the blocks the window needs.
-/// There is no whole-file fallback: the source's reader already requires range support, so a
-/// failure here would repeat when copying the file through the same reader.
+/// The source's reader is seekable and requires range support, so a browser transfers only
+/// the blocks the window needs.
 fn load_indexed_annotation_bytes_from_asset_source<I>(
     workspace: &Workspace,
     file_addition: &AnnotationAssetEntry,
@@ -933,8 +942,8 @@ pub fn load_annotation_file_track(
     } else {
         if file_path.is_none() {
             if LocalAssetUri::is_local_path_or_file_uri(&request.entry.file_addition.asset_uri) {
-                // Import always indexes a local annotation, and the reader source can only
-                // copy a file through bounded ranges, so an unindexed one is not read whole.
+                // Import indexes every local annotation and the reader source serves bounded
+                // ranges, so a record without an index has nothing to read it with.
                 let reason = if request.workspace.asset_reader_source().is_some() {
                     "it has no coordinate index to read ranges with; add the file again"
                 } else {
@@ -2198,6 +2207,34 @@ mod tests {
                 .iter()
                 .any(|annotation| annotation.name == "gene-a0001"),
             "retained annotation should contain gene-a0001"
+        );
+    }
+
+    #[test]
+    fn test_annotation_query_window_past_the_index_range_is_clamped() {
+        let (context, _annotation_directory, _annotation_path, _index_path) =
+            setup_versioned_annotation_assets();
+        let conn = context.graph().conn();
+        let entry = load_annotation_file_entries(conn, None)
+            .into_iter()
+            .find(|entry| entry.name.as_deref() == Some("genes"))
+            .expect("should find committed annotation entry");
+        let node_filter = HashSet::new();
+        let result = load_annotation_file_track(&AnnotationFileTrackRequest {
+            conn,
+            history_ref: None,
+            workspace: context.workspace(),
+            collection_name: "test",
+            sample_name: Sample::DEFAULT_NAME,
+            block_group_name: Some("m123"),
+            query_window: Some((0, 1 << 40)),
+            node_filter: &node_filter,
+            entry: &entry,
+        });
+        assert!(
+            result.is_ok(),
+            "a window past the index's range should not fail: {:?}",
+            result.err()
         );
     }
 

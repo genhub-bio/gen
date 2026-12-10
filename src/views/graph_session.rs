@@ -140,9 +140,8 @@ pub struct GraphPage {
     /// cloning so that cell-display clones do not set them up again.
     pub annotation_groups_loaded: bool,
     pub annotation_files: Vec<FileTrack>,
-    /// Set once the first draw has loaded every annotation file, so listing the files before
-    /// that draw does not keep them from being shown, and a repository without files is not
-    /// queried again on every draw.
+    /// Set once the first draw has loaded every annotation file. Listing the files before that
+    /// draw leaves the loading to it.
     annotation_files_initialized: bool,
 }
 
@@ -785,8 +784,8 @@ impl GraphPage {
         };
         let node_filter = self.controller.loaded_node_ids();
         let entry = self.annotation_files[index].entry.clone();
-        // The database's own workspace carries how its assets are read; one rebuilt from the
-        // connection's path would lose the browser's cloud reader.
+        // The database's workspace carries how its assets are read, including the browser's
+        // cloud reader.
         let workspace = self.controller.database_mut().workspace().clone();
         let loaded = load_annotation_file_track(&AnnotationFileTrackRequest {
             conn,
@@ -1419,7 +1418,7 @@ mod tests {
         assert!(page.controller.overlays_mut().iter().any(
             |overlay| matches!(&overlay.source, OverlaySource::Track(name) if name == "features.bed")
         ));
-        // An unindexed record is refused rather than copied whole through bounded ranges.
+        // An unindexed record has no ranges to read, so it is unavailable.
         let mut unindexed = load_annotation_file_entries(conn, None)
             .into_iter()
             .next()
