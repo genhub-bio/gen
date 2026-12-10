@@ -1,7 +1,7 @@
 //! Annotation track loading resolves local files first and materializes remote indexes and data
 //! only when the selected workflow requires them. A remote coordinate index is downloaded in full,
 //! cached under `.gen/cache/annotation-indexes`, and parsed before the annotation is queried. With
-//! an index and viewport, the annotation is read through OpenDAL range requests; if ranged access
+//! an index and a query, the annotation is read through OpenDAL range requests; if ranged access
 //! fails, the complete file is cached and the query is retried locally. Remote annotations without
 //! a usable index are cached in full before parsing. Cached compressed bytes remain compressed and
 //! are decoded only at the parser boundary, while downloads are streamed through checksum
@@ -13,6 +13,7 @@ use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Cursor, Read, Seek, Write},
     path::{Path as FsPath, PathBuf},
+    sync::{Arc, LazyLock},
 };
 
 use flate2::read::MultiGzDecoder;
@@ -20,7 +21,9 @@ use gen_annotations::{
     projection::AnnotationSegment,
     translate::{bed::translate_bed, gff::translate_gff},
 };
-use gen_core::{AssetReadRequest, AssetReadSeek, HashId, Strand, Workspace, range::Range};
+use gen_core::{
+    AssetReadRequest, AssetReadSeek, HashId, Sha256Hash, Strand, Workspace, range::Range,
+};
 use gen_graph::{GraphEdge, GraphNode};
 use gen_models::{
     accession::AccessionNode,
@@ -38,7 +41,62 @@ use crate::views::{
     annotation_files::{AnnotationAssetEntry, AnnotationFileEntry},
     annotation_groups::AnnotationGroupEntry,
     annotation_track::{AnnotationSpan, AnnotationTrack},
+    block_cache::{CachedBlockReader, RecentBytes},
 };
+
+/// The records of recently read index chunks, keyed by file, reference name, chunk width and
+/// chunk number.
+static CHUNKS: LazyLock<RecentBytes<(Sha256Hash, String, i64, i64)>> =
+    LazyLock::new(|| RecentBytes::new(64));
+
+/// Which part of an indexed annotation file to read, in positions along the block group's
+/// current path, the coordinates the file's records are written in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AnnotationQuery {
+    /// Every record overlapping this window.
+    Window(i64, i64),
+    /// The records of the index chunk holding `position` and of the chunk on each side. A
+    /// viewer can't size a window from what is on screen: compact nodes are laid out by the
+    /// annotations they carry, so those have to be read first.
+    Around { position: i64, path_length: i64 },
+}
+
+impl AnnotationQuery {
+    /// The position an [`Self::Around`] query is centered on.
+    pub fn position(&self) -> Option<i64> {
+        match *self {
+            Self::Window(..) => None,
+            Self::Around { position, .. } => Some(position),
+        }
+    }
+
+    /// Whether the answer to this query will serve a reader at `position`.
+    pub fn covers(&self, position: i64) -> bool {
+        match *self {
+            Self::Window(start, end) => start <= position && position <= end,
+            Self::Around {
+                position: requested,
+                ..
+            } => requested == position,
+        }
+    }
+}
+
+/// What to ask an indexed annotation file for.
+struct IndexedRead<'a> {
+    reference_name: &'a str,
+    file_type: FileTypes,
+    /// Identifies the file's content, so its chunks can be cached.
+    checksum: Option<Sha256Hash>,
+    query: AnnotationQuery,
+}
+
+/// The records an indexed read returned, as text, and the positions they serve: a reader that
+/// leaves `covered_positions` needs another read.
+struct IndexedRecords {
+    bytes: Vec<u8>,
+    covered_positions: (i64, i64),
+}
 
 pub struct AnnotationGroupTrackRequest<'a, W = Vec<GraphEdge>> {
     pub conn: &'a GraphConnection,
@@ -710,36 +768,130 @@ fn read_coordinate_index(index_path: &FsPath) -> Result<AnnotationCoordinateInde
 fn load_coordinate_region_bytes<R, I>(
     reader: R,
     index: I,
-    reference_name: &str,
-    window: (i64, i64),
-) -> Result<Vec<u8>, Box<dyn Error>>
+    read: &IndexedRead<'_>,
+) -> Result<IndexedRecords, Box<dyn Error>>
 where
     R: Read + Seek,
     I: csi::BinningIndex,
 {
-    // A window widened around a whole chromosome can run past what the index can address, and
-    // the index rejects such a query rather than returning what it does cover.
+    // A window can run past what the index can address, and the index rejects such a query
+    // rather than returning what it does cover.
+    let min_shift = index.min_shift();
     let maximum = 1i64
-        .checked_shl(u32::from(index.min_shift()) + 3 * u32::from(index.depth()))
+        .checked_shl(u32::from(min_shift) + 3 * u32::from(index.depth()))
         .unwrap_or(i64::MAX);
-    let start = (window.0 + 1).max(1);
-    if start > maximum {
-        return Ok(Vec::new());
-    }
-    let end = window.1.max(start).min(maximum - 1);
-    let region = format!("{reference_name}:{start}-{end}").parse::<Region>()?;
-
     let mut reader = csi::io::IndexedReader::new(reader, index);
-    let query = reader.query(&region)?;
+    let mut query_window = |window: (i64, i64)| -> Result<Vec<u8>, Box<dyn Error>> {
+        let start = (window.0 + 1).max(1);
+        if start > maximum {
+            return Ok(Vec::new());
+        }
+        let end = window.1.max(start).min(maximum - 1);
+        let region = format!("{}:{start}-{end}", read.reference_name).parse::<Region>()?;
+        let mut bytes = Vec::new();
+        for result in reader.query(&region)? {
+            let record = result?;
+            bytes.extend_from_slice(record.as_ref().as_bytes());
+            bytes.push(b'\n');
+        }
+        Ok(bytes)
+    };
+
+    let (position, path_length) = match read.query {
+        AnnotationQuery::Window(start, end) => {
+            return Ok(IndexedRecords {
+                bytes: query_window((start, end))?,
+                covered_positions: (start, end),
+            });
+        }
+        AnnotationQuery::Around {
+            position,
+            path_length,
+        } => (position.clamp(0, path_length.max(0)), path_length),
+    };
+
+    // The index divides the reference into chunks of this many bases, the smallest stretch it
+    // can look up.
+    let width = 1i64 << min_shift;
+    let mut chunk = |number: i64| -> Result<Arc<Vec<u8>>, Box<dyn Error>> {
+        let key = read
+            .checksum
+            .map(|checksum| (checksum, read.reference_name.to_string(), width, number));
+        if let Some(records) = key.as_ref().and_then(|key| CHUNKS.get(key)) {
+            return Ok(records);
+        }
+        let records = Arc::new(query_window((number * width, (number + 1) * width))?);
+        if let Some(key) = key {
+            CHUNKS.insert(key, Arc::clone(&records));
+        }
+        Ok(records)
+    };
+    let last = (path_length - 1).max(0) / width;
+    let current = position / width;
+    let current = current.min(last);
+    let starts_in = |records: &[u8], number: i64| {
+        record_starts(records, read.file_type)
+            .any(|start| (number * width..(number + 1) * width).contains(&start))
+    };
+
+    // One chunk on each side, and further across empty ones: a compact node folds a stretch
+    // without annotations into one cell, which the reader could only jump across.
+    let mut first = current;
+    while first > 0 {
+        first -= 1;
+        if starts_in(&chunk(first)?, first) {
+            break;
+        }
+    }
+    let mut end = current;
+    while end < last {
+        end += 1;
+        if starts_in(&chunk(end)?, end) {
+            break;
+        }
+    }
 
     let mut bytes = Vec::new();
-    for result in query {
-        let record = result?;
-        bytes.extend_from_slice(record.as_ref().as_bytes());
-        bytes.push(b'\n');
+    for number in first..=end {
+        let records = chunk(number)?;
+        for line in records.split_inclusive(|byte| *byte == b'\n') {
+            // A record reaching in from the chunk before was already taken from there.
+            let repeated = number > first
+                && record_starts(line, read.file_type).any(|start| start < number * width);
+            if !repeated {
+                bytes.extend_from_slice(line);
+            }
+        }
     }
+    let low = if current == 0 {
+        i64::MIN
+    } else {
+        current * width
+    };
+    let high = if current == last {
+        i64::MAX
+    } else {
+        (current + 1) * width - 1
+    };
+    Ok(IndexedRecords {
+        bytes,
+        covered_positions: (low, high),
+    })
+}
 
-    Ok(bytes)
+/// The 0-based start of every GFF or BED record in `bytes`.
+fn record_starts(bytes: &[u8], file_type: FileTypes) -> impl Iterator<Item = i64> + '_ {
+    // GFF counts from one in its fourth column, BED from zero in its second.
+    let (column, origin) = if file_type == FileTypes::Bed {
+        (1, 0)
+    } else {
+        (3, 1)
+    };
+    bytes.split(|byte| *byte == b'\n').filter_map(move |line| {
+        let field = line.split(|byte| *byte == b'\t').nth(column)?;
+        let start: i64 = str::from_utf8(field).ok()?.parse().ok()?;
+        Some(start - origin)
+    })
 }
 
 /// Chooses how to obtain annotation records once an index and query window are available.
@@ -752,25 +904,22 @@ fn load_indexed_annotation_bytes(
     file_addition: &AnnotationAssetEntry,
     local_file_path: Option<&FsPath>,
     index: AnnotationCoordinateIndex,
-    reference_name: &str,
-    window: (i64, i64),
-) -> Result<Vec<u8>, Box<dyn Error>> {
+    read: &IndexedRead<'_>,
+) -> Result<IndexedRecords, Box<dyn Error>> {
     match index {
         AnnotationCoordinateIndex::Csi(index) => load_indexed_annotation_bytes_with_index(
             workspace,
             file_addition,
             local_file_path,
             index,
-            reference_name,
-            window,
+            read,
         ),
         AnnotationCoordinateIndex::Tabix(index) => load_indexed_annotation_bytes_with_index(
             workspace,
             file_addition,
             local_file_path,
             index,
-            reference_name,
-            window,
+            read,
         ),
     }
 }
@@ -780,33 +929,26 @@ fn load_indexed_annotation_bytes_with_index<I>(
     file_addition: &AnnotationAssetEntry,
     local_file_path: Option<&FsPath>,
     index: I,
-    reference_name: &str,
-    window: (i64, i64),
-) -> Result<Vec<u8>, Box<dyn Error>>
+    read: &IndexedRead<'_>,
+) -> Result<IndexedRecords, Box<dyn Error>>
 where
     I: csi::BinningIndex + Clone,
 {
     if let Some(path) = local_file_path {
-        return load_coordinate_region_bytes(File::open(path)?, index, reference_name, window);
+        return load_coordinate_region_bytes(File::open(path)?, index, read);
     }
     if LocalAssetUri::is_local_path_or_file_uri(&file_addition.asset_uri) {
         return load_indexed_annotation_bytes_from_asset_source(
             workspace,
             file_addition,
             index,
-            reference_name,
-            window,
+            read,
         );
     }
 
     let cache_path = remote_annotation_cache_path(workspace, file_addition, "annotations")?;
     if cache_path.exists() {
-        return load_coordinate_region_bytes(
-            File::open(cache_path)?,
-            index,
-            reference_name,
-            window,
-        );
+        return load_coordinate_region_bytes(File::open(cache_path)?, index, read);
     }
 
     // The indexed query itself is the range-support check. This tests the actual read behavior
@@ -815,15 +957,13 @@ where
     let ranged_result = asset_uri
         .reader(workspace)
         .map_err(|error| Box::new(error) as Box<dyn Error>)
-        .and_then(|reader| {
-            load_coordinate_region_bytes(reader, index.clone(), reference_name, window)
-        });
+        .and_then(|reader| load_coordinate_region_bytes(reader, index.clone(), read));
     match ranged_result {
         Ok(bytes) => Ok(bytes),
         Err(_) => {
             let cache_path =
                 cache_remote_annotation_asset(workspace, file_addition, "annotations")?;
-            load_coordinate_region_bytes(File::open(cache_path)?, index, reference_name, window)
+            load_coordinate_region_bytes(File::open(cache_path)?, index, read)
         }
     }
 }
@@ -837,15 +977,17 @@ fn load_indexed_annotation_bytes_from_asset_source<I>(
     workspace: &Workspace,
     file_addition: &AnnotationAssetEntry,
     index: I,
-    reference_name: &str,
-    window: (i64, i64),
-) -> Result<Vec<u8>, Box<dyn Error>>
+    read: &IndexedRead<'_>,
+) -> Result<IndexedRecords, Box<dyn Error>>
 where
     I: csi::BinningIndex,
 {
     let reader = open_from_asset_source(workspace, file_addition)
         .ok_or("Annotation file not found in repo or assets")??;
-    load_coordinate_region_bytes(reader, index, reference_name, window)
+    let checksum = file_addition
+        .checksum
+        .expect("should have the checksum the asset was opened by");
+    load_coordinate_region_bytes(CachedBlockReader::new(reader, checksum), index, read)
 }
 
 /// Adapts the selected annotation representation for translation and parsing.
@@ -874,7 +1016,9 @@ fn annotation_reader<'a>(
 pub struct AnnotationFileTrackLoadResult {
     pub track: AnnotationTrack,
     pub index_available: bool,
-    pub loaded_window: Option<(i64, i64)>,
+    /// The path positions an indexed read serves; `None` when nothing was read through an
+    /// index.
+    pub covered_positions: Option<(i64, i64)>,
 }
 
 pub struct AnnotationFileTrackRequest<'a> {
@@ -895,7 +1039,7 @@ pub struct AnnotationFileTrackRequest<'a> {
     // current block group" answers applicability correctly without needing a sample_lineage walk
     // or relying on lineage having been explicitly registered.
     pub block_group_name: Option<&'a str>,
-    pub query_window: Option<(i64, i64)>,
+    pub query: Option<AnnotationQuery>,
     pub node_filter: &'a HashSet<HashId>,
     pub entry: &'a AnnotationFileEntry,
 }
@@ -915,30 +1059,33 @@ pub fn load_annotation_file_track(
     let index = load_annotation_index(request.workspace, request.entry, file_path.as_deref())?;
     let index_available = index.is_some();
 
-    if index_available && (request.block_group_name.is_none() || request.query_window.is_none()) {
+    if index_available && (request.block_group_name.is_none() || request.query.is_none()) {
         return Ok(AnnotationFileTrackLoadResult {
             track: AnnotationTrack::new(request.entry.display_name.clone(), Vec::new()),
             index_available,
-            loaded_window: None,
+            covered_positions: None,
         });
     }
 
-    let (indexed_source_bytes, loaded_window) = if let Some(index) = index {
-        let reference_name = request
-            .block_group_name
-            .expect("indexed annotation should have a reference name");
-        let window = request
-            .query_window
-            .expect("indexed annotation should have a query window");
-        let bytes = load_indexed_annotation_bytes(
+    let (indexed_source_bytes, covered_positions) = if let Some(index) = index {
+        let read = IndexedRead {
+            reference_name: request
+                .block_group_name
+                .expect("indexed annotation should have a reference name"),
+            file_type: request.entry.file_addition.file_type,
+            checksum: request.entry.file_addition.checksum,
+            query: request
+                .query
+                .expect("indexed annotation should have a query"),
+        };
+        let records = load_indexed_annotation_bytes(
             request.workspace,
             &request.entry.file_addition,
             file_path.as_deref(),
             index,
-            reference_name,
-            window,
+            &read,
         )?;
-        (Some(bytes), Some(window))
+        (Some(records.bytes), Some(records.covered_positions))
     } else {
         if file_path.is_none() {
             if LocalAssetUri::is_local_path_or_file_uri(&request.entry.file_addition.asset_uri) {
@@ -1043,7 +1190,7 @@ pub fn load_annotation_file_track(
     Ok(AnnotationFileTrackLoadResult {
         track: AnnotationTrack::new(request.entry.display_name.clone(), spans),
         index_available,
-        loaded_window,
+        covered_positions,
     })
 }
 
@@ -1083,9 +1230,10 @@ mod tests {
 
     use super::{
         AnnotationCoordinateIndex, AnnotationFileTrackRequest, AnnotationGroupTrackRequest,
-        annotation_index_is_coordinate_index, coordinate_index_path, is_hidden_feature,
-        load_annotation_file_track, load_annotation_index, load_annotations_for_group,
-        load_indexed_annotation_bytes, parse_translated_bed, remote_annotation_cache_path,
+        AnnotationQuery, IndexedRead, annotation_index_is_coordinate_index, coordinate_index_path,
+        is_hidden_feature, load_annotation_file_track, load_annotation_index,
+        load_annotations_for_group, load_coordinate_region_bytes, load_indexed_annotation_bytes,
+        parse_translated_bed, record_starts, remote_annotation_cache_path,
     };
     use crate::{
         graphs::combinatorial_library::parse_library,
@@ -1830,30 +1978,30 @@ mod tests {
             .expect("should find recorded coordinate index");
         assert!(matches!(index, AnnotationCoordinateIndex::Csi(_)));
 
-        let matching_bytes = load_indexed_annotation_bytes(
-            context.workspace(),
-            &entry.file_addition,
-            Some(&output_path),
-            index.clone(),
-            "chr1",
-            (599_999_999, 600_000_010),
-        )
-        .expect("should query the large coordinate through the CSI track loader");
+        let query = |index, window: (i64, i64)| {
+            load_indexed_annotation_bytes(
+                context.workspace(),
+                &entry.file_addition,
+                Some(&output_path),
+                index,
+                &IndexedRead {
+                    reference_name: "chr1",
+                    file_type: FileTypes::Gff3,
+                    checksum: None,
+                    query: AnnotationQuery::Window(window.0, window.1),
+                },
+            )
+        };
+        let matching = query(index.clone(), (599_999_999, 600_000_010))
+            .expect("should query the large coordinate through the CSI track loader");
         assert_eq!(
-            matching_bytes,
+            matching.bytes,
             b"chr1\tsource\tgene\t600000000\t600000010\t.\t+\t.\tName=GENE1\n"
         );
 
-        let nonoverlapping_bytes = load_indexed_annotation_bytes(
-            context.workspace(),
-            &entry.file_addition,
-            Some(&output_path),
-            index,
-            "chr1",
-            (0, 5),
-        )
-        .expect("should query an empty nonoverlapping window");
-        assert!(nonoverlapping_bytes.is_empty());
+        let nonoverlapping =
+            query(index, (0, 5)).expect("should query an empty nonoverlapping window");
+        assert!(nonoverlapping.bytes.is_empty());
     }
 
     #[test]
@@ -1887,7 +2035,7 @@ mod tests {
             collection_name: "collection",
             sample_name: "sample",
             block_group_name: None,
-            query_window: None,
+            query: None,
             node_filter: &node_filter,
             entry: &entry,
         };
@@ -1901,7 +2049,7 @@ mod tests {
         assert!(result.index_available);
         assert!(cached_result.index_available);
         assert!(result.track.annotations.is_empty());
-        assert_eq!(result.loaded_window, None);
+        assert_eq!(result.covered_positions, None);
         let cache_path = remote_annotation_cache_path(
             context.workspace(),
             &index_file_addition,
@@ -1939,7 +2087,7 @@ mod tests {
             collection_name: "collection",
             sample_name: "sample",
             block_group_name: None,
-            query_window: None,
+            query: None,
             node_filter: &node_filter,
             entry: &entry,
         };
@@ -2001,7 +2149,7 @@ mod tests {
             collection_name: "collection",
             sample_name: "sample",
             block_group_name: None,
-            query_window: None,
+            query: None,
             node_filter: &node_filter,
             entry: &entry,
         };
@@ -2045,13 +2193,18 @@ mod tests {
             AnnotationCoordinateIndex::Tabix(
                 tabix::fs::read(&index_path).expect("should read tabix index"),
             ),
-            "chr22",
-            (16_050_074, 16_050_120),
+            &IndexedRead {
+                reference_name: "chr22",
+                // The fixture's records put their position in the second column, as BED does.
+                file_type: FileTypes::Bed,
+                checksum: None,
+                query: AnnotationQuery::Window(16_050_074, 16_050_120),
+            },
         )
         .expect("should retry the indexed query from a cached file");
         server.join().expect("should finish HTTP server");
 
-        let records = String::from_utf8(bytes).expect("should return text records");
+        let records = String::from_utf8(bytes.bytes).expect("should return text records");
         assert!(records.contains("chr22\t16050075"));
         assert!(records.contains("chr22\t16050115"));
 
@@ -2070,11 +2223,16 @@ mod tests {
             AnnotationCoordinateIndex::Tabix(
                 tabix::fs::read(index_path).expect("should reread tabix index"),
             ),
-            "chr22",
-            (16_050_074, 16_050_120),
+            &IndexedRead {
+                reference_name: "chr22",
+                // The fixture's records put their position in the second column, as BED does.
+                file_type: FileTypes::Bed,
+                checksum: None,
+                query: AnnotationQuery::Window(16_050_074, 16_050_120),
+            },
         )
         .expect("should reuse the cached file");
-        assert!(!cached_bytes.is_empty());
+        assert!(!cached_bytes.bytes.is_empty());
     }
 
     fn setup_versioned_annotation_assets() -> (TestContext, tempfile::TempDir, String, String) {
@@ -2191,7 +2349,7 @@ mod tests {
             collection_name: "test",
             sample_name: Sample::DEFAULT_NAME,
             block_group_name: Some("m123"),
-            query_window: Some((0, 34)),
+            query: Some(AnnotationQuery::Window(0, 34)),
             node_filter: &node_filter,
             entry: &entry,
         })
@@ -2227,7 +2385,7 @@ mod tests {
             collection_name: "test",
             sample_name: Sample::DEFAULT_NAME,
             block_group_name: Some("m123"),
-            query_window: Some((0, 1 << 40)),
+            query: Some(AnnotationQuery::Window(0, 1 << 40)),
             node_filter: &node_filter,
             entry: &entry,
         });
@@ -2236,6 +2394,92 @@ mod tests {
             "a window past the index's range should not fail: {:?}",
             result.err()
         );
+    }
+
+    /// An indexed BED of `features`, given as sorted `(start, end)` pairs. The index's chunks
+    /// are 16,384 bp wide.
+    fn indexed_bed(features: &[(usize, usize)]) -> (Vec<u8>, tabix::Index) {
+        let mut writer = bgzf::io::Writer::new(Vec::new());
+        let mut indexer = tabix::index::Indexer::default();
+        indexer.set_header(csi::binning_index::index::header::Builder::bed().build());
+        for &(start, end) in features {
+            let chunk_start = writer.virtual_position();
+            writeln!(writer, "chr1\t{start}\t{end}\tfeature").expect("should write the BED record");
+            indexer
+                .add_record(
+                    "chr1",
+                    Position::try_from(start + 1).expect("should create the start"),
+                    Position::try_from(end).expect("should create the end"),
+                    csi::binning_index::index::reference_sequence::bin::Chunk::new(
+                        chunk_start,
+                        writer.virtual_position(),
+                    ),
+                )
+                .expect("should index the BED record");
+        }
+        let bytes = writer.finish().expect("should finish the BED file");
+        (bytes, indexer.build())
+    }
+
+    fn read_around(features: &[(usize, usize)], position: i64) -> (Vec<i64>, (i64, i64)) {
+        let (bytes, index) = indexed_bed(features);
+        let read = IndexedRead {
+            reference_name: "chr1",
+            file_type: FileTypes::Bed,
+            checksum: None,
+            query: AnnotationQuery::Around {
+                position,
+                path_length: 1_000_000,
+            },
+        };
+        let records = load_coordinate_region_bytes(Cursor::new(bytes), index, &read)
+            .expect("should query the BED file");
+        (
+            record_starts(&records.bytes, FileTypes::Bed).collect(),
+            records.covered_positions,
+        )
+    }
+
+    fn evenly_spaced() -> Vec<(usize, usize)> {
+        (0..1_000)
+            .map(|feature| (feature * 1_000, feature * 1_000 + 10))
+            .collect()
+    }
+
+    #[test]
+    fn test_read_around_a_position_takes_its_index_chunk_and_both_neighbors() {
+        let (starts, covered) = read_around(&evenly_spaced(), 500_000);
+        // Position 500,000 is in chunk 30, so chunks 29 to 31 are read.
+        let expected: Vec<i64> = (476..525).map(|feature| feature * 1_000).collect();
+        assert_eq!(starts, expected);
+        assert_eq!(covered, (30 * 16_384, 31 * 16_384 - 1));
+    }
+
+    #[test]
+    fn test_read_around_the_ends_of_the_path_never_reloads_past_them() {
+        let (starts, (low, high)) = read_around(&evenly_spaced(), 0);
+        assert_eq!((starts[0], starts.last()), (0, Some(&32_000)));
+        assert_eq!(low, i64::MIN);
+        assert_eq!(high, 16_383);
+
+        let (starts, (low, high)) = read_around(&evenly_spaced(), 1_000_000);
+        assert_eq!(starts.last(), Some(&999_000));
+        assert_eq!(low, 61 * 16_384);
+        assert_eq!(high, i64::MAX);
+    }
+
+    #[test]
+    fn test_read_around_a_position_reaches_across_empty_chunks() {
+        let features = [(100, 200), (500_000, 500_100), (900_000, 900_100)];
+        let (starts, _) = read_around(&features, 500_000);
+        assert_eq!(starts, [100, 500_000, 900_000]);
+    }
+
+    #[test]
+    fn test_read_around_a_position_returns_a_record_spanning_chunks_once() {
+        let features = [(470_000, 530_000), (500_000, 500_100)];
+        let (starts, _) = read_around(&features, 500_000);
+        assert_eq!(starts, [470_000, 500_000]);
     }
 
     #[test]
@@ -2268,7 +2512,7 @@ mod tests {
             collection_name: "test",
             sample_name: Sample::DEFAULT_NAME,
             block_group_name: Some("m123"),
-            query_window: Some((0, 34)),
+            query: Some(AnnotationQuery::Window(0, 34)),
             node_filter: &node_filter,
             entry: &entry,
         })

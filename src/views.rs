@@ -4,6 +4,7 @@ pub mod annotation_groups;
 mod annotation_loading;
 pub mod annotation_track;
 pub mod annotations;
+mod block_cache;
 #[cfg(all(feature = "cli", not(target_os = "emscripten")))]
 pub mod block_group;
 #[cfg(all(feature = "cli", not(target_os = "emscripten")))]

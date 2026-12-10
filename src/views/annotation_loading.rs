@@ -10,7 +10,8 @@ use gen_core::{HashId, Workspace};
 use crate::views::{
     annotation_files::AnnotationFileEntry,
     annotations::{
-        AnnotationFileTrackLoadResult, AnnotationFileTrackRequest, load_annotation_file_track,
+        AnnotationFileTrackLoadResult, AnnotationFileTrackRequest, AnnotationQuery,
+        load_annotation_file_track,
     },
     helpers::open_worker_connection,
 };
@@ -21,7 +22,7 @@ pub(super) struct AnnotationLoadSpec {
     pub block_group_id: HashId,
     pub block_group_name: String,
     pub history_ref: Option<String>,
-    pub query_window: Option<(i64, i64)>,
+    pub query: Option<AnnotationQuery>,
     pub node_filter: HashSet<HashId>,
     pub entry: AnnotationFileEntry,
 }
@@ -36,7 +37,7 @@ pub(super) struct AnnotationLoadIdentity {
     pub block_group_id: HashId,
     pub block_group_name: String,
     pub history_ref: Option<String>,
-    pub query_window: Option<(i64, i64)>,
+    pub query: Option<AnnotationQuery>,
     pub entry: AnnotationFileEntry,
 }
 
@@ -80,7 +81,7 @@ impl AnnotationLoadWorker {
                                 collection_name: &job.identity.collection_name,
                                 sample_name: &job.identity.sample_name,
                                 block_group_name: Some(&job.identity.block_group_name),
-                                query_window: job.identity.query_window,
+                                query: job.identity.query,
                                 node_filter: &job.node_filter,
                                 entry: &job.identity.entry,
                             };
@@ -189,7 +190,7 @@ impl AnnotationLoadCoordinator {
             block_group_id: spec.block_group_id,
             block_group_name: spec.block_group_name,
             history_ref: spec.history_ref,
-            query_window: spec.query_window,
+            query: spec.query,
             entry: spec.entry,
         };
         let job = AnnotationLoadJob {
@@ -311,17 +312,11 @@ impl AnnotationLoadCoordinator {
         })
     }
 
-    pub(super) fn has_current_request_covering(
-        &self,
-        file_id: HashId,
-        visible_window: (i64, i64),
-    ) -> bool {
+    pub(super) fn has_current_request_covering(&self, file_id: HashId, position: i64) -> bool {
         let covers = |identity: &AnnotationLoadIdentity| {
             identity.entry.file_addition.id == file_id
                 && self.is_current(identity)
-                && identity.query_window.is_some_and(|(start, end)| {
-                    start <= visible_window.0 && end >= visible_window.1
-                })
+                && identity.query.is_some_and(|query| query.covers(position))
         };
         self.pending.iter().any(|pending| covers(&pending.identity))
             || self
@@ -363,7 +358,9 @@ mod tests {
         test_helpers::setup_gen_on_disk,
         views::{
             annotation_files::{AnnotationFileEntry, load_annotation_file_entries},
-            annotations::{AnnotationFileTrackRequest, load_annotation_file_track},
+            annotations::{
+                AnnotationFileTrackRequest, AnnotationQuery, load_annotation_file_track,
+            },
         },
     };
 
@@ -438,7 +435,7 @@ mod tests {
             block_group_id: block_group.id,
             block_group_name: block_group.name.clone(),
             history_ref,
-            query_window: Some((0, 34)),
+            query: Some(AnnotationQuery::Window(0, 34)),
             node_filter,
             entry,
         }
@@ -536,7 +533,7 @@ mod tests {
             collection_name: "test",
             sample_name: Sample::DEFAULT_NAME,
             block_group_name: Some("m123"),
-            query_window: Some((0, 34)),
+            query: Some(AnnotationQuery::Window(0, 34)),
             node_filter: &node_filter,
             entry: &current_entry,
         })
@@ -584,7 +581,7 @@ mod tests {
             collection_name: "test",
             sample_name: Sample::DEFAULT_NAME,
             block_group_name: Some("m123"),
-            query_window: Some((0, 34)),
+            query: Some(AnnotationQuery::Window(0, 34)),
             node_filter: &history_node_filter,
             entry: &history_entry,
         })
@@ -716,30 +713,27 @@ mod tests {
         coordinator.dispatch_pending();
 
         let mut future_window = annotation_spec(&block_group, entry, None, node_filter);
-        future_window.query_window = Some((100, 200));
+        future_window.query = Some(AnnotationQuery::Window(100, 200));
         coordinator.queue_reload(future_window);
         assert_eq!(coordinator.pending.len(), 1);
         assert_eq!(
-            coordinator
-                .pending
-                .front()
-                .map(|job| job.identity.query_window),
-            Some(Some((100, 200))),
+            coordinator.pending.front().map(|job| job.identity.query),
+            Some(Some(AnnotationQuery::Window(100, 200))),
             "the pan to B should wait behind the in-flight A query"
         );
         assert!(
-            coordinator.has_current_request_covering(file_id, (5, 20)),
+            coordinator.has_current_request_covering(file_id, 20),
             "panning back to A should reuse the still-running A query"
         );
 
         let result = wait_for_result(&mut coordinator);
-        let loaded_window = result
+        let covered_positions = result
             .result
             .as_ref()
             .expect("should finish the in-flight A query")
-            .loaded_window;
+            .covered_positions;
         assert!(
-            loaded_window.is_some_and(|(start, end)| start <= 5 && end >= 20),
+            covered_positions.is_some_and(|(start, end)| start <= 5 && end >= 20),
             "the in-flight A query should cover the viewport after the pan back"
         );
         coordinator.cancel_pending_reloads(file_id);

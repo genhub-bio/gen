@@ -20,7 +20,7 @@ use r#gen::{
     views::{
         annotation_files::load_annotation_file_entries,
         annotation_track::annotation_segments_from_graph_locus,
-        annotations::{AnnotationFileTrackRequest, load_annotation_file_track},
+        annotations::{AnnotationFileTrackRequest, AnnotationQuery, load_annotation_file_track},
     },
 };
 use gen_annotations::projection::annotation_segments;
@@ -138,7 +138,7 @@ pub struct PySequenceGraph {
 impl PySequenceGraph {
     /// Features of every annotation file in the repository that land on this graph.
     ///
-    /// Unlike the widget, which reads indexed files a viewport at a time, this reads each file
+    /// Unlike the widget, which reads indexed files around the reader's position, this reads each file
     /// across the whole graph so callers can filter by name. A file that can't be read is
     /// skipped so one missing file doesn't hide the database annotations.
     fn file_annotations(&self, context: &DbContext) -> PyResult<Vec<PyAnnotation>> {
@@ -150,20 +150,6 @@ impl PySequenceGraph {
             .filter(|node| !is_start_node(node.node_id) && !is_end_node(node.node_id))
             .map(|node| node.node_id)
             .collect();
-        let Some(start) = graph
-            .nodes()
-            .filter(|node| node_filter.contains(&node.node_id))
-            .map(|node| node.sequence_start)
-            .min()
-        else {
-            return Ok(Vec::new());
-        };
-        let end = graph
-            .nodes()
-            .filter(|node| node_filter.contains(&node.node_id))
-            .map(|node| node.sequence_end)
-            .max()
-            .unwrap_or(start);
         let mut annotations = Vec::new();
         for entry in load_annotation_file_entries(conn, None) {
             let Ok(loaded) = load_annotation_file_track(&AnnotationFileTrackRequest {
@@ -173,7 +159,7 @@ impl PySequenceGraph {
                 collection_name: &self.collection_name,
                 sample_name: &self.sample_name,
                 block_group_name: Some(&self.name),
-                query_window: Some((start, end)),
+                query: Some(AnnotationQuery::Window(0, i64::MAX)),
                 node_filter: &node_filter,
                 entry: &entry,
             }) else {
