@@ -93,6 +93,23 @@ done when work after a given point is no longer desired and you wish to start at
 
 To reset the database to a given commit, run the command `gen reset commit_id`.
 
+# Squash
+
+Run `gen squash 'HEAD~100' -m 'Batch VCF updates'` to replace the last 100 commits on
+the active branch with one commit and compact the graph database. You can also pass
+the hash of the last commit you want to keep. Start with a clean working set.
+
+Squashing preserves the current graph, operation records, and asset references.
+The replaced commits cease to be checkout points on the active branch. Other
+branches and tags can keep those commits and their chunks reachable. If the
+branch was already pushed, coordinate the history rewrite before force-pushing it.
+
+For repeated batches, use `gen squash 'HEAD~100' --no-gc` to defer compaction.
+Garbage collection copies the chunks still reachable from the retained history,
+so running it less often avoids repeatedly rewriting the growing database.
+Omit `--no-gc` on a later batch or run
+`doltlite .gen/default.db 'SELECT dolt_gc();'` separately to reclaim unused space.
+
 # Operations
 
 Operations are changes that have been made to the database. Commands such as `import` and `update` create a new operation.
@@ -135,10 +152,23 @@ URLs. Pass the index locations explicitly with `--fai <path-or-uri>` and
 
 # VCF update
 
-`gen update vcf` applies the variants in a VCF file to sample graphs and records the update as an operation. It uses
-genotypes from the VCF, or a genotype provided with `--genotype`; use `--sample` when assigning calls from a VCF without
-sample columns. Use `--reference` or `--parent-samples` to choose the sample or samples that provide the reference
-coordinates for new samples.
+`gen update vcf` applies the variants in a VCF file to sample graphs and
+records the update as an operation. Use `--sample` to select a sample from the
+VCF header. Omit it to use all VCF samples.
+
+```sh
+gen import fasta --reference reference fixtures/simple.fa
+gen update vcf --sample foo fixtures/simple.vcf
+```
+
+This creates `foo` from the collection's sole reference sample and applies only
+`foo`'s genotypes. Existing samples use their existing graph and parent lineage.
+Use `--parent-samples` (also available as `--reference`) to choose parent samples
+explicitly. A new sample requires explicit parents when the collection has no
+reference or multiple references.
+
+To apply a fixed genotype to every record, pass `--genotype` and use `--sample`
+to name the output sample. The supplied genotype overrides VCF sample genotypes.
 
 By default, variant positions are interpreted in the parent sample's reference
 coordinates. Use `--inplace` to interpret them against the sample's existing
