@@ -38,6 +38,7 @@ pub mod patch;
 pub mod path_scale;
 pub mod png_export;
 pub mod port_graph_source;
+pub mod region_match;
 #[cfg(all(feature = "cli", not(target_os = "emscripten")))]
 pub mod region_search;
 #[cfg(all(feature = "cli", not(target_os = "emscripten")))]

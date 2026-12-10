@@ -2,6 +2,10 @@
 <meta charset="utf-8">
 <title>gen viewer test</title>
 <body style="background:#111;color:#ddd;font:14px monospace">
+<form id="search" style="margin-bottom:8px">
+  <input id="query" placeholder="region, e.g. chr1:100-200 or a gene" size="40">
+  <button>search</button> <span id="matches"></span>
+</form>
 <div id="log"></div><img id="frame" style="image-rendering:pixelated;max-width:100%">
 <script type="module">
 const log = (m) => { document.getElementById("log").append(m + "\n"); };
@@ -21,11 +25,36 @@ const call = (name, ...args) => new Promise((resolve, reject) => {
 const ready = new Promise((r) => (window.__ready = r));
 worker.postMessage({ type: "init", serverUrl: location.origin });
 window.viewer = { call };
+let viewerId;
+const draw = async () => {
+  const png = await call("renderViewer", viewerId, { cols: 120, rows: 30, scale: 1, fullViewport: true });
+  document.getElementById("frame").src = URL.createObjectURL(new Blob([png], { type: "image/png" }));
+  return png.length;
+};
 window.run = async (open) => {
   await ready;
   const opened = await call("openViewer", open);
-  const png = await call("renderViewer", opened.viewerId, { cols: 120, rows: 30, scale: 1, fullViewport: true });
-  document.getElementById("frame").src = URL.createObjectURL(new Blob([png], { type: "image/png" }));
-  return { opened, bytes: png.length };
+  viewerId = opened.viewerId;
+  return { opened, bytes: await draw() };
+};
+// Search, then show the match at `index` (the first by default) and redraw.
+window.search = async (query, index = 0) => {
+  const { matches } = await call("searchViewer", viewerId, query);
+  const list = document.getElementById("matches");
+  list.replaceChildren(...matches.map((match) => {
+    const button = document.createElement("button");
+    button.textContent = `${match.label}${match.onThisPage ? "" : ` [${match.blockGroup}]`}`;
+    button.onclick = async () => { await call("selectViewerMatch", viewerId, match.index); await draw(); };
+    return button;
+  }));
+  if (matches[index]) {
+    await call("selectViewerMatch", viewerId, matches[index].index);
+    await draw();
+  }
+  return matches;
+};
+document.getElementById("search").onsubmit = (event) => {
+  event.preventDefault();
+  window.search(document.getElementById("query").value).catch((e) => log("ERROR " + e.message));
 };
 </script>

@@ -19,6 +19,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use r#gen::views::{
     graph_database::GraphDatabase,
     graph_session::{GraphPage, GraphSession, PageRef, PlotOptions},
+    region_match::ModelRegionMatch,
 };
 #[cfg(target_os = "emscripten")]
 use gen_core::config::Workspace;
@@ -96,6 +97,17 @@ pub(crate) enum ViewerCommand {
     PreviousViewerPage {
         viewer_id: u32,
     },
+    /// Match a region query such as `chr1:100-200`, an annotation, an accession or a path name
+    /// against the sample's model regions. The matches are kept for `SelectViewerMatch`.
+    SearchViewer {
+        viewer_id: u32,
+        query: String,
+    },
+    /// Centre the active page on the `index`th match of the last search and highlight it.
+    SelectViewerMatch {
+        viewer_id: u32,
+        index: usize,
+    },
 }
 
 #[derive(Serialize)]
@@ -130,6 +142,14 @@ impl ViewerResponse {
 pub(crate) struct ViewerRegistry {
     next_viewer_id: u32,
     sessions: HashMap<u32, GraphSession>,
+    searches: HashMap<u32, ViewerSearch>,
+}
+
+/// The matches of a viewer's last search and the page they were found for, since a match can
+/// only be shown on the block group it lies on.
+struct ViewerSearch {
+    page_index: usize,
+    matches: Vec<ModelRegionMatch>,
 }
 
 thread_local! {
@@ -177,11 +197,13 @@ impl ViewerRegistry {
                 let session = open_session(database, &target, options)?;
                 Ok(self.insert(session))
             }
-            ViewerCommand::CloseViewer { viewer_id } => self
-                .sessions
-                .remove(&viewer_id)
-                .map(|_| json!({}))
-                .ok_or_else(unknown_viewer),
+            ViewerCommand::CloseViewer { viewer_id } => {
+                self.searches.remove(&viewer_id);
+                self.sessions
+                    .remove(&viewer_id)
+                    .map(|_| json!({}))
+                    .ok_or_else(unknown_viewer)
+            }
             ViewerCommand::RenderViewer {
                 viewer_id,
                 cols,
@@ -248,7 +270,64 @@ impl ViewerRegistry {
                 session.previous_page();
                 Ok(page_summary(session))
             }
+            ViewerCommand::SearchViewer { viewer_id, query } => self.search(viewer_id, &query),
+            ViewerCommand::SelectViewerMatch { viewer_id, index } => {
+                self.select_match(viewer_id, index)
+            }
         }
+    }
+
+    fn search(&mut self, viewer_id: u32, query: &str) -> Result<Value, String> {
+        let session = self.session(viewer_id)?;
+        let page_index = session.page_index();
+        let page = session.active().map_err(|error| error.to_string())?;
+        let open_block_group = page.block_group_id();
+        let matches = page
+            .search_regions(query.trim())
+            .map_err(|error| error.to_string())?;
+        let summary = matches
+            .iter()
+            .enumerate()
+            .map(|(index, search_match)| {
+                let block_group = &search_match.region.block_group;
+                json!({
+                    "index": index,
+                    "label": search_match.label,
+                    "blockGroup": block_group.name,
+                    "onThisPage": Some(block_group.id) == open_block_group,
+                })
+            })
+            .collect::<Vec<_>>();
+        self.searches.insert(
+            viewer_id,
+            ViewerSearch {
+                page_index,
+                matches,
+            },
+        );
+        Ok(json!({ "matches": summary }))
+    }
+
+    fn select_match(&mut self, viewer_id: u32, index: usize) -> Result<Value, String> {
+        let session = self
+            .sessions
+            .get_mut(&viewer_id)
+            .ok_or_else(unknown_viewer)?;
+        let search = self
+            .searches
+            .get(&viewer_id)
+            .filter(|search| search.page_index == session.page_index())
+            .ok_or_else(|| "Search again on this page first".to_string())?;
+        let search_match = search
+            .matches
+            .get(index)
+            .ok_or_else(|| "That search match does not exist".to_string())?;
+        session
+            .active()
+            .map_err(|error| error.to_string())?
+            .activate_region_match(search_match)
+            .map_err(|error| error.to_string())?;
+        Ok(json!({}))
     }
 
     /// Keep `session` and describe it for the page, with the cell geometry it needs to map
@@ -398,7 +477,7 @@ fn open_remote_database(
 #[cfg(test)]
 mod tests {
     use r#gen::{
-        test_helpers::{setup_block_group, setup_gen_on_disk},
+        test_helpers::{TestContext, setup_block_group, setup_gen_on_disk},
         views::{
             graph_database::GraphDatabase,
             graph_session::{GraphSession, PlotOptions},
@@ -408,6 +487,13 @@ mod tests {
     use super::{BlockGroupTarget, ViewerCommand, ViewerRegistry, checked_viewport, open_session};
 
     fn registry_with_viewer() -> (ViewerRegistry, u32) {
+        let (_context, registry, viewer_id) = registry_with_context();
+        (registry, viewer_id)
+    }
+
+    /// A viewer plus the context that owns its database files, for tests that open a fresh
+    /// connection after the viewer is built.
+    fn registry_with_context() -> (TestContext, ViewerRegistry, u32) {
         let context = setup_gen_on_disk();
         let (block_group_id, _path) = setup_block_group(context.graph().conn());
         let database = GraphDatabase::for_connection(context.graph().conn(), context.workspace())
@@ -423,7 +509,7 @@ mod tests {
         let viewer_id = summary["viewerId"]
             .as_u64()
             .expect("should return a viewer id") as u32;
-        (registry, viewer_id)
+        (context, registry, viewer_id)
     }
 
     fn parse(request: &str) -> ViewerCommand {
@@ -539,5 +625,84 @@ mod tests {
         .expect("should open the sample");
         assert_eq!(session.page_count(), 1);
         assert_eq!(session.active_name(), "chr1");
+    }
+
+    fn run(registry: &mut ViewerRegistry, request: &str, viewer_id: u32) -> serde_json::Value {
+        let response = registry.execute(parse(&request.replace("VIEWER", &viewer_id.to_string())));
+        serde_json::to_value(&response).expect("should serialize the response")
+    }
+
+    #[test]
+    fn test_search_commands_deserialize_from_camel_case() {
+        assert!(matches!(
+            parse(r#"{"command":"searchViewer","viewerId":2,"query":"chr1:5-15"}"#),
+            ViewerCommand::SearchViewer { viewer_id: 2, query } if query == "chr1:5-15"
+        ));
+        assert!(matches!(
+            parse(r#"{"command":"selectViewerMatch","viewerId":2,"index":1}"#),
+            ViewerCommand::SelectViewerMatch {
+                viewer_id: 2,
+                index: 1
+            }
+        ));
+    }
+
+    #[test]
+    fn test_search_lists_matches_and_selecting_one_highlights_it() {
+        let (_context, mut registry, viewer_id) = registry_with_context();
+        let search = run(
+            &mut registry,
+            r#"{"command":"searchViewer","viewerId":VIEWER,"query":"chr1:5-15"}"#,
+            viewer_id,
+        );
+        assert_eq!(search["ok"], true, "{search}");
+        let matches = search["result"]["matches"]
+            .as_array()
+            .expect("should list matches");
+        assert_eq!(matches[0]["index"], 0);
+        assert_eq!(matches[0]["blockGroup"], "chr1");
+        assert_eq!(matches[0]["onThisPage"], true);
+
+        let select = run(
+            &mut registry,
+            r#"{"command":"selectViewerMatch","viewerId":VIEWER,"index":0}"#,
+            viewer_id,
+        );
+        assert_eq!(select["ok"], true, "{select}");
+        let render = run(
+            &mut registry,
+            r#"{"command":"renderViewer","viewerId":VIEWER,"cols":60,"rows":12}"#,
+            viewer_id,
+        );
+        assert_eq!(render["ok"], true, "{render}");
+    }
+
+    #[test]
+    fn test_search_failures_are_reported_not_panicked() {
+        let (_context, mut registry, viewer_id) = registry_with_context();
+        let unmatched = run(
+            &mut registry,
+            r#"{"command":"searchViewer","viewerId":VIEWER,"query":"no-such-region"}"#,
+            viewer_id,
+        );
+        assert_eq!(unmatched["ok"], false);
+        let early_select = run(
+            &mut registry,
+            r#"{"command":"selectViewerMatch","viewerId":VIEWER,"index":0}"#,
+            viewer_id,
+        );
+        assert_eq!(early_select["ok"], false);
+
+        run(
+            &mut registry,
+            r#"{"command":"searchViewer","viewerId":VIEWER,"query":"chr1"}"#,
+            viewer_id,
+        );
+        let missing = run(
+            &mut registry,
+            r#"{"command":"selectViewerMatch","viewerId":VIEWER,"index":99}"#,
+            viewer_id,
+        );
+        assert_eq!(missing["ok"], false);
     }
 }
