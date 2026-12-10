@@ -506,7 +506,7 @@ impl PySequenceGraph {
                 "locus needs 0 <= start < end, got start={start}, end={end}"
             )));
         }
-        self.region(&format!("{}:{start}-{end}", self.name))
+        self.region(&format!("{}:{start}-{end}", self.name), None)
     }
 
     /// The `Locus` a region string names, without editing anything.
@@ -515,10 +515,18 @@ impl PySequenceGraph {
     /// half-open interval along its current path. Use the result to read ``.sequence``, to pass to
     /// an editing method, or to move a widget with ``go_to()``.
     ///
+    /// Names are looked up in the database. To also find a name from an imported GFF3 or BED
+    /// file, list the file in ``annotation_files``. A file says which sequence its coordinates are
+    /// on but not which sample, so listing it asserts that it fits this sequence graph. The name
+    /// must match exactly, and coordinates after it (``"thrA:0-10"``) count from the start of the
+    /// annotation.
+    ///
     /// Parameters
     /// ----------
     /// region : str
-    ///     The region, such as ``"chr1:100-110"``.
+    ///     The region, such as ``"chr1:100-110"`` or ``"thrA"``.
+    /// annotation_files : list of str, optional
+    ///     Imported annotation files to search by name, under the names they were imported as.
     ///
     /// Returns
     /// -------
@@ -534,19 +542,21 @@ impl PySequenceGraph {
     /// --------
     /// >>> graph.region("demo:4-8").sequence
     /// 'CCCC'
-    pub fn region(&self, region: &str) -> PyResult<PyGraphLocus> {
+    #[pyo3(signature = (region, annotation_files=None))]
+    pub fn region(
+        &self,
+        region: &str,
+        annotation_files: Option<Vec<String>>,
+    ) -> PyResult<PyGraphLocus> {
         let context = self.require_context("region()")?;
-        let target = locus_from_region(context, region, &self.collection_name, &self.sample_name)?;
-        if let Some(block_group_id) = target.block_group_id
-            && block_group_id != self.id
-        {
-            return Err(PyValueError::new_err(format!(
-                "region resolves outside sequence graph '{}'",
-                self.name
-            )));
-        }
+        let locus = locus_from_region(
+            context,
+            region,
+            &self.id,
+            &annotation_files.unwrap_or_default(),
+        )?;
         Ok(
-            PyGraphLocus::with_context(target.locus, Some(context.clone()))
+            PyGraphLocus::with_context(locus, Some(context.clone()))
                 .attached_to(Some(self.clone())),
         )
     }
@@ -1746,7 +1756,9 @@ mod tests {
 
         // The fixture path reads "AAAAAAAAAA" then "TTTTTTTTTT", so 8-13 covers the
         // last two bases of the first node and the first three of the second.
-        let locus = graph.region("chr1:8-13").expect("should resolve region");
+        let locus = graph
+            .region("chr1:8-13", None)
+            .expect("should resolve region");
         let graph_locus = locus.graph_locus();
         assert_eq!(graph_locus.length(), 5);
         assert_eq!(graph_locus.sequence(conn, context.workspace()), b"AATTT");
@@ -1769,7 +1781,7 @@ mod tests {
         second_sequence_graph(&context);
         let graph = sequence_graph(&context, block_group_id, "chr1");
 
-        let error = match graph.region("chr2:0-5") {
+        let error = match graph.region("chr2:0-5", None) {
             Ok(_) => panic!("region in a different sequence graph should fail"),
             Err(error) => error,
         };

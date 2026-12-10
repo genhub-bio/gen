@@ -1,7 +1,6 @@
 //! The model-region half of region search: turning a query such as `chr1:100-200` or a gene
-//! name into regions of a sample's graph, and moving a viewer to one. The terminal viewer adds
-//! indexed annotation files and a background worker on top in `region_search`; the browser
-//! viewer, which has neither, uses this module directly.
+//! name into regions of a sample's graph, and moving a viewer to one. `annotation_search` adds
+//! the names in annotation files.
 
 use gen_core::{HashId, Strand, Workspace, region::Region};
 use gen_models::{
@@ -22,34 +21,6 @@ use crate::views::{
 pub struct ModelRegionMatch {
     pub label: String,
     pub region: ResolvedGenRegion,
-}
-
-/// Match `query` against the model regions of one sample: block groups, paths, accessions and
-/// annotations. Positions in the query are 1-based, as a user types them.
-pub fn resolve_model_region_matches(
-    conn: &GraphConnection,
-    collection_name: &str,
-    sample_name: &str,
-    query: &str,
-) -> Result<Vec<ModelRegionMatch>, String> {
-    let user_region = Region::parse(query).map_err(|error| error.to_string())?;
-    let region = translate_user_region(&user_region);
-    let mut errors = Vec::new();
-    let matches = resolve_model_matches(
-        conn,
-        collection_name,
-        sample_name,
-        &region,
-        query,
-        &mut errors,
-    );
-    if matches.is_empty() {
-        return Err(errors
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| format!("no region matched {query}")));
-    }
-    Ok(matches)
 }
 
 /// Resolve an already translated `region`, recording a failure other than "not found" in

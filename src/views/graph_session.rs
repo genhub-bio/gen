@@ -5,7 +5,9 @@
 //! controller through the same methods.
 
 use std::{
-    collections::HashMap,
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    mem,
     path::{Path, PathBuf},
 };
 
@@ -26,6 +28,10 @@ use thiserror::Error;
 
 use crate::views::{
     annotation_files::{AnnotationFileEntry, load_annotation_file_entries},
+    annotation_search::{
+        RegionSearchIndexCache, RegionSearchMatch, RegionSearchRequest,
+        resolve_region_search_matches, resolve_selected_search_match,
+    },
     annotation_track::AnnotationSpan,
     annotations::{AnnotationFileTrackRequest, AnnotationQuery, load_annotation_file_track},
     gen_graph_controller::{ClickOutcome, GenGraphController},
@@ -36,7 +42,7 @@ use crate::views::{
     },
     path_scale::ScalePlacement,
     png_export::{MAX_SCALE, write_cropped_png, write_uncropped_png},
-    region_match::{ModelRegionMatch, activate_region, resolve_model_region_matches},
+    region_match::activate_region,
 };
 
 /// Why a session operation failed, split the way bindings report it: a bad argument is a
@@ -143,6 +149,8 @@ pub struct GraphPage {
     /// Set once the first draw has loaded every annotation file. Listing the files before that
     /// draw leaves the loading to it.
     annotation_files_initialized: bool,
+    /// Annotation file indexes read by earlier searches.
+    search_indexes: RegionSearchIndexCache,
 }
 
 /// Which kind of annotation track a [`TrackSummary`] is: a group stored in the graph database
@@ -244,6 +252,7 @@ impl GraphPage {
             annotation_groups_loaded: false,
             annotation_files: Vec::new(),
             annotation_files_initialized: false,
+            search_indexes: RegionSearchIndexCache::default(),
         })
     }
 
@@ -357,51 +366,81 @@ pub fn annotation_style(color: Color) -> PathStyle {
 }
 
 impl GraphPage {
-    /// Match `query` against the model regions of this page's sample, the browser's region
-    /// search. Matches on other block groups of the sample are kept so the caller can say where
-    /// they are, but only matches on this page can be activated.
+    /// Match `query` against the model regions of this page's sample and the names in the
+    /// annotation files it shows, the browser's region search. Matches on other block groups of
+    /// the sample are kept so the caller can say where they are, but only matches on this page
+    /// can be activated.
     pub fn search_regions(
         &mut self,
         query: &str,
-    ) -> Result<Vec<ModelRegionMatch>, GraphSessionError> {
-        let block_group = self
-            .controller
-            .block_group()
-            .ok_or_else(|| GraphSessionError::operation("No block group is open"))?;
-        let collection_name = block_group.collection_name.clone();
-        let sample_name = block_group.sample_name.clone();
-        let conn = self
-            .controller
-            .database_mut()
-            .connection()
-            .map_err(operation_error)?;
-        resolve_model_region_matches(&conn, &collection_name, &sample_name, query)
-            .map_err(GraphSessionError::operation)
+    ) -> Result<Vec<RegionSearchMatch>, GraphSessionError> {
+        self.with_search_request(|request| resolve_region_search_matches(request, query))
     }
 
     /// Centre the view on `search_match` and highlight it, replacing any earlier search
     /// highlight. The zoom level stays as the reader set it.
     pub fn activate_region_match(
         &mut self,
-        search_match: &ModelRegionMatch,
+        search_match: &RegionSearchMatch,
     ) -> Result<(), GraphSessionError> {
-        let block_group = &search_match.region.block_group;
-        if self.block_group_id() != Some(block_group.id) {
+        let selected = self.with_search_request(|request| {
+            resolve_selected_search_match(request, search_match.clone())
+        })?;
+        let region = selected
+            .resolved_region()
+            .map_err(GraphSessionError::operation)?;
+        if self.block_group_id() != Some(region.block_group.id) {
             return Err(GraphSessionError::operation(format!(
                 "That match is on {}; open that page to show it",
-                block_group.name
+                region.block_group.name
             )));
         }
         let mut database = self.controller.database_mut().clone();
         let workspace = database.workspace().clone();
         let conn = database.connection().map_err(operation_error)?;
-        activate_region(
-            &mut self.controller,
-            &search_match.region,
-            &conn,
-            &workspace,
-        )
-        .map_err(GraphSessionError::operation)
+        activate_region(&mut self.controller, region, &conn, &workspace)
+            .map_err(GraphSessionError::operation)
+    }
+
+    /// Run `search` against this page's block group and shown annotation files.
+    fn with_search_request<T>(
+        &mut self,
+        search: impl FnOnce(&RegionSearchRequest<'_>) -> Result<T, String>,
+    ) -> Result<T, GraphSessionError> {
+        let block_group = self
+            .controller
+            .block_group()
+            .ok_or_else(|| GraphSessionError::operation("No block group is open"))?
+            .clone();
+        let mut database = self.controller.database_mut().clone();
+        let workspace = database.workspace().clone();
+        let conn = database.connection().map_err(operation_error)?;
+        self.sync_annotation_files(&conn);
+        let annotation_files = self
+            .annotation_files
+            .iter()
+            .map(|file| file.entry.clone())
+            .collect::<Vec<_>>();
+        let shown_files = self
+            .annotation_files
+            .iter()
+            .filter(|file| file.shown)
+            .map(|file| file.entry.file_addition.id)
+            .collect::<HashSet<_>>();
+        let index_cache = RefCell::new(mem::take(&mut self.search_indexes));
+        let result = search(&RegionSearchRequest {
+            conn: &conn,
+            workspace: &workspace,
+            collection_name: &block_group.collection_name,
+            sample_name: &block_group.sample_name,
+            block_group: &block_group,
+            history_ref: None,
+            annotation_files: &annotation_files,
+            active_annotation_files: &shown_files,
+            index_cache: &index_cache,
+        });
+        self.search_indexes = index_cache.into_inner();
+        result.map_err(GraphSessionError::operation)
     }
 
     /// Whether Python has already set up this page's annotation groups.
@@ -1429,6 +1468,24 @@ mod tests {
         assert!(page.controller.overlays_mut().iter().any(
             |overlay| matches!(&overlay.source, OverlaySource::Track(name) if name == "features.bed")
         ));
+        let matches = page
+            .search_regions("eatur")
+            .expect("should search the file through the source");
+        assert_eq!(
+            matches
+                .iter()
+                .map(|search_match| search_match.label.as_str())
+                .collect::<Vec<_>>(),
+            ["feature (file annotation: features.bed)"]
+        );
+        page.activate_region_match(&matches[0])
+            .expect("should show the file annotation");
+        assert!(
+            page.controller
+                .overlays_mut()
+                .iter()
+                .any(|overlay| matches!(overlay.source, OverlaySource::Search))
+        );
         // An unindexed record has no ranges to read, so it is unavailable.
         let mut unindexed = load_annotation_file_entries(conn, None)
             .into_iter()

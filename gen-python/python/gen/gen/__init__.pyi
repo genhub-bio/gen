@@ -2381,7 +2381,11 @@ class SequenceGraph:
         >>> graph.locus(4, 8).sequence
         'CCCC'
         """
-    def region(self, region: builtins.str) -> Locus:
+    def region(
+        self,
+        region: builtins.str,
+        annotation_files: typing.Optional[typing.Sequence[builtins.str]] = None,
+    ) -> Locus:
         r"""
         The `Locus` a region string names, without editing anything.
 
@@ -2389,10 +2393,18 @@ class SequenceGraph:
         half-open interval along its current path. Use the result to read ``.sequence``, to pass to
         an editing method, or to move a widget with ``go_to()``.
 
+        Names are looked up in the database. To also find a name from an imported GFF3 or BED
+        file, list the file in ``annotation_files``. A file says which sequence its coordinates are
+        on but not which sample, so listing it asserts that it fits this sequence graph. The name
+        must match exactly, and coordinates after it (``"thrA:0-10"``) count from the start of the
+        annotation.
+
         Parameters
         ----------
         region : str
-            The region, such as ``"chr1:100-110"``.
+            The region, such as ``"chr1:100-110"`` or ``"thrA"``.
+        annotation_files : list of str, optional
+            Imported annotation files to search by name, under the names they were imported as.
 
         Returns
         -------

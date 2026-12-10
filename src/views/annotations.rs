@@ -33,7 +33,12 @@ use gen_models::{
     file_types::FileTypes,
     reference_alias::ReferenceAlias,
 };
-use noodles::{bed, bgzf, core::Region, csi, gff, tabix};
+use noodles::{
+    bed, bgzf,
+    core::Region,
+    csi::{self, BinningIndex as _},
+    gff, tabix,
+};
 use petgraph::graphmap::DiGraphMap;
 use tempfile::NamedTempFile;
 
@@ -452,58 +457,52 @@ fn resolve_local_annotation_file_path(
 }
 
 /// Local paths for an annotation source and its coordinate and attribute indexes.
-#[cfg(all(feature = "cli", not(target_os = "emscripten")))]
-pub(super) struct AnnotationSearchPaths {
-    pub(super) source_path: PathBuf,
-    pub(super) coordinate_index_path: PathBuf,
-    pub(super) attribute_index_path: PathBuf,
+/// Returns a local path to an asset that has to be read whole, such as an index, fetching it
+/// into `cache_subdirectory` from the asset reader source or its remote URI when needed.
+pub(super) fn materialize_annotation_asset(
+    workspace: &Workspace,
+    asset: &AnnotationAssetEntry,
+    cache_subdirectory: &str,
+) -> Result<PathBuf, Box<dyn Error>> {
+    if !LocalAssetUri::is_local_path_or_file_uri(&asset.asset_uri) {
+        return cache_remote_annotation_asset(workspace, asset, cache_subdirectory);
+    }
+    if let Some(path) = resolve_local_annotation_file_path(workspace, asset) {
+        return Ok(path);
+    }
+    cache_asset_from_source(workspace, asset, cache_subdirectory)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("annotation index asset is unavailable: {}", asset.asset_uri),
+        )
+        .into()
+    })
 }
 
-/// Resolves the source and both recorded indexes needed for GAI-backed region search.
-///
-/// Remote assets are materialized only when a selected file actually needs to be searched.
-#[cfg(all(feature = "cli", not(target_os = "emscripten")))]
-pub(super) fn resolve_annotation_search_paths(
+/// The records of an indexed annotation file overlapping `start..end` of one reference, as
+/// text. Only the blocks holding them are read.
+pub(super) fn read_annotation_window(
     workspace: &Workspace,
-    entry: &AnnotationFileEntry,
-) -> Result<Option<AnnotationSearchPaths>, Box<dyn Error>> {
-    let (Some(coordinate_index), Some(attribute_index)) = (
-        entry.index_file_addition.as_ref(),
-        entry.attribute_index_file_addition.as_ref(),
-    ) else {
-        return Ok(None);
+    file_addition: &AnnotationAssetEntry,
+    index: AnnotationCoordinateIndex,
+    reference_name: &str,
+    (start, end): (i64, i64),
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let local_path = resolve_local_annotation_file_path(workspace, file_addition);
+    let read = IndexedRead {
+        reference_name,
+        file_type: file_addition.file_type,
+        checksum: file_addition.checksum,
+        query: AnnotationQuery::Window(start, end),
     };
-    if !matches!(
-        entry.file_addition.file_type,
-        FileTypes::Gff3 | FileTypes::Bed
-    ) {
-        return Ok(None);
-    }
-
-    let resolve_path = |asset: &AnnotationAssetEntry, cache_subdirectory: &str| {
-        if LocalAssetUri::is_local_path_or_file_uri(&asset.asset_uri) {
-            resolve_local_annotation_file_path(workspace, asset).ok_or_else(|| {
-                Box::new(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "annotation search asset is unavailable: {}",
-                        asset.asset_uri
-                    ),
-                )) as Box<dyn Error>
-            })
-        } else {
-            cache_remote_annotation_asset(workspace, asset, cache_subdirectory)
-        }
-    };
-
-    let source_path = resolve_path(&entry.file_addition, "annotation-search-sources")?;
-    let coordinate_index_path = resolve_path(coordinate_index, "annotation-search-indexes")?;
-    let attribute_index_path = resolve_path(attribute_index, "annotation-search-attributes")?;
-    Ok(Some(AnnotationSearchPaths {
-        source_path,
-        coordinate_index_path,
-        attribute_index_path,
-    }))
+    load_indexed_annotation_bytes(
+        workspace,
+        file_addition,
+        local_path.as_deref(),
+        index,
+        &read,
+    )
+    .map(|records| records.bytes)
 }
 
 /// Builds the stable filename used when a remote annotation or index is cached locally.
@@ -657,9 +656,38 @@ fn cache_asset_from_source(
 }
 
 #[derive(Clone)]
-enum AnnotationCoordinateIndex {
+pub(super) enum AnnotationCoordinateIndex {
     Csi(csi::Index),
     Tabix(tabix::Index),
+}
+
+impl AnnotationCoordinateIndex {
+    /// The reference names the index covers, in the order that numbers them. An attribute
+    /// index refers to references by that number.
+    pub(super) fn reference_names(&self) -> Vec<String> {
+        let header = match self {
+            Self::Csi(index) => index.header(),
+            Self::Tabix(index) => index.header(),
+        };
+        header
+            .map(|header| {
+                header
+                    .reference_sequence_names()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// How many bases the index's smallest chunk spans.
+    pub(super) fn chunk_width(&self) -> i64 {
+        let min_shift = match self {
+            Self::Csi(index) => index.min_shift(),
+            Self::Tabix(index) => index.min_shift(),
+        };
+        1 << min_shift
+    }
 }
 
 /// Finds a conventional sibling CSI or TBI index for a local annotation.
@@ -707,25 +735,7 @@ fn load_annotation_index(
             .index_file_addition
             .as_ref()
             .expect("should have coordinate index file addition");
-        if LocalAssetUri::is_local_path_or_file_uri(&index_file_addition.asset_uri) {
-            match resolve_local_annotation_file_path(workspace, index_file_addition) {
-                Some(path) => path,
-                None => {
-                    cache_asset_from_source(workspace, index_file_addition, "annotation-indexes")?
-                        .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!(
-                                "annotation index asset is unavailable: {}",
-                                index_file_addition.asset_uri
-                            ),
-                        )
-                    })?
-                }
-            }
-        } else {
-            cache_remote_annotation_asset(workspace, index_file_addition, "annotation-indexes")?
-        }
+        materialize_annotation_asset(workspace, index_file_addition, "annotation-indexes")?
     } else {
         let Some(annotation_path) = annotation_path else {
             return Ok(None);
@@ -739,7 +749,9 @@ fn load_annotation_index(
     Ok(Some(read_coordinate_index(&index_path)?))
 }
 
-fn read_coordinate_index(index_path: &FsPath) -> Result<AnnotationCoordinateIndex, Box<dyn Error>> {
+pub(super) fn read_coordinate_index(
+    index_path: &FsPath,
+) -> Result<AnnotationCoordinateIndex, Box<dyn Error>> {
     let mut reader = bgzf::io::Reader::new(File::open(index_path)?);
     let mut magic = [0; 4];
     reader.read_exact(&mut magic)?;

@@ -47,6 +47,84 @@ class AnnotationFileTests(RepositoryTestCase):
 
         self.assertTrue(len(annotation.locus.sequence) > 0)
 
+    def file_region(self, region, filename="genes"):
+        return self.graph.region(region, annotation_files=[filename])
+
+    def test_region_finds_a_feature_in_a_named_file(self):
+        locus = self.file_region(LABELLED_FEATURE)
+
+        self.assertEqual(locus.sequence, self.graph.region("m123:4-20").sequence)
+
+    def test_region_counts_coordinates_from_the_feature_start(self):
+        locus = self.file_region(f"{LABELLED_FEATURE}:2-6")
+
+        self.assertEqual(locus.sequence, self.graph.region("m123:6-10").sequence)
+
+    def test_region_and_edits_ignore_files_that_were_not_named(self):
+        for lookup in (
+            lambda: self.graph.region(LABELLED_FEATURE),
+            lambda: self.graph.replace(LABELLED_FEATURE, "TT"),
+        ):
+            with self.assertRaisesRegex(ValueError, "cannot resolve region"):
+                lookup()
+
+    def test_region_rejects_an_unknown_annotation_file(self):
+        with self.assertRaisesRegex(ValueError, "no annotation file named 'missing'"):
+            self.file_region(LABELLED_FEATURE, "missing")
+
+    def test_region_needs_the_whole_file_feature_name(self):
+        with self.assertRaisesRegex(ValueError, "cannot resolve region 'foo'"):
+            self.file_region("foo")
+
+    def test_region_prefers_a_database_annotation_over_a_file_feature(self):
+        [motif] = self.graph.search("GGAACACA", sequence_kind="exact")
+        self.graph.add_annotation(motif, LABELLED_FEATURE)
+
+        self.assertEqual(self.file_region(LABELLED_FEATURE).sequence, motif.sequence)
+
+    def test_edits_take_a_locus_found_in_a_file(self):
+        reference = self.graph.region("m123:0-34").sequence
+
+        self.graph.replace(self.file_region(LABELLED_FEATURE), "TT")
+
+        [edited] = self.graph.all_sequences()
+        self.assertEqual(str(edited), reference[:4] + "TT" + reference[20:])
+
+    def test_region_joins_the_parts_of_a_file_feature(self):
+        self.import_features(
+            "parts.gff3",
+            ["5\t8\t.\t+\t.\tName=split", "13\t16\t.\t+\t.\tName=split"],
+        )
+
+        self.assertEqual(
+            self.file_region("split", "parts.gff3").sequence,
+            self.graph.region("m123:4-8").sequence
+            + self.graph.region("m123:12-16").sequence,
+        )
+
+    def test_region_counts_records_on_the_same_bases_once(self):
+        self.import_features(
+            "twice.gff3",
+            ["5\t8\t.\t+\t.\tID=gene;gene=dnaA", "5\t8\t.\t+\t.\tID=cds;gene=dnaA"],
+        )
+
+        self.assertEqual(len(self.file_region("dnaA", "twice.gff3").sequence), 4)
+
+    def test_region_rejects_a_name_on_overlapping_records(self):
+        self.import_features(
+            "overlap.gff3",
+            ["5\t12\t.\t+\t.\tName=twin", "9\t16\t.\t+\t.\tName=twin"],
+        )
+
+        with self.assertRaisesRegex(ValueError, "overlapping records"):
+            self.file_region("twin", "overlap.gff3")
+
+    def import_features(self, filename, columns):
+        path = self.root / filename
+        records = "".join(f"m123\ttest\tgene\t{record}\n" for record in columns)
+        path.write_text(f"##gff-version 3\n{records}")
+        self.repository.import_annotations(str(path), name=filename)
+
     def test_annotations_keep_database_ones_beside_file_features(self):
         [locus] = self.graph.search("GGAACACA", sequence_kind="exact")
         self.graph.add_annotation(locus, "motif", track="motifs")

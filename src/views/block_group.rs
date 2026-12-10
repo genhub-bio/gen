@@ -2199,12 +2199,13 @@ mod tests {
         is_region_search_command, starting_controller,
     };
     use crate::views::{
+        annotation_search::resolve_region_search_matches,
         gen_graph_controller::{GenGraphController, teleport_through_wormhole},
         graph_database::GraphDatabase,
         graph_overlay::has_path_overlay,
         junction_projection::ProjectedGraph,
         lazy_graph_source::tests::setup_labelled_chain_block_group,
-        region_search::{resolve_region_search_matches, search_request_fixture},
+        region_search::search_request_fixture,
     };
 
     #[test]
