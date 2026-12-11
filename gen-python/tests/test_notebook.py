@@ -60,6 +60,7 @@ class FakeRemoteRepository:
         self.asset_source_calls = []
         self.asset_source_error = None
         self.asset_source_clears = 0
+        self._browser_asset_storage_scope = None
 
     @property
     def current_branch(self):
@@ -324,6 +325,19 @@ class SignedAssetUrlTests(unittest.TestCase):
             "&X-Goog-Expires=900&X-Goog-Signature=local-signature"
         )
 
+    def _signed_r2_url(
+        self, origin, bucket="private-assets", *, repository="repository"
+    ):
+        signed_date = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        return (
+            f"{origin}/{bucket}/repos/test/{repository}/.gen/assets/{'a' * 64}.none.bgz"
+            f"?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+            f"&X-Amz-Credential=test%2F{signed_date[:8]}%2Fauto%2Fs3%2Faws4_request"
+            f"&X-Amz-Date={signed_date}&X-Amz-Expires=900"
+            "&X-Amz-SignedHeaders=host&X-Amz-Security-Token=fixture-session-token"
+            f"&X-Amz-Signature={'b' * 64}"
+        )
+
     def test_loopback_storage_urls_are_accepted_only_for_loopback_repositories(self):
         local_repository_urls = (
             "http://localhost:3000/api/repos/test/repository",
@@ -392,6 +406,62 @@ class SignedAssetUrlTests(unittest.TestCase):
                     BrowserFileError, "safe, expiring storage URL"
                 ):
                     signed_url_expiration(storage_url, repository_url, "reference.fa")
+
+    def test_sigv4_url_must_match_the_granted_r2_origin_bucket_and_repository(self):
+        endpoint = "https://account.r2.cloudflarestorage.com"
+        scope = ("private-assets", endpoint)
+        valid_url = self._signed_r2_url(endpoint)
+        expires_at = signed_url_expiration(
+            valid_url, REPOSITORY_URL, "reference.fa", scope
+        )
+        self.assertGreater(expires_at, datetime.now(timezone.utc))
+
+        invalid_urls = (
+            self._signed_r2_url("https://other-account.r2.cloudflarestorage.com"),
+            self._signed_r2_url(endpoint, bucket="other-bucket"),
+            self._signed_r2_url(endpoint, repository="other-repository"),
+            valid_url + "&X-Amz-Expires=3600",
+            valid_url.replace("X-Amz-Expires=900", "X-Amz-Expires=604801"),
+            valid_url.replace(
+                "X-Amz-Signature=", "X-Amz-Signature=short&X-Amz-Signature="
+            ),
+            valid_url + "&X-Goog-Signature=legacy",
+        )
+        for storage_url in invalid_urls:
+            with self.subTest(storage_url=storage_url.split("?", 1)[0]):
+                with self.assertRaisesRegex(
+                    BrowserFileError, "safe, expiring storage URL"
+                ):
+                    signed_url_expiration(
+                        storage_url, REPOSITORY_URL, "reference.fa", scope
+                    )
+
+    def test_floci_sigv4_urls_require_exact_loopback_endpoint_and_local_repo(self):
+        repository_url = "http://localhost:3000/api/repos/test/repository"
+        endpoint = "http://127.0.0.1:14567"
+        scope = ("genhub-test-data", endpoint)
+        expires_at = signed_url_expiration(
+            self._signed_r2_url(endpoint, bucket="genhub-test-data"),
+            repository_url,
+            "reference.fa",
+            scope,
+        )
+        self.assertGreater(expires_at, datetime.now(timezone.utc))
+
+        with self.assertRaisesRegex(BrowserFileError, "safe, expiring storage URL"):
+            signed_url_expiration(
+                self._signed_r2_url("http://127.0.0.1:4566", bucket="genhub-test-data"),
+                repository_url,
+                "reference.fa",
+                scope,
+            )
+        with self.assertRaisesRegex(BrowserFileError, "safe, expiring storage URL"):
+            signed_url_expiration(
+                self._signed_r2_url(endpoint, bucket="genhub-test-data"),
+                REPOSITORY_URL,
+                "reference.fa",
+                scope,
+            )
 
 
 class CaptureWidget:
@@ -515,11 +585,24 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
                 f"{self._asset_url_counter}:{path}".encode()
             ).hexdigest()
             signed_date = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            url = (
-                "https://storage.googleapis.com/repos/test/repository/.gen/assets/"
-                f"{signature}.none.bgz?X-Goog-Date={signed_date}"
-                f"&X-Goog-Expires=900&X-Goog-Signature={signature}"
-            )
+            storage_scope = getattr(repository, "_browser_asset_storage_scope", None)
+            if storage_scope is None:
+                url = (
+                    "https://storage.googleapis.com/repos/test/repository/.gen/assets/"
+                    f"{signature}.none.bgz?X-Goog-Date={signed_date}"
+                    f"&X-Goog-Expires=900&X-Goog-Signature={signature}"
+                )
+            else:
+                bucket, endpoint = storage_scope
+                url = (
+                    f"{endpoint}/{bucket}/repos/test/repository/.gen/assets/"
+                    f"{signature}.none.bgz?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+                    f"&X-Amz-Credential=test%2F{signed_date[:8]}%2Fus-east-1"
+                    f"%2Fs3%2Faws4_request&X-Amz-Date={signed_date}"
+                    "&X-Amz-Expires=900&X-Amz-SignedHeaders=host"
+                    "&X-Amz-Security-Token=fixture-session-token"
+                    f"&X-Amz-Signature={signature}"
+                )
             self._asset_urls[url] = (repository, asset, path)
             files.append(
                 {
@@ -1017,6 +1100,45 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(BrowserFileError, "session is closed"):
             await open_stream.read(1)
         self.assertTrue(active_reader.cancelled)
+
+    async def test_floci_r2_file_url_and_body_read_use_the_exact_storage_scope(self):
+        path = "reads/remote-r2.fa"
+        payload = b">r2\nACGTACGT\n"
+        repository = FakeRemoteRepository()
+        asset = FakeAsset(path)
+        repository.asset_views["main"] = [asset]
+        repository.asset_views["a" * 40] = [asset]
+        repository._browser_asset_storage_scope = (
+            "genhub-test-data",
+            "http://127.0.0.1:14567",
+        )
+        self.remote_asset_contents[path] = payload
+        self.asset_sizes[path] = len(payload)
+        repository_url = "http://127.0.0.1:4445/api/repos/test/repository"
+
+        with (
+            patch("gen.browser._browser_origin", return_value="http://127.0.0.1:4445"),
+            patch(
+                "gen.Repository",
+                SimpleNamespace(open_remote_graph=lambda *_args, **_kwargs: repository),
+            ),
+        ):
+            session = await gen.NotebookSession.open(repository_url)
+        self.addCleanup(session.close)
+        self.opened_repositories.append(repository)
+
+        file = session.files[path]
+        signed_url = await file.url()
+        self.assertEqual(session.repository_url, repository_url)
+        self.assertTrue(
+            str(signed_url).startswith(
+                "http://127.0.0.1:14567/genhub-test-data/repos/test/repository/"
+                ".gen/assets/"
+            )
+        )
+        self.assertNotIn("X-Amz-Security-Token", repr(signed_url))
+        self.assertEqual(await file.read(len(payload)), payload)
+        self.assertEqual(self.asset_body_requests, [path])
 
     async def test_local_edits_keep_matching_published_assets_readable(self):
         with patch(

@@ -335,6 +335,7 @@ mod tests {
             },
             publish_url: format!("{origin}/signed-publish?signature=secret"),
             abort_url: format!("{origin}/signed-abort?signature=secret"),
+            write_credentials: None,
         };
 
         let error = publish_direct_push(&capability)

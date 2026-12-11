@@ -447,6 +447,14 @@ class NotebookSession:
         self._file_refs_hash: str | None = None
         self._manifest_loaded_hash: str | None = None
         self._published_file_metadata: dict[str, dict[str, Any]] = {}
+        try:
+            self._asset_storage_scope = getattr(
+                repository, "_browser_asset_storage_scope", None
+            )
+        except Exception:
+            raise NotebookSessionError(
+                "Could not read repository asset storage scope"
+            ) from None
         self._asset_source_ref: tuple[str, str] | None = None
         self._closed = False
 
@@ -1008,7 +1016,10 @@ class NotebookSession:
                 continue
             try:
                 expires_at = signed_url_expiration(
-                    response_file.get("url"), self.repository_url, path
+                    response_file.get("url"),
+                    self.repository_url,
+                    path,
+                    self._asset_storage_scope,
                 )
             except BrowserFileError:
                 # External URI references and malformed URLs are not storage capabilities.

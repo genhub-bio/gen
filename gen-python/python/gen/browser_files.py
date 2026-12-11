@@ -87,7 +87,7 @@ async def fetch_repository_files(
 
 
 async def fetch_asset_response(url: str) -> Any:
-    """Fetch a signed GCS asset without cookies or redirect forwarding."""
+    """Fetch a signed storage asset without cookies or redirect forwarding."""
     return await _fetch_browser(url, credentials="omit", mode="cors")
 
 
@@ -125,58 +125,184 @@ def _is_loopback_http_url(url: str) -> bool:
         return False
 
 
-def signed_url_expiration(url: Any, repository_url: str, logical_path: str) -> datetime:
-    """Accept short-lived GCS URLs, or loopback storage URLs for local development."""
+def _url_origin(parts: Any) -> str:
+    scheme = parts.scheme.lower()
+    host = parts.hostname
+    if scheme not in {"http", "https"} or host is None:
+        raise ValueError
+    host = host.casefold()
+    if ":" in host:
+        host = f"[{host}]"
+    port = parts.port
+    if port is not None and not (
+        (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    ):
+        return f"{scheme}://{host}:{port}"
+    return f"{scheme}://{host}"
+
+
+def _storage_scope_values(storage_scope: Any) -> tuple[str, str] | None:
+    if storage_scope is None:
+        return None
+    if (
+        not isinstance(storage_scope, (tuple, list))
+        or len(storage_scope) != 2
+        or not all(isinstance(value, str) and value for value in storage_scope)
+    ):
+        raise ValueError
+    bucket, endpoint = storage_scope
+    parts = urlsplit(endpoint)
+    if (
+        parts.username is not None
+        or parts.password is not None
+        or parts.path not in {"", "/"}
+        or parts.query
+        or parts.fragment
+    ):
+        raise ValueError
+    origin = _url_origin(parts)
+    if parts.scheme.lower() == "http" and not _is_loopback_http_url(endpoint):
+        raise ValueError
+    return bucket, origin
+
+
+def _asset_path_is_scoped(
+    path: str, *, bucket: str | None, namespace: str, slug: str
+) -> bool:
+    components = [unquote(component) for component in path.split("/")]
+    if components and components[0] == "":
+        components.pop(0)
+    if any(
+        component in {".", ".."} or "/" in component or "\\" in component
+        for component in components
+    ):
+        return False
+    expected = ["repos", namespace, slug, ".gen", "assets"]
+    if bucket is not None:
+        return (
+            len(components) == 7
+            and components[:6] == [bucket, *expected]
+            and bool(components[6])
+        )
+    return any(
+        components[index : index + len(expected)] == expected
+        for index in range(max(0, len(components) - len(expected) + 1))
+    )
+
+
+def _sigv4_expiration(query: dict[str, list[str]]) -> datetime:
+    if any(
+        len(values) != 1 for key, values in query.items() if key.startswith("x-amz-")
+    ):
+        raise ValueError
+
+    def single(name: str) -> str:
+        values = query.get(name, [])
+        if len(values) != 1 or not values[0]:
+            raise ValueError
+        return values[0]
+
+    if (
+        single("x-amz-algorithm") != "AWS4-HMAC-SHA256"
+        or single("x-amz-signedheaders").casefold() != "host"
+        or len(single("x-amz-signature")) != 64
+        or any(
+            character not in "0123456789abcdefABCDEF"
+            for character in single("x-amz-signature")
+        )
+    ):
+        raise ValueError
+    single("x-amz-credential")
+    token = query.get("x-amz-security-token")
+    if token is not None and (len(token) != 1 or not token[0]):
+        raise ValueError
+    expires_in = int(single("x-amz-expires"))
+    if not 0 < expires_in <= 604800:
+        raise ValueError
+    signed_at = datetime.strptime(single("x-amz-date"), "%Y%m%dT%H%M%SZ").replace(
+        tzinfo=timezone.utc
+    )
+    if signed_at > datetime.now(timezone.utc) + timedelta(seconds=60):
+        raise ValueError
+    return signed_at + timedelta(seconds=expires_in)
+
+
+def signed_url_expiration(
+    url: Any,
+    repository_url: str,
+    logical_path: str,
+    storage_scope: tuple[str, str] | None = None,
+) -> datetime:
+    """Accept scoped GCS or SigV4 URLs, including exact local R2 development endpoints."""
     if not isinstance(url, str):
         raise BrowserFileError("Repository file does not have a signed storage URL")
     try:
         parts = urlsplit(url)
-        host = (parts.hostname or "").lower()
         local_repository = _is_loopback_http_url(repository_url)
-        google_storage = (
-            parts.scheme.lower() == "https" and host == "storage.googleapis.com"
-        )
-        local_storage = (
-            local_repository
-            and parts.scheme.lower() in {"http", "https"}
-            and _is_loopback_http_url(url)
-        )
-        if (
-            parts.username is not None
-            or parts.password is not None
-            or not (google_storage or local_storage)
-        ):
+        scope = _storage_scope_values(storage_scope)
+        if parts.username is not None or parts.password is not None or parts.fragment:
             raise ValueError
 
+        expected_origin = None
+        if scope is None:
+            host = (parts.hostname or "").lower()
+            google_storage = (
+                parts.scheme.lower() == "https" and host == "storage.googleapis.com"
+            )
+            local_storage = (
+                local_repository
+                and parts.scheme.lower() in {"http", "https"}
+                and _is_loopback_http_url(url)
+            )
+            if not (google_storage or local_storage):
+                raise ValueError
+            bucket = None
+        else:
+            bucket, expected_origin = scope
+            actual_origin = _url_origin(parts)
+            if actual_origin != expected_origin:
+                raise ValueError
+            if _is_loopback_http_url(url) and not local_repository:
+                raise ValueError
+            if parts.scheme.lower() == "http" and (
+                not local_repository or not _is_loopback_http_url(url)
+            ):
+                raise ValueError
+            if urlsplit(storage_scope[1]).scheme.lower() != parts.scheme.lower():
+                raise ValueError
+
         namespace, slug = _repository_identity(repository_url)
-        url_components = [unquote(component) for component in parts.path.split("/")]
-        expected_prefix = ["repos", namespace, slug, ".gen", "assets"]
-        if not any(
-            url_components[index : index + len(expected_prefix)] == expected_prefix
-            for index in range(max(0, len(url_components) - len(expected_prefix) + 1))
-        ):
-            raise ValueError
-        if any(
-            component in {".", ".."} or "/" in component or "\\" in component
-            for component in url_components
+        if not _asset_path_is_scoped(
+            parts.path, bucket=bucket, namespace=namespace, slug=slug
         ):
             raise ValueError
 
         query = {
-            key.casefold(): values for key, values in parse_qs(parts.query).items()
+            key.casefold(): values
+            for key, values in parse_qs(parts.query, keep_blank_values=True).items()
         }
-        signature = query.get("x-goog-signature", [""])[0]
-        signed_date = query.get("x-goog-date", [""])[0]
-        expires_in = int(query.get("x-goog-expires", ["0"])[0])
-        if not signature or not signed_date or not 0 < expires_in <= 3600:
-            raise ValueError
-        signed_at = datetime.strptime(signed_date, "%Y%m%dT%H%M%SZ").replace(
-            tzinfo=timezone.utc
-        )
-        expires_at = signed_at + timedelta(seconds=expires_in)
-        now = datetime.now(timezone.utc)
-        if signed_at > now + timedelta(seconds=60):
-            raise ValueError
+        if any(key.startswith("x-amz-") for key in query):
+            if any(key.startswith("x-goog-") for key in query):
+                raise ValueError
+            expires_at = _sigv4_expiration(query)
+        else:
+            if (
+                scope is not None
+                and expected_origin != "https://storage.googleapis.com"
+            ):
+                raise ValueError
+            signature = query.get("x-goog-signature", [""])[0]
+            signed_date = query.get("x-goog-date", [""])[0]
+            expires_in = int(query.get("x-goog-expires", ["0"])[0])
+            if not signature or not signed_date or not 0 < expires_in <= 3600:
+                raise ValueError
+            signed_at = datetime.strptime(signed_date, "%Y%m%dT%H%M%SZ").replace(
+                tzinfo=timezone.utc
+            )
+            expires_at = signed_at + timedelta(seconds=expires_in)
+            now = datetime.now(timezone.utc)
+            if signed_at > now + timedelta(seconds=60):
+                raise ValueError
     except (TypeError, ValueError, IndexError):
         raise BrowserFileError(
             f"Repository file {logical_path!r} does not have a safe, expiring storage URL"

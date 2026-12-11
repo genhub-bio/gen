@@ -31,6 +31,13 @@ pub struct AssetReadRequest<'asset> {
 /// A source is attached only to workspaces that explicitly opt into remote asset reads. The
 /// source controls which published branch snapshot its IDs and URLs may resolve against.
 pub trait AssetReaderSource: Send + Sync {
+    /// Returns the public bucket and endpoint origin used for remote asset reads, if any.
+    ///
+    /// This identifies the storage service without exposing credentials or signed URLs.
+    fn public_storage_scope(&self) -> Option<(String, String)> {
+        None
+    }
+
     /// Pins future asset reads to a verified published branch and commit hash.
     ///
     /// # Errors

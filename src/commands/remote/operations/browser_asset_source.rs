@@ -100,10 +100,10 @@ impl BrowserAssetSource {
     }
 }
 
-/// Extracts the GCS bucket and exact object-storage origin from a validated CAB URI.
+/// Extracts the bucket and exact object-storage origin from a validated CAB URI.
 ///
-/// The default endpoint is Google's HTTPS storage host. An explicit HTTP endpoint is accepted
-/// only for loopback development and local fake-GCS tests.
+/// GCS keeps its default Google endpoint. S3 requires an explicit endpoint so signed object URLs
+/// can be restricted to the same R2 or local-compatible service that owns the graph.
 ///
 /// # Errors
 ///
@@ -119,15 +119,19 @@ pub(super) fn cloud_storage_scope(uri: &str) -> io::Result<(String, String)> {
     let (bucket, _) = location
         .split_once('/')
         .ok_or_else(|| invalid_source("invalid CAB storage URI"))?;
-    if scheme != "gcs" || bucket.is_empty() {
+    if !matches!(scheme, "gcs" | "s3") || bucket.is_empty() {
         return Err(invalid_source("invalid CAB storage URI"));
     }
     let mut endpoints = url::form_urlencoded::parse(query.as_bytes())
         .filter(|(name, _)| name == "endpoint")
         .map(|(_, value)| value.into_owned());
-    let endpoint = endpoints
-        .next()
-        .unwrap_or_else(|| "https://storage.googleapis.com".to_string());
+    let endpoint = match (scheme, endpoints.next()) {
+        ("gcs", Some(endpoint)) => endpoint,
+        ("gcs", None) => "https://storage.googleapis.com".to_string(),
+        ("s3", Some(endpoint)) => endpoint,
+        ("s3", None) => return Err(invalid_source("S3 CAB storage requires an endpoint")),
+        _ => return Err(invalid_source("invalid CAB storage URI")),
+    };
     if endpoints.next().is_some() {
         return Err(invalid_source("duplicate CAB storage endpoint"));
     }
@@ -136,6 +140,10 @@ pub(super) fn cloud_storage_scope(uri: &str) -> io::Result<(String, String)> {
 }
 
 impl AssetReaderSource for BrowserAssetSource {
+    fn public_storage_scope(&self) -> Option<(String, String)> {
+        Some((self.inner.bucket.clone(), self.inner.storage_origin.clone()))
+    }
+
     fn set_ref(&self, branch: &str, snapshot_hash: &str) -> io::Result<()> {
         validate_branch(branch)?;
         let snapshot_hash = DoltHashId::try_from(snapshot_hash)
@@ -287,6 +295,9 @@ fn fetch_manifest(
             branch: &pin.branch,
             from_commit: None,
             to_commit: Some(&pin.snapshot_hash),
+            transfer_id: None,
+            upload_sizes: None,
+            max_part_size_bytes: None,
         },
         login_origin,
     )
@@ -320,6 +331,7 @@ fn validate_signed_asset_url(
         || parsed.password().is_some()
         || parsed.fragment().is_some()
         || parsed.query().is_none_or(str::is_empty)
+        || !valid_sigv4_query(&parsed)
     {
         return Err(invalid_source("GenHub returned an invalid asset URL"));
     }
@@ -378,15 +390,22 @@ fn is_loopback_host(host: &str) -> bool {
             .is_ok_and(|address| address.is_loopback())
 }
 
-/// Refreshes Google signed URLs before expiry and treats malformed expiry data as stale.
+/// Refreshes Google and SigV4 signed URLs before expiry and treats malformed expiry data as stale.
 fn signed_url_near_expiry(url: &str) -> bool {
     let Ok(parsed) = Url::parse(url) else {
         return true;
     };
     let query = parsed.query_pairs().collect::<HashMap<_, _>>();
-    let (Some(date), Some(seconds)) = (query.get("X-Goog-Date"), query.get("X-Goog-Expires"))
-    else {
-        return false;
+    let google_date = query.get("X-Goog-Date");
+    let google_expires = query.get("X-Goog-Expires");
+    let s3_date = query.get("X-Amz-Date");
+    let s3_expires = query.get("X-Amz-Expires");
+    let (date, seconds) = match (google_date, google_expires, s3_date, s3_expires) {
+        (Some(date), Some(seconds), None, None) | (None, None, Some(date), Some(seconds)) => {
+            (date, seconds)
+        }
+        (None, None, None, None) => return false,
+        _ => return true,
     };
     let Ok(date) = NaiveDateTime::parse_from_str(date, "%Y%m%dT%H%M%SZ") else {
         return true;
@@ -401,6 +420,25 @@ fn signed_url_near_expiry(url: &str) -> bool {
         return true;
     };
     expires_at <= Utc::now() + chrono::Duration::seconds(30)
+}
+
+/// Requires complete SigV4 expiry and signature parameters when an S3 URL uses them.
+fn valid_sigv4_query(url: &Url) -> bool {
+    let query = url.query_pairs().collect::<HashMap<_, _>>();
+    if !query.keys().any(|key| key.starts_with("X-Amz-")) {
+        return true;
+    }
+    let (Some(date), Some(seconds), Some(signature)) = (
+        query.get("X-Amz-Date"),
+        query.get("X-Amz-Expires"),
+        query.get("X-Amz-Signature"),
+    ) else {
+        return false;
+    };
+    if signature.is_empty() || NaiveDateTime::parse_from_str(date, "%Y%m%dT%H%M%SZ").is_err() {
+        return false;
+    }
+    seconds.parse::<u32>().is_ok_and(|seconds| seconds > 0)
 }
 
 /// Rejects a lookup if its captured ref or generation no longer matches the live source.
@@ -631,6 +669,61 @@ mod tests {
     }
 
     #[test]
+    fn test_s3_signed_asset_url_is_bound_to_r2_bucket_repository_and_archive_name() {
+        let source = BrowserAssetSource::new(
+            RepositoryRemote::parse("https://genhub.example/api/repos/alice/graph")
+                .expect("should parse repository URL"),
+            "cab-bucket".to_string(),
+            "https://account.r2.cloudflarestorage.com",
+            "main",
+            DoltHashId([1; 20]),
+        )
+        .expect("should create an R2 asset source");
+        assert_eq!(
+            source.public_storage_scope(),
+            Some((
+                "cab-bucket".to_string(),
+                "https://account.r2.cloudflarestorage.com".to_string()
+            ))
+        );
+        let valid_url = "https://account.r2.cloudflarestorage.com/cab-bucket/repos/alice/graph/.gen/assets/abc.fa.bgz?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=temporary&X-Amz-Date=29990101T000000Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=short";
+        validate_signed_asset_url(&source.inner, valid_url, "abc.fa.bgz")
+            .expect("should accept the R2 URL scoped to this repository asset");
+
+        let encoded_source = BrowserAssetSource::new(
+            RepositoryRemote::parse(
+                "https://genhub.example/api/repos/alice%40example.com/graph%20name",
+            )
+            .expect("should parse percent-encoded repository identity"),
+            "cab-bucket".to_string(),
+            "https://account.r2.cloudflarestorage.com",
+            "main",
+            DoltHashId([1; 20]),
+        )
+        .expect("should create an R2 asset source with an encoded repository identity");
+        validate_signed_asset_url(
+            &encoded_source.inner,
+            "https://account.r2.cloudflarestorage.com/cab-bucket/repos/alice%40example.com/graph%20name/.gen/assets/abc.fa.bgz?X-Amz-Date=29990101T000000Z&X-Amz-Expires=900&X-Amz-Signature=short",
+            "abc.fa.bgz",
+        )
+        .expect("should accept a correctly scoped URL for an encoded repository identity");
+
+        for invalid_url in [
+            "https://account.r2.cloudflarestorage.com/other-bucket/repos/alice/graph/.gen/assets/abc.fa.bgz?X-Amz-Date=29990101T000000Z&X-Amz-Expires=900&X-Amz-Signature=short",
+            "https://account.r2.cloudflarestorage.com/cab-bucket/repos/alice/other/.gen/assets/abc.fa.bgz?X-Amz-Date=29990101T000000Z&X-Amz-Expires=900&X-Amz-Signature=short",
+            "https://other.r2.cloudflarestorage.com/cab-bucket/repos/alice/graph/.gen/assets/abc.fa.bgz?X-Amz-Date=29990101T000000Z&X-Amz-Expires=900&X-Amz-Signature=short",
+            "https://account.r2.cloudflarestorage.com/cab-bucket/repos/alice/graph/.gen/assets/other.fa.bgz?X-Amz-Date=29990101T000000Z&X-Amz-Expires=900&X-Amz-Signature=short",
+            "https://account.r2.cloudflarestorage.com/cab-bucket/repos/alice/graph/.gen/assets/abc.fa.bgz?X-Amz-Date=29990101T000000Z&X-Amz-Expires=900",
+            "https://account.r2.cloudflarestorage.com/cab-bucket/repos/alice/graph/.gen/assets/abc.fa.bgz?X-Amz-Date=invalid&X-Amz-Expires=900&X-Amz-Signature=short",
+        ] {
+            assert!(
+                validate_signed_asset_url(&source.inner, invalid_url, "abc.fa.bgz").is_err(),
+                "accepted an unsafe R2 URL"
+            );
+        }
+    }
+
+    #[test]
     fn local_gcs_urls_are_bound_to_the_explicit_loopback_cab_endpoint() {
         let source = BrowserAssetSource::new(
             RepositoryRemote::parse("https://genhub.example/api/repos/alice/graph")
@@ -721,6 +814,18 @@ mod tests {
         assert!(signed_url_near_expiry(
             "https://storage.googleapis.com/bucket/object?X-Goog-Date=29990101T000000Z&X-Goog-Expires=9223372036854775807"
         ));
+        assert!(signed_url_near_expiry(
+            "https://account.r2.cloudflarestorage.com/bucket/object?X-Amz-Date=20200101T000000Z&X-Amz-Expires=60&X-Amz-Signature=expired"
+        ));
+        assert!(!signed_url_near_expiry(
+            "https://account.r2.cloudflarestorage.com/bucket/object?X-Amz-Date=29990101T000000Z&X-Amz-Expires=900&X-Amz-Signature=current"
+        ));
+        assert!(signed_url_near_expiry(
+            "https://account.r2.cloudflarestorage.com/bucket/object?X-Amz-Date=29990101T000000Z&X-Amz-Expires=9223372036854775807&X-Amz-Signature=invalid"
+        ));
+        assert!(signed_url_near_expiry(
+            "https://account.r2.cloudflarestorage.com/bucket/object?X-Amz-Date=29990101T000000Z&X-Amz-Signature=incomplete"
+        ));
         assert!(!signed_url_near_expiry(
             "https://storage.googleapis.com/bucket/object?sig=x"
         ));
@@ -745,6 +850,39 @@ mod tests {
         );
         assert!(super::cloud_storage_scope(
             "gcs://bucket/.gen/graph_db/?vfs=blockcachevfs&endpoint=http%3A%2F%2Fstorage.example.test%3A4443"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_cloud_storage_scope_accepts_r2_and_local_s3_endpoints() {
+        assert_eq!(
+            super::cloud_storage_scope(
+                "s3://bucket/repos/alice/graph/.gen/graph_db/?vfs=blockcachevfs&region=auto&access_id=id&secret_access_key=secret&endpoint=https%3A%2F%2Faccount.r2.cloudflarestorage.com"
+            )
+            .expect("should accept the explicit R2 endpoint"),
+            (
+                "bucket".to_string(),
+                "https://account.r2.cloudflarestorage.com".to_string()
+            )
+        );
+        assert_eq!(
+            super::cloud_storage_scope(
+                "s3://bucket/repos/alice/graph/.gen/graph_db/?vfs=blockcachevfs&region=us-east-1&access_id=id&secret_access_key=secret&endpoint=http%3A%2F%2F127.0.0.1%3A14567"
+            )
+            .expect("should accept the loopback Floci endpoint"),
+            ("bucket".to_string(), "http://127.0.0.1:14567".to_string())
+        );
+        assert!(super::cloud_storage_scope(
+            "s3://bucket/repos/alice/graph/.gen/graph_db/?vfs=blockcachevfs&region=auto&access_id=id&secret_access_key=secret"
+        )
+        .is_err());
+        assert!(super::cloud_storage_scope(
+            "s3://bucket/repos/alice/graph/.gen/graph_db/?vfs=blockcachevfs&region=auto&access_id=id&secret_access_key=secret&endpoint=https%3A%2F%2Faccount.r2.cloudflarestorage.com&endpoint=https%3A%2F%2Fother.r2.cloudflarestorage.com"
+        )
+        .is_err());
+        assert!(super::cloud_storage_scope(
+            "s3://bucket/repos/alice/graph/.gen/graph_db/?vfs=blockcachevfs&region=auto&access_id=id&secret_access_key=secret&endpoint=http%3A%2F%2Fstorage.example.test%3A14567"
         )
         .is_err());
     }

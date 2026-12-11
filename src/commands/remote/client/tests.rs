@@ -14,10 +14,11 @@ use uuid::Uuid;
 
 use super::{
     AssetTransferRequest, CapabilityRequest, CapabilityResponse, DirectPushCapability,
-    RemoteClientError, RemoteOperation, RepositoryRemote, SessionScope,
-    acquire_capability_with_store, acquire_capability_with_store_and_token,
+    MultipartAssetPartGrantRequest, RemoteClientError, RemoteOperation, RepositoryRemote,
+    SessionScope, acquire_capability_with_store, acquire_capability_with_store_and_token,
     authentication::{RequestAuthorization, TokenStore},
-    normalized_origin, same_repository_origin, send_asset_transfers,
+    normalized_origin, same_repository_origin, send_asset_multipart_part_grants,
+    send_asset_transfers,
 };
 use crate::commands::remote::AuthTokens;
 
@@ -406,6 +407,62 @@ fn test_push_capability_sends_idempotency_token_and_parses_direct_gcs_grant() {
 }
 
 #[test]
+fn test_direct_push_write_credentials_require_token_and_are_redacted() {
+    let capability = serde_json::json!({
+        "database_uri": "s3://bucket/repos/alice/example/.gen/graph_db/?access_id=read-id&secret_access_key=read-secret&session_token=read-token",
+        "token_expires_at": "2050-01-01T00:15:00Z",
+        "session_id": TEST_TRANSFER_ID,
+        "session_scope": {
+            "principal": "repository:repo-uuid",
+            "target_database": "default.db",
+            "operations": "push",
+        },
+        "publish_url": "https://genhub.bio/api/repos/alice/example/dolt/capability/publish",
+        "abort_url": "https://genhub.bio/api/repos/alice/example/dolt/capability/abort",
+        "write_credentials": {
+            "access_key_id": "write-access-id",
+            "secret_access_key": "write-secret-key",
+            "session_token": "write-session-token",
+        },
+    });
+    let capability = serde_json::from_value::<DirectPushCapability>(capability)
+        .expect("should parse the scoped S3 write credential tuple");
+    let debug = format!("{capability:?}");
+    for secret in [
+        "read-id",
+        "read-secret",
+        "read-token",
+        "write-access-id",
+        "write-secret-key",
+        "write-session-token",
+    ] {
+        assert!(!debug.contains(secret));
+    }
+    assert!(debug.contains("write_credentials: Some(DirectPushWriteCredentials"));
+
+    let invalid = serde_json::json!({
+        "database_uri": "s3://bucket/prefix/?access_id=read-id&secret_access_key=read-secret&session_token=read-token",
+        "token_expires_at": "2050-01-01T00:15:00Z",
+        "session_id": TEST_TRANSFER_ID,
+        "session_scope": {
+            "principal": "repository:repo-uuid",
+            "target_database": "default.db",
+            "operations": "push",
+        },
+        "publish_url": "https://genhub.bio/api/repos/alice/example/dolt/capability/publish",
+        "abort_url": "https://genhub.bio/api/repos/alice/example/dolt/capability/abort",
+        "write_credentials": {
+            "access_key_id": "write-access-id",
+            "secret_access_key": "write-secret-key",
+        },
+    });
+    assert!(
+        serde_json::from_value::<DirectPushCapability>(invalid).is_err(),
+        "a present write tuple must include the temporary session token"
+    );
+}
+
+#[test]
 fn test_direct_push_abort_url_is_required() {
     let capability = serde_json::json!({
         "database_uri": "gcs://bucket/prefix?access_token=secret",
@@ -516,4 +573,50 @@ fn test_multipart_part_grant_endpoint_is_bound_to_repository_origin() {
         &repository,
         "https://genhub.bio/api/repos/alice/example/asset-transfers/parts#fragment"
     ));
+}
+
+#[test]
+fn test_multipart_grants_forward_genhub_auth_and_redact_signed_urls() {
+    let body =
+        r#"{"parts":[{"part_number":1,"url":"https://r2.example/object?signature=part-secret"}]}"#;
+    let (origin, server) = mock_server(vec![(200, body.to_string())]);
+    let repository = repository(&origin);
+    let parts_url = format!("{origin}/api/repos/alice/example/dolt/capability/parts");
+    let request = MultipartAssetPartGrantRequest {
+        upload_token: "scoped-multipart-token",
+        part_numbers: &[1],
+    };
+
+    let response = send_asset_multipart_part_grants(
+        &Client::new(),
+        &parts_url,
+        &request,
+        RequestAuthorization::ApiKey("test-api-key"),
+    )
+    .expect("should request multipart part grants");
+    let requests = server.join().expect("mock GenHub should finish");
+
+    assert!(requests[0].starts_with("POST /api/repos/alice/example/dolt/capability/parts "));
+    assert!(
+        requests[0]
+            .to_ascii_lowercase()
+            .contains("x-api-key: test-api-key")
+    );
+    assert!(requests[0].contains("scoped-multipart-token"));
+    assert_eq!(response.parts[0].part_number, 1);
+    assert_eq!(
+        response.parts[0].url,
+        "https://r2.example/object?signature=part-secret"
+    );
+    assert!(!format!("{response:?}").contains("part-secret"));
+
+    let foreign_parts_url = "https://attacker.example/parts";
+    let error = super::acquire_asset_multipart_part_grants(
+        &repository,
+        foreign_parts_url,
+        &request,
+        no_interactive_login,
+    )
+    .expect_err("should reject a parts grant endpoint outside the GenHub origin");
+    assert!(!error.to_string().contains("part-secret"));
 }

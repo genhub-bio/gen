@@ -24,7 +24,7 @@ use url::Url;
 use super::{
     CapabilityTransportIdentity,
     browser_asset_source::{BrowserAssetSource, cloud_storage_scope},
-    capability::ReadCapabilityTokenCache,
+    capability::{ReadCapabilityS3Cache, ReadCapabilityTokenCache},
     ensure_graph_remote, normalize_cloud_open_authorization_error, safe_transfer_error,
     validate_capability_transport_identity,
 };
@@ -56,7 +56,7 @@ pub struct BrowserGraphOpen {
 ///
 /// The read capability is acquired and refreshed here so its bearer URL is never returned to
 /// Python, stored in workspace configuration, or embedded in the graph's Dolt remote. The private
-/// cache accepts local SQL and Dolt changes while preventing those writes from reaching GCS.
+/// cache accepts local SQL and Dolt changes while preventing those writes from reaching storage.
 ///
 /// # Errors
 ///
@@ -83,13 +83,7 @@ pub fn open_browser_graph(
     let mut capability_identity = CapabilityTransportIdentity::default();
     let cloud_uri = validate_capability_transport_identity(read_url, &mut capability_identity)
         .map_err(|_| "GenHub returned an invalid graph read capability".to_string())?;
-    let initial_token = cloud_uri
-        .gcs_access_token()
-        .map(str::to_string)
-        .ok_or_else(|| "GenHub returned an invalid graph read capability".to_string())?;
     let initial_expiry: DateTime<Utc> = capability.expires_at;
-    let token_cache = ReadCapabilityTokenCache::new(initial_token, initial_expiry, Utc::now())
-        .map_err(|_| "GenHub returned an invalid graph read capability".to_string())?;
     let identity = cloud_uri.identity();
     let mut local_uri = Url::parse(cloud_uri.as_str())
         .map_err(|_| "GenHub returned an invalid graph read capability".to_string())?;
@@ -103,53 +97,108 @@ pub fn open_browser_graph(
         .query_pairs_mut()
         .append_pair("local_writes_only", "true");
 
-    let refresh_repository = repository.clone();
-    let refresh_callback = move |_storage: &str,
-                                 _project: &str,
-                                 _container: &str,
-                                 reason: AuthRefreshReason| {
-        token_cache.auth_token(reason, || {
-            let request = CapabilityRequest {
-                operation: RemoteOperation::Clone,
-                branch: None,
-                force: false,
-            };
-            let capability = acquire_capability(&refresh_repository, &request, login_origin)
-                .map_err(|_| AuthError("GenHub rejected graph capability renewal".to_string()))?;
-            let read_url = capability
-                .remote_url
-                .as_deref()
-                .ok_or_else(|| AuthError("GenHub did not renew graph access".to_string()))?;
-            let refreshed_uri = rusqlite::blockcachevfs::CloudConnectionUri::parse(read_url)
-                .map_err(|_| {
-                    AuthError("GenHub returned an invalid graph capability".to_string())
-                })?;
-            if refreshed_uri.identity() != identity {
-                return Err(AuthError(
-                    "GenHub changed the graph capability scope during renewal".to_string(),
-                ));
-            }
-            let token = refreshed_uri
-                .gcs_access_token()
-                .map(str::to_string)
-                .ok_or_else(|| {
-                    AuthError("GenHub returned an invalid graph capability".to_string())
-                })?;
-            Ok((token, capability.expires_at))
-        })
-    };
-
     // This owner registers the named VFS and retains its scoped auth refresh callback. Dolt
     // queries use a second credential-free file URI so this handle can remain a separate lifetime
     // guard across graph refreshes.
-    let anchor = Connection::open_with_flags_and_cloud_auth_refresh(
-        local_uri.as_str(),
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        refresh_callback,
-    )
-    .map_err(|error| {
+    let read_flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let anchor_result = if let Some(initial_credentials) = cloud_uri.s3_credentials() {
+        let credentials_cache =
+            ReadCapabilityS3Cache::new(initial_credentials, initial_expiry, Utc::now())
+                .map_err(|_| "GenHub returned an invalid graph read capability".to_string())?;
+        let refresh_repository = repository.clone();
+        let expected_identity = identity.clone();
+        Connection::open_with_flags_and_s3_auth_refresh(
+            local_uri.as_str(),
+            read_flags,
+            move |_storage, _account, _container, reason| {
+                credentials_cache.credential(reason, || {
+                    let request = CapabilityRequest {
+                        operation: RemoteOperation::Clone,
+                        branch: None,
+                        force: false,
+                    };
+                    let capability =
+                        acquire_capability(&refresh_repository, &request, login_origin).map_err(
+                            |_| AuthError("GenHub rejected graph capability renewal".to_string()),
+                        )?;
+                    let read_url = capability.remote_url.as_deref().ok_or_else(|| {
+                        AuthError("GenHub did not renew graph access".to_string())
+                    })?;
+                    let refreshed_uri = rusqlite::blockcachevfs::CloudConnectionUri::parse(
+                        read_url,
+                    )
+                    .map_err(|_| {
+                        AuthError("GenHub returned an invalid graph capability".to_string())
+                    })?;
+                    if refreshed_uri.identity() != expected_identity {
+                        return Err(AuthError(
+                            "GenHub changed the graph capability scope during renewal".to_string(),
+                        ));
+                    }
+                    let credentials = refreshed_uri.s3_credentials().ok_or_else(|| {
+                        AuthError("GenHub returned an invalid graph capability".to_string())
+                    })?;
+                    Ok((credentials, capability.expires_at))
+                })
+            },
+        )
+    } else {
+        let initial_token = cloud_uri
+            .gcs_access_token()
+            .map(str::to_string)
+            .ok_or_else(|| "GenHub returned an invalid graph read capability".to_string())?;
+        let token_cache = ReadCapabilityTokenCache::new(initial_token, initial_expiry, Utc::now())
+            .map_err(|_| "GenHub returned an invalid graph read capability".to_string())?;
+        let refresh_repository = repository.clone();
+        let refresh_callback =
+            move |_storage: &str, _project: &str, _container: &str, reason: AuthRefreshReason| {
+                token_cache.credential(reason, || {
+                    let request = CapabilityRequest {
+                        operation: RemoteOperation::Clone,
+                        branch: None,
+                        force: false,
+                    };
+                    let capability =
+                        acquire_capability(&refresh_repository, &request, login_origin).map_err(
+                            |_| AuthError("GenHub rejected graph capability renewal".to_string()),
+                        )?;
+                    let read_url = capability.remote_url.as_deref().ok_or_else(|| {
+                        AuthError("GenHub did not renew graph access".to_string())
+                    })?;
+                    let refreshed_uri = rusqlite::blockcachevfs::CloudConnectionUri::parse(
+                        read_url,
+                    )
+                    .map_err(|_| {
+                        AuthError("GenHub returned an invalid graph capability".to_string())
+                    })?;
+                    if refreshed_uri.identity() != identity {
+                        return Err(AuthError(
+                            "GenHub changed the graph capability scope during renewal".to_string(),
+                        ));
+                    }
+                    let token = refreshed_uri
+                        .gcs_access_token()
+                        .map(str::to_string)
+                        .ok_or_else(|| {
+                            AuthError("GenHub returned an invalid graph capability".to_string())
+                        })?;
+                    if token.is_empty() {
+                        return Err(AuthError(
+                            "GenHub returned an invalid graph capability".to_string(),
+                        ));
+                    }
+                    Ok((token, capability.expires_at))
+                })
+            };
+        Connection::open_with_flags_and_cloud_auth_refresh(
+            local_uri.as_str(),
+            read_flags,
+            refresh_callback,
+        )
+    };
+    let anchor = anchor_result.map_err(|error| {
         let error = normalize_cloud_open_authorization_error(error);
         let code = error
             .sqlite_error()
