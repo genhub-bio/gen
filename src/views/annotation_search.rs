@@ -33,11 +33,12 @@ use noodles::gff;
 
 use crate::views::{
     annotation_files::{AnnotationAssetEntry, AnnotationFileEntry, load_annotation_file_entries},
+    annotation_groups::AnnotationGroupEntry,
     annotations::{
         AnnotationCoordinateIndex, materialize_annotation_asset, read_annotation_window,
         read_coordinate_index,
     },
-    region_match::{resolve_model_matches, translate_user_region},
+    region_match::{ModelRegionMatch, resolve_model_matches, translate_user_region},
 };
 
 /// A region a search found, with the text to list it by. A match from an annotation file is
@@ -91,6 +92,8 @@ pub(super) struct RegionSearchRequest<'a> {
     pub(super) history_ref: Option<&'a str>,
     pub(super) annotation_files: &'a [AnnotationFileEntry],
     pub(super) active_annotation_files: &'a HashSet<HashId>,
+    /// Annotation group tracks the reader has switched off, whose annotations aren't searched.
+    pub(super) hidden_annotation_groups: &'a [AnnotationGroupEntry],
     pub(super) index_cache: &'a RefCell<RegionSearchIndexCache>,
 }
 
@@ -204,20 +207,21 @@ pub(super) fn resolve_region_search_matches(
     } else {
         literal_file_records
     };
-    let mut matches = resolve_model_matches(
+    let model_matches = resolve_model_matches(
         request.conn,
         request.collection_name,
         request.sample_name,
         &region,
         query,
         &mut file_search_errors,
-    )
-    .into_iter()
-    .map(|model_match| RegionSearchMatch {
-        label: model_match.label,
-        target: RegionSearchTarget::Resolved(Box::new(model_match.region)),
-    })
-    .collect::<Vec<_>>();
+    );
+    let mut matches = without_hidden_groups(request, model_matches)?
+        .into_iter()
+        .map(|model_match| RegionSearchMatch {
+            label: model_match.label,
+            target: RegionSearchTarget::Resolved(Box::new(model_match.region)),
+        })
+        .collect::<Vec<_>>();
 
     for file_records in file_records {
         matches.push(RegionSearchMatch {
@@ -240,6 +244,39 @@ pub(super) fn resolve_region_search_matches(
     }
 
     Ok(matches)
+}
+
+/// Drop the annotations a hidden group track would have drawn, and the accessions they name, so
+/// search offers only what the plot can show.
+fn without_hidden_groups(
+    request: &RegionSearchRequest<'_>,
+    matches: Vec<ModelRegionMatch>,
+) -> Result<Vec<ModelRegionMatch>, String> {
+    let mut hidden_annotations = HashSet::new();
+    let mut hidden_accessions = HashSet::new();
+    for group in request.hidden_annotation_groups {
+        let annotations = Annotation::query_by_group_and_block_group(
+            request.conn,
+            &group.name,
+            &group.source_block_group_id,
+            request.history_ref,
+        )
+        .map_err(|error| error.to_string())?;
+        for annotation in annotations {
+            hidden_annotations.insert(annotation.id);
+            hidden_accessions.insert(annotation.accession_id);
+        }
+    }
+    Ok(matches
+        .into_iter()
+        .filter(
+            |found| match (&found.region.annotation, &found.region.accession) {
+                (Some(annotation), _) => !hidden_annotations.contains(&annotation.id),
+                (None, Some(accession)) => !hidden_accessions.contains(&accession.id),
+                (None, None) => true,
+            },
+        )
+        .collect())
 }
 
 fn searchable_reference_names(
@@ -755,6 +792,7 @@ pub fn resolve_file_annotation_region(
         history_ref: None,
         annotation_files: &annotation_files,
         active_annotation_files: &HashSet::new(),
+        hidden_annotation_groups: &[],
         index_cache: &index_cache,
     };
     let reference_names = searchable_reference_names(&request)?;

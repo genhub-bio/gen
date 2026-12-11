@@ -303,15 +303,6 @@ impl AnnotationLoadCoordinator {
         self.in_flight.is_some() || !self.pending.is_empty() || !self.ready_results.is_empty()
     }
 
-    pub(super) fn has_current_work_for_file(&self, file_id: HashId) -> bool {
-        self.pending.iter().any(|pending| {
-            pending.identity.entry.file_addition.id == file_id && self.is_current(&pending.identity)
-        }) || self.in_flight.as_ref().is_some_and(|in_flight| {
-            in_flight.identity.entry.file_addition.id == file_id
-                && self.is_current(&in_flight.identity)
-        })
-    }
-
     pub(super) fn has_current_request_covering(&self, file_id: HashId, position: i64) -> bool {
         let covers = |identity: &AnnotationLoadIdentity| {
             identity.entry.file_addition.id == file_id
@@ -513,6 +504,14 @@ mod tests {
         wait_for_result(&mut coordinator)
     }
 
+    fn has_current_work_for_file(coordinator: &AnnotationLoadCoordinator, file_id: HashId) -> bool {
+        let pending = coordinator.pending.iter().map(|job| &job.identity);
+        let in_flight = coordinator.in_flight.iter().map(|load| &load.identity);
+        pending.chain(in_flight).any(|identity| {
+            identity.entry.file_addition.id == file_id && coordinator.is_current(identity)
+        })
+    }
+
     #[test]
     fn test_worker_matches_active_feature_branch_and_read_only_history() {
         let (context, block_group, current_entry, history_ref) = setup_annotation_file();
@@ -651,7 +650,7 @@ mod tests {
             !coordinator.is_current(&queued_identity),
             "turning a file off should invalidate its queued activation"
         );
-        assert!(!coordinator.has_current_work_for_file(file_id));
+        assert!(!has_current_work_for_file(&coordinator, file_id));
 
         coordinator.queue_activation(annotation_spec(
             &block_group,
@@ -738,7 +737,7 @@ mod tests {
         );
         coordinator.cancel_pending_reloads(file_id);
         assert!(
-            !coordinator.has_current_work_for_file(file_id),
+            !has_current_work_for_file(&coordinator, file_id),
             "an A result that covers the current viewport should discard obsolete B work"
         );
     }

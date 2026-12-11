@@ -1185,8 +1185,14 @@ impl GenGraphController {
         &mut self,
         change: impl FnOnce(&mut Vec<GraphOverlay>) -> T,
     ) -> T {
+        self.change_in_place(|controller| change(controller.overlays_mut()))
+    }
+
+    /// [`Self::change_overlays_in_place`] for a change that goes through the controller, such
+    /// as switching an annotation group.
+    pub fn change_in_place<T>(&mut self, change: impl FnOnce(&mut Self) -> T) -> T {
         let offsets = self.capture_view_offsets();
-        let result = change(self.overlays_mut());
+        let result = change(self);
         self.apply_overlays();
         self.restore_view_offsets(offsets);
         result

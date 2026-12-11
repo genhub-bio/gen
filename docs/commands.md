@@ -191,8 +191,16 @@ gen view <graph> --sample <sample> --png plot.png
 gen view <graph> --query <query> --base <base> --png diff.png
 ```
 
-The plot is drawn without a terminal, including annotations, then trimmed of
-blank rows and columns, leaving a one-cell margin. `--png-columns` (default 600)
+The plot is drawn without a terminal, including the annotations stored in the
+repository's database, then trimmed of blank rows and columns, leaving a one-cell
+margin. Annotation files are left out unless named, because a file does not record
+which sample it was written against:
+
+```sh
+gen view <graph> --sample <sample> --png plot.png --annotation-file genes
+```
+
+`--png-columns` (default 600)
 and `--png-rows` (default 300) set the canvas size in terminal cells before
 trimming, so a larger value shows more of the graph. The default canvas is large enough to
 capture most graphs whole. A cell is 10 by 22 logical pixels. `--png-scale` (default 2, up to
