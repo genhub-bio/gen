@@ -71,7 +71,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use crc32c::crc32c_append;
 use flate2::read::MultiGzDecoder;
 use gen_core::{
@@ -113,22 +113,38 @@ use uuid::Uuid;
 
 mod capability;
 mod direct_gcs;
+mod direct_push;
+mod direct_s3;
 mod push_lock;
+mod push_session;
 
 use capability::{
-    PushCapabilityRenewal, PushTransferLease, acquire_push_session_renewal, transfer_authorization,
+    PushCapabilityRenewal, PushTransferLease, acquire_push_session_renewal, s3_read_auth_refresh,
+    transfer_authorization,
 };
-use direct_gcs::{
-    PushGraphTransferError, PushGraphTransferRequest, is_non_fast_forward_push_error,
+use direct_push::{
+    AssetUploadMode, AssetUploadPlan, DirectStorageProvider, PushAssetAuthorization,
     run_push_graph_transfer,
 };
+use push_session::PushGraphTransferError;
+
+pub(super) struct PushGraphTransferRequest<'request> {
+    pub(super) graph: &'request GraphConnection,
+    pub(super) remote: &'request Remote,
+    pub(super) branch: &'request str,
+    pub(super) force: bool,
+    pub(super) idempotency_token: Uuid,
+    pub(super) expected_transfer_id: Option<Uuid>,
+    pub(super) destination_hash: &'request DoltHashId,
+    pub(super) progress: &'request TransferProgress,
+}
 
 use crate::{
     commands::remote::{
         client::{
-            AssetTransferCompletionRequest, AssetTransferRequest, AssetUploadReceipt,
-            RemoteClientError, RemoteOperation, RepositoryRemote, acquire_asset_transfers,
-            complete_asset_transfers,
+            AssetTransfer, AssetTransferCompletionRequest, AssetTransferRequest,
+            AssetUploadReceipt, MultipartAssetUploadReceipt, RemoteClientError, RemoteOperation,
+            RepositoryRemote, acquire_asset_transfers, complete_asset_transfers,
         },
         login_origin,
         progress::{
@@ -257,16 +273,36 @@ struct CapabilityTransportIdentity {
 fn capability_graph_remote(
     remote_url: &str,
     identity: &mut CapabilityTransportIdentity,
+    remote: &Remote,
+    operation: RemoteOperation,
+    branch: Option<&str>,
+    force: bool,
+    expires_at: DateTime<Utc>,
 ) -> Result<CapabilityGraphRemote, SqlError> {
     let cloud_uri = validate_capability_transport_identity(remote_url, identity)?;
     let read_flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let cloud_server = RemoteServer::start_with_options(
-        Path::new(cloud_uri.as_str()),
-        &RemoteServerOptions::new().database_open_flags(read_flags),
-    )
-    .map_err(normalize_cloud_open_authorization_error)?;
+    let options = RemoteServerOptions::new().database_open_flags(read_flags);
+    let options = if let Some(credentials) = cloud_uri.s3_credentials() {
+        let callback = s3_read_auth_refresh(
+            remote.clone(),
+            operation,
+            branch.map(str::to_string),
+            force,
+            cloud_uri.identity(),
+            credentials,
+            expires_at,
+        )
+        .map_err(|_| changed_capability_scope_error())?;
+        options.s3_auth_refresh(move |_storage, _account, _container, reason| {
+            callback(_storage, _account, _container, reason)
+        })
+    } else {
+        options
+    };
+    let cloud_server = RemoteServer::start_with_options(Path::new(cloud_uri.as_str()), &options)
+        .map_err(normalize_cloud_open_authorization_error)?;
     Ok(CapabilityGraphRemote {
         url: cloud_server.database_url(DEFAULT_GRAPH_DB_NAME),
         _cloud_server: cloud_server,
@@ -425,7 +461,19 @@ fn run_graph_transfer(
             )
             .into());
         };
-        let transfer_result = match capability_graph_remote(remote_url, &mut capability_identity) {
+        let transfer_result = match capability_graph_remote(
+            remote_url,
+            &mut capability_identity,
+            remote,
+            operation,
+            Some(branch),
+            force,
+            authorization
+                .capability_response
+                .as_ref()
+                .map(|response| response.expires_at)
+                .unwrap_or_else(Utc::now),
+        ) {
             Ok(graph_remote) => match ensure_graph_remote(graph, &remote.name, &graph_remote.url) {
                 Ok(()) => transfer(),
                 Err(error) => Err(error),
@@ -464,6 +512,10 @@ fn push_graph_branch(
     } else {
         push(graph, remote_name, branch)
     }
+}
+
+fn is_non_fast_forward_push_error(error: &SqlError) -> bool {
+    error.remote_failure_kind() == Some(RemoteFailureKind::NonFastForward)
 }
 
 fn push_graph_branch_with_progress(
@@ -549,20 +601,45 @@ fn sanitize_progress_label(name: &str) -> String {
         .collect()
 }
 
-fn upload_asset(
-    client: &Client,
+struct AssetUploadJob<'transfer> {
+    transfer: &'transfer AssetTransfer,
+    repository: &'transfer RepositoryRemote,
+    source_path: PathBuf,
+    provider: DirectStorageProvider,
+}
+
+struct AssetUploadResult {
+    receipt: AssetUploadReceipt,
+    multipart_upload: Option<MultipartAssetUploadReceipt>,
+}
+
+#[derive(Default)]
+struct AssetUploadResults {
+    receipts: Vec<AssetUploadReceipt>,
+    multipart_uploads: Vec<MultipartAssetUploadReceipt>,
+}
+
+fn validate_asset_upload_url(url: &str) -> Result<(), Box<dyn Error>> {
+    let parsed = Url::parse(url).map_err(|_| "asset upload capability has an invalid URL")?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("asset upload capability has an invalid URL".into());
+    }
+    Ok(())
+}
+
+fn asset_upload_source_path(
     workspace: &Workspace,
     asset: &AssetRef,
-    url: &str,
-    index: usize,
-    total: usize,
-    progress: &TransferProgress,
-) -> Result<AssetUploadReceipt, Box<dyn Error>> {
+) -> Result<PathBuf, Box<dyn Error>> {
     let relative_path = LocalAssetUri::path_from_uri(&asset.uri)
         .ok_or_else(|| format!("Invalid local asset URI: {}", asset.uri))?;
     let expected_checksum = asset_checksum(asset)?;
     let uri_path = LocalAssetUri::repo_relative_destination_path(workspace, &relative_path)?;
-    let source_path = if uri_path.is_file() {
+    Ok(if uri_path.is_file() {
         uri_path
     } else if asset.materialized_checksum.is_some() {
         materialization_destination_path(workspace, &asset.uri, Some(&expected_checksum), None)?
@@ -573,23 +650,25 @@ fn upload_asset(
             Some(&expected_checksum),
             asset.logical_path.as_deref(),
         )?
-    };
-    let length = fs::metadata(&source_path)?.len();
+    })
+}
+
+fn upload_asset(
+    client: &Client,
+    asset: &AssetRef,
+    job: AssetUploadJob<'_>,
+    index: usize,
+    total: usize,
+    progress: &TransferProgress,
+) -> Result<AssetUploadResult, Box<dyn Error>> {
+    let length = fs::metadata(&job.source_path)?.len();
     let progress = progress.asset_reporter(
         index,
         total,
-        progress_asset_name(asset, &source_path),
+        progress_asset_name(asset, &job.source_path),
         length,
     );
-    let result = upload_asset_with_progress(
-        client,
-        asset,
-        url,
-        source_path,
-        expected_checksum,
-        length,
-        &progress,
-    );
+    let result = upload_asset_with_progress(client, asset, job, length, &progress);
     if result.is_err() {
         progress.failed();
     }
@@ -599,61 +678,96 @@ fn upload_asset(
 fn upload_asset_with_progress(
     client: &Client,
     asset: &AssetRef,
-    url: &str,
-    source_path: PathBuf,
-    expected_checksum: Sha256Hash,
+    job: AssetUploadJob<'_>,
     length: u64,
     progress: &AssetUploadProgressReporter,
-) -> Result<AssetUploadReceipt, Box<dyn Error>> {
+) -> Result<AssetUploadResult, Box<dyn Error>> {
+    let expected_checksum = asset_checksum(asset)?;
     progress.checksum_started();
     let (actual_checksum, md5, crc32c) = {
         let _heartbeat = progress.heartbeat("scanning and checksumming the local asset");
-        calculate_upload_checksums(&source_path, progress)
+        calculate_upload_checksums(&job.source_path, progress)
     }
     .map_err(|error| {
         format!(
             "Unable to read asset {} at {}: {error}",
             asset.id,
-            source_path.display()
+            job.source_path.display()
         )
     })?;
     if actual_checksum != expected_checksum {
         return Err(format!(
             "Asset {} at {} does not match its recorded checksum",
             asset.id,
-            source_path.display()
+            job.source_path.display()
         )
         .into());
     }
-    let file = fs::File::open(&source_path)?;
-    if file.metadata()?.len() != length {
+    if fs::metadata(&job.source_path)?.len() != length {
         return Err(format!(
             "Asset {} at {} changed size while its checksum was being verified",
             asset.id,
-            source_path.display()
+            job.source_path.display()
         )
         .into());
     }
     progress.checksum_verified();
+    let upload_mode = match job.provider.upload_mode(job.transfer, length) {
+        Ok(mode) => mode,
+        Err(error) => {
+            if let Some(multipart) = job.transfer.multipart.as_ref() {
+                job.provider
+                    .abort_transfer(job.repository, asset.id, &multipart.upload_token);
+            }
+            return Err(error);
+        }
+    };
+    let (condition_header, condition_value) = match upload_mode {
+        AssetUploadMode::AlreadyPresent => {
+            progress.upload_already_present();
+            return Ok(AssetUploadResult {
+                receipt: AssetUploadReceipt {
+                    id: asset.id,
+                    crc32c,
+                },
+                multipart_upload: None,
+            });
+        }
+        AssetUploadMode::Multipart(multipart) => {
+            progress.upload_started();
+            let multipart_upload = job
+                .provider
+                .upload_multipart(client, asset, &job, multipart, length, progress)?;
+            progress.upload_accepted();
+            return Ok(AssetUploadResult {
+                receipt: AssetUploadReceipt {
+                    id: asset.id,
+                    crc32c,
+                },
+                multipart_upload: Some(multipart_upload),
+            });
+        }
+        AssetUploadMode::SinglePut {
+            condition_header,
+            condition_value,
+        } => (condition_header, condition_value),
+    };
+    validate_asset_upload_url(&job.transfer.url)?;
     progress.upload_started();
-    let request_body = UploadBodyReader::new(file, progress.clone());
+    let request_body = UploadBodyReader::new(fs::File::open(&job.source_path)?, progress.clone());
     let response = {
         let _heartbeat =
             progress.heartbeat("sending the asset request and waiting for storage acceptance");
         client
-            .put(url)
-            .header("content-type", "application/octet-stream")
-            // For GCS, content-md5 will be used as a server side integrity verification. It is ignored for
-            // composite objects (those > 5GB)
-            .header("content-md5", &md5)
-            .header("x-goog-if-generation-match", "0")
+            .put(&job.transfer.url)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .header("content-md5", md5)
+            .header(condition_header, condition_value)
             .body(Body::sized(request_body, length))
             .send()
             .map_err(|error| error.without_url())?
     };
-    if !response.status().is_success()
-        && response.status() != reqwest::StatusCode::PRECONDITION_FAILED
-    {
+    if !response.status().is_success() && response.status() != StatusCode::PRECONDITION_FAILED {
         return Err(format!(
             "Asset {} upload failed with HTTP {}",
             asset.id,
@@ -661,14 +775,17 @@ fn upload_asset_with_progress(
         )
         .into());
     }
-    if response.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+    if response.status() == StatusCode::PRECONDITION_FAILED {
         progress.upload_already_present();
     } else {
         progress.upload_accepted();
     }
-    Ok(AssetUploadReceipt {
-        id: asset.id,
-        crc32c,
+    Ok(AssetUploadResult {
+        receipt: AssetUploadReceipt {
+            id: asset.id,
+            crc32c,
+        },
+        multipart_upload: None,
     })
 }
 
@@ -683,6 +800,7 @@ pub(crate) enum DownloadAssetOutcome {
 struct AssetTransferRange<'commit> {
     from_commit: Option<&'commit DoltHashId>,
     previous_hash: Option<&'commit DoltHashId>,
+    materialized_at: Option<&'commit DoltHashId>,
     materialize: bool,
 }
 
@@ -694,6 +812,7 @@ struct AssetTransferTarget<'transfer> {
 
 struct AssetTransferRun<'transfer> {
     target: AssetTransferTarget<'transfer>,
+    push_authorization: Option<PushAssetAuthorization>,
     progress: &'transfer TransferProgress,
 }
 
@@ -1716,8 +1835,12 @@ fn transfer_assets(
     request: AssetTransferRun<'_>,
     mut complete_commit: impl FnMut(&DoltHashId) -> Result<(), Box<dyn Error>>,
     mut before_transfer: impl FnMut() -> Result<(), Box<dyn Error>>,
-) -> Result<Vec<AssetUploadReceipt>, Box<dyn Error>> {
-    let AssetTransferRun { target, progress } = request;
+) -> Result<AssetUploadResults, Box<dyn Error>> {
+    let AssetTransferRun {
+        target,
+        push_authorization: recorded_push_authorization,
+        progress,
+    } = request;
     let asset_history_heartbeat = progress.heartbeat("planning branch asset history");
     let commit_hash = hash_of(graph, target.history_ref)?;
     let range_assets: HashMap<_, _> =
@@ -1726,7 +1849,8 @@ fn transfer_assets(
             .map(|asset| (asset.id, asset))
             .collect();
     let materialized_asset_ids: HashSet<_> = if target.range.materialize {
-        AssetRef::get_materialized_assets_at(graph, None, Some(&commit_hash))?
+        let materialized_at = target.range.materialized_at.unwrap_or(&commit_hash);
+        AssetRef::get_materialized_assets_at(graph, None, Some(materialized_at))?
             .into_iter()
             .map(|asset| asset.id)
             .collect()
@@ -1796,10 +1920,25 @@ fn transfer_assets(
                 }
             }
         }
-        return Ok(Vec::new());
+        return Ok(AssetUploadResults::default());
     }
 
     let repository = RepositoryRemote::parse(&remote.url)?;
+    let push_authorization = if operation == RemoteOperation::Push {
+        Some(
+            recorded_push_authorization
+                .ok_or("push asset transfer has no active lease authorization")?,
+        )
+    } else {
+        None
+    };
+    let mut upload_plan = if let Some(authorization) = push_authorization {
+        authorization
+            .provider
+            .prepare_upload_plan(workspace, &assets)?
+    } else {
+        AssetUploadPlan::default()
+    };
     if operation == RemoteOperation::Push {
         let local_asset_count = assets.len();
         let asset_label = if local_asset_count == 1 {
@@ -1815,30 +1954,52 @@ fn transfer_assets(
             before_transfer()?;
         }
     }
+    let asset_transfer_request = if let Some(authorization) = push_authorization {
+        authorization.provider.asset_transfer_request(
+            operation,
+            target.branch,
+            target.range.from_commit,
+            Some(&commit_hash),
+            Some(authorization.transfer_id),
+            &upload_plan.sizes,
+        )
+    } else {
+        AssetTransferRequest {
+            operation,
+            branch: target.branch,
+            from_commit: target.range.from_commit,
+            to_commit: Some(&commit_hash),
+            transfer_id: None,
+            upload_sizes: None,
+            max_part_size_bytes: None,
+        }
+    };
     let response = {
         let _heartbeat = progress.heartbeat("requesting GenHub asset transfer URLs");
-        acquire_asset_transfers(
-            &repository,
-            &AssetTransferRequest {
-                operation,
-                branch: target.branch,
-                from_commit: target.range.from_commit,
-                to_commit: Some(&commit_hash),
-            },
-            login_origin,
-        )?
+        acquire_asset_transfers(&repository, &asset_transfer_request, login_origin)?
     };
     let client = Client::new();
-    for transfer in &response.assets {
-        if !range_assets.contains_key(&transfer.id) && !excluded_assets.contains_key(&transfer.id) {
-            return Err(format!(
-                "GenHub returned an asset transfer not present on branch '{}': {}",
-                target.branch, transfer.id
-            )
-            .into());
+    let unexpected_transfer = response.assets.iter().find(|transfer| {
+        !range_assets.contains_key(&transfer.id) && !excluded_assets.contains_key(&transfer.id)
+    });
+    if let Some(transfer) = unexpected_transfer {
+        if operation == RemoteOperation::Push
+            && let Some(authorization) = push_authorization
+        {
+            authorization
+                .provider
+                .abort_transfers(&repository, &response.assets);
         }
+        return Err(format!(
+            "GenHub returned an asset transfer not present on branch '{}': {}",
+            target.branch, transfer.id
+        )
+        .into());
     }
     if operation == RemoteOperation::Push {
+        let provider = push_authorization
+            .ok_or("push asset transfer has no active lease authorization")?
+            .provider;
         let upload_total = response
             .assets
             .iter()
@@ -1853,7 +2014,7 @@ fn transfer_assets(
             ));
         }
         let mut assets = assets;
-        let mut upload_receipts = Vec::new();
+        let mut upload_results = AssetUploadResults::default();
         let mut upload_index = 0;
         for transfer in response.assets {
             let Some(asset) = assets.remove(&transfer.id) else {
@@ -1863,19 +2024,45 @@ fn transfer_assets(
             {
                 let _heartbeat =
                     progress.heartbeat("refreshing the push lease before asset upload");
-                before_transfer()?;
+                if let Err(error) = before_transfer() {
+                    provider.abort_uploads(&repository, &upload_results.multipart_uploads);
+                    return Err(error);
+                }
             }
-            upload_receipts.push(upload_asset(
+            let source_path = match provider.take_upload_source(workspace, &asset, &mut upload_plan)
+            {
+                Ok(source_path) => source_path,
+                Err(error) => {
+                    provider.abort_uploads(&repository, &upload_results.multipart_uploads);
+                    return Err(error);
+                }
+            };
+            let upload_result = match upload_asset(
                 &client,
-                workspace,
                 &asset,
-                &transfer.url,
+                AssetUploadJob {
+                    transfer: &transfer,
+                    repository: &repository,
+                    source_path,
+                    provider,
+                },
                 upload_index,
                 upload_total,
                 progress,
-            )?);
+            ) {
+                Ok(result) => result,
+                Err(error) => {
+                    provider.abort_uploads(&repository, &upload_results.multipart_uploads);
+                    return Err(error);
+                }
+            };
+            upload_results.receipts.push(upload_result.receipt);
+            if let Some(multipart_upload) = upload_result.multipart_upload {
+                upload_results.multipart_uploads.push(multipart_upload);
+            }
         }
         if !assets.is_empty() {
+            provider.abort_uploads(&repository, &upload_results.multipart_uploads);
             return Err(format!(
                 "GenHub omitted {} local asset transfer(s) for branch '{}'",
                 assets.len(),
@@ -1883,7 +2070,7 @@ fn transfer_assets(
             )
             .into());
         }
-        return Ok(upload_receipts);
+        return Ok(upload_results);
     }
 
     let mut transfer_urls = response
@@ -1937,7 +2124,7 @@ fn transfer_assets(
         }
         complete_commit(&commit_hash)?;
     }
-    Ok(Vec::new())
+    Ok(AssetUploadResults::default())
 }
 
 pub fn clone_into_workspace(
@@ -2030,7 +2217,19 @@ pub fn clone_into_workspace(
             if remote.url.starts_with("file://") {
                 clone_remote(&graph, remote_url)
             } else {
-                match capability_graph_remote(remote_url, &mut capability_identity) {
+                match capability_graph_remote(
+                    remote_url,
+                    &mut capability_identity,
+                    remote,
+                    RemoteOperation::Clone,
+                    None,
+                    false,
+                    authorization
+                        .capability_response
+                        .as_ref()
+                        .map(|response| response.expires_at)
+                        .unwrap_or_else(Utc::now),
+                ) {
                     Ok(graph_remote) => clone_remote(&graph, &graph_remote.url),
                     Err(error) => Err(error),
                 }
@@ -2116,9 +2315,11 @@ pub fn clone_into_workspace(
                 range: AssetTransferRange {
                     from_commit: assets_transfer_checkpoint.as_ref(),
                     previous_hash: previous_hash.as_ref(),
+                    materialized_at: None,
                     materialize: true,
                 },
             },
+            push_authorization: None,
             progress: &progress,
         },
         |commit_hash| {
@@ -2574,6 +2775,16 @@ pub fn execute_push(
     } else {
         previous_hash
     };
+    let push_authorization = push_context
+        .as_ref()
+        .map(|(_, renewal, _)| {
+            renewal.push_lease().map(|lease| PushAssetAuthorization {
+                provider: renewal.provider(),
+                transfer_id: lease.transfer_id,
+            })
+        })
+        .transpose()
+        .map_err(|error| RemotePushError::GraphTransfer(Box::new(error)))?;
     let upload_receipts_result = {
         let mut refresh_push_lease = || {
             if let Some((operation, renewal, destination_hash)) = push_context.as_mut() {
@@ -2593,17 +2804,19 @@ pub fn execute_push(
                     range: AssetTransferRange {
                         from_commit: assets_transfer_checkpoint.as_ref(),
                         previous_hash: previous_hash.as_ref(),
+                        materialized_at: None,
                         materialize: true,
                     },
                 },
+                push_authorization,
                 progress: &progress,
             },
             |_| Ok(()),
             &mut refresh_push_lease,
         )
     };
-    let upload_receipts = match upload_receipts_result {
-        Ok(upload_receipts) => upload_receipts,
+    let upload_results = match upload_receipts_result {
+        Ok(upload_results) => upload_results,
         Err(error) => {
             let operation = push_context.as_mut().map(|(operation, _, _)| operation);
             return Err(remote_push_asset_error(operation, &config, &branch, error));
@@ -2613,6 +2826,10 @@ pub fn execute_push(
         if let Err(error) =
             persist_refreshed_push_lease(operation, &config, destination_hash, renewal)
         {
+            let repository = RepositoryRemote::parse(&remote.url)?;
+            renewal
+                .provider()
+                .abort_uploads(&repository, &upload_results.multipart_uploads);
             return Err(remote_push_asset_error(
                 Some(operation),
                 &config,
@@ -2634,12 +2851,16 @@ pub fn execute_push(
                 &AssetTransferCompletionRequest {
                     transfer_id: transfer_lease.transfer_id,
                     branch: &branch,
-                    assets: &upload_receipts,
+                    assets: &upload_results.receipts,
+                    multipart_uploads: &upload_results.multipart_uploads,
                 },
                 login_origin,
             )
         };
         if let Err(error) = verification_result {
+            renewal
+                .provider()
+                .abort_uploads(&repository, &upload_results.multipart_uploads);
             progress.println(&format!(
                 "GenHub did not confirm asset verification after {}; per-asset request progress above reflects bytes consumed.",
                 format_elapsed(verification_started.elapsed()),
@@ -2666,6 +2887,28 @@ pub fn execute_push(
     RemoteBranch::set_remote_validated(&config, &branch, Some(&remote.name))?;
     println!("Pushed branch '{branch}' to '{}'.", remote.name);
     Ok(())
+}
+
+pub fn is_first_parent_ancestor(
+    graph: &GraphConnection,
+    ancestor: &DoltHashId,
+    descendant: &DoltHashId,
+) -> Result<bool, SqlError> {
+    graph.query_row(
+        "WITH RECURSIVE first_parent(commit_hash) AS ( \
+             SELECT ?2 \
+             WHERE EXISTS(SELECT 1 FROM dolt_commit_ancestors WHERE commit_hash = ?2) \
+             UNION \
+             SELECT parents.parent_hash \
+             FROM first_parent \
+             JOIN dolt_commit_ancestors AS parents \
+               ON parents.commit_hash = first_parent.commit_hash \
+             WHERE parents.parent_hash IS NOT NULL AND parents.parent_index = 0 \
+         ) \
+         SELECT EXISTS(SELECT 1 FROM first_parent WHERE commit_hash = ?1)",
+        [ancestor, descendant],
+        |row| row.get(0),
+    )
 }
 
 pub fn execute_pull(
@@ -2710,9 +2953,20 @@ pub fn execute_pull(
         }
         return Err(error);
     }
-    let destination_hash = hash_of(&graph, &branch)?;
-    operation.set_destination(&config, &destination_hash)?;
-    let assets_transfer_checkpoint = operation.assets_transfer_checkpoint;
+    let local_destination_hash = hash_of(&graph, &branch)?;
+    let tracking_ref = format!("{}/{}", remote.name, branch);
+    let published_destination_hash = hash_of(&graph, &tracking_ref)?;
+    let assets_transfer_checkpoint = match operation.assets_transfer_checkpoint.as_ref() {
+        Some(checkpoint)
+            if is_first_parent_ancestor(&graph, checkpoint, &published_destination_hash)? =>
+        {
+            Some(*checkpoint)
+        }
+        // Prior versions checkpointed the local merged head, which may not exist in the
+        // published graph. Restart that asset range from the earliest published commit.
+        Some(_) | None => None,
+    };
+    operation.set_destination(&config, &published_destination_hash)?;
     let previous_hash = operation.from_commit;
     transfer_assets(
         &graph,
@@ -2722,13 +2976,15 @@ pub fn execute_pull(
         AssetTransferRun {
             target: AssetTransferTarget {
                 branch: &branch,
-                history_ref: &branch,
+                history_ref: &tracking_ref,
                 range: AssetTransferRange {
                     from_commit: assets_transfer_checkpoint.as_ref(),
                     previous_hash: previous_hash.as_ref(),
+                    materialized_at: Some(&local_destination_hash),
                     materialize: true,
                 },
             },
+            push_authorization: None,
             progress: &progress,
         },
         |commit_hash| {
@@ -2781,9 +3037,11 @@ pub fn execute_fetch(
                 range: AssetTransferRange {
                     from_commit: None,
                     previous_hash: None,
+                    materialized_at: None,
                     materialize: false,
                 },
             },
+            push_authorization: None,
             progress: &progress,
         },
         |_| Ok(()),
@@ -2875,11 +3133,13 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        AssetDownloadBatch, AssetTransferRange, AssetTransferRun, AssetTransferTarget,
-        DownloadAssetOutcome, RemoteOperation, canonical_remote_url, clone_destination_name,
-        clone_into_workspace, download_to_staged_path_with_progress, ensure_graph_remote,
-        execute_pull, execute_push, file_graph_url, get_remaining_assets_to_transfer,
-        resolve_remote, run_graph_transfer, temporary_path, transfer_assets, upload_asset,
+        AssetDownloadBatch, AssetTransfer, AssetTransferRange, AssetTransferRun,
+        AssetTransferTarget, AssetUploadJob, DirectStorageProvider, DownloadAssetOutcome,
+        RemoteOperation, RepositoryRemote, asset_upload_source_path, canonical_remote_url,
+        clone_destination_name, clone_into_workspace, download_to_staged_path_with_progress,
+        ensure_graph_remote, execute_pull, execute_push, file_graph_url,
+        get_remaining_assets_to_transfer, hash_of, resolve_remote, run_graph_transfer,
+        temporary_path, transfer_assets, upload_asset,
     };
     use crate::{
         commands::remote::{
@@ -2972,6 +3232,7 @@ mod tests {
                 session_scope,
                 publish_url: publish_url.to_string(),
                 abort_url: abort_url.to_string(),
+                write_credentials: None,
             }),
         }
     }
@@ -4746,9 +5007,11 @@ mod tests {
                     range: AssetTransferRange {
                         from_commit: Some(&previous_hash),
                         previous_hash: Some(&previous_hash),
+                        materialized_at: None,
                         materialize: true,
                     },
                 },
+                push_authorization: None,
                 progress: &crate::commands::remote::progress::TransferProgress::stderr(),
             },
             |_| Ok(()),
@@ -4818,9 +5081,11 @@ mod tests {
                     range: AssetTransferRange {
                         from_commit: None,
                         previous_hash: None,
+                        materialized_at: None,
                         materialize: true,
                     },
                 },
+                push_authorization: None,
                 progress: &crate::commands::remote::progress::TransferProgress::stderr(),
             },
             |_| Ok(()),
@@ -5091,6 +5356,7 @@ mod tests {
                 .read_line(&mut upload_request)
                 .expect("should read upload request line");
             let mut content_length = None;
+            let mut if_none_match = None;
             loop {
                 let mut header = String::new();
                 upload_reader
@@ -5099,10 +5365,13 @@ mod tests {
                 if header == "\r\n" {
                     break;
                 }
-                if let Some((name, value)) = header.split_once(':')
-                    && name.eq_ignore_ascii_case("content-length")
-                {
-                    content_length = value.trim().parse::<usize>().ok();
+                if let Some((name, value)) = header.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse::<usize>().ok();
+                    }
+                    if name.eq_ignore_ascii_case("if-none-match") {
+                        if_none_match = Some(value.trim().to_string());
+                    }
                 }
             }
             let mut uploaded = vec![0; content_length.expect("should receive content length")];
@@ -5141,15 +5410,33 @@ mod tests {
                 .get_mut()
                 .write_all(&response)
                 .expect("should return uploaded asset bytes");
-            (upload_request, download_request, uploaded)
+            (upload_request, download_request, uploaded, if_none_match)
         });
 
         let client = Client::new();
+        let repository = RepositoryRemote::parse("http://127.0.0.1/repos/alice/example")
+            .expect("should parse fixture repository");
+        let transfer = AssetTransfer {
+            id: asset.id,
+            url: format!("http://{address}/upload?X-Amz-Algorithm=AWS4-HMAC-SHA256"),
+            upload_headers: std::collections::BTreeMap::from([(
+                "if-none-match".to_string(),
+                "*".to_string(),
+            )]),
+            already_present: false,
+            multipart: None,
+        };
+        let upload_source = asset_upload_source_path(&source_workspace, &asset)
+            .expect("should resolve local upload source");
         upload_asset(
             &client,
-            &source_workspace,
             &asset,
-            &format!("http://{address}/upload"),
+            AssetUploadJob {
+                transfer: &transfer,
+                repository: &repository,
+                source_path: upload_source,
+                provider: DirectStorageProvider::S3,
+            },
             1,
             1,
             &crate::commands::remote::progress::TransferProgress::stderr(),
@@ -5163,10 +5450,11 @@ mod tests {
             asset.logical_path.as_deref(),
             &format!("http://{address}/download"),
         );
-        let (upload_request, download_request, uploaded) =
+        let (upload_request, download_request, uploaded, if_none_match) =
             server.join().expect("should finish asset server");
 
-        assert!(upload_request.starts_with("PUT /upload "));
+        assert!(upload_request.starts_with("PUT /upload?X-Amz-Algorithm="));
+        assert_eq!(if_none_match.as_deref(), Some("*"));
         assert!(download_request.starts_with("GET /download "));
         assert_eq!(uploaded, archived_contents);
         assert_eq!(
@@ -5196,6 +5484,273 @@ mod tests {
             archived_contents,
             "HTTP transfer should read through the source symlink without writing its target"
         );
+    }
+
+    #[test]
+    fn test_provider_specific_asset_preconditions_keep_gcs_and_r2_contracts() {
+        let empty = std::collections::BTreeMap::new();
+        assert_eq!(
+            super::direct_gcs::upload_precondition(&empty)
+                .expect("should keep the legacy GCS condition"),
+            ("x-goog-if-generation-match", "0")
+        );
+        assert!(super::direct_s3::upload_precondition(&empty).is_err());
+        let create_only =
+            std::collections::BTreeMap::from([("IF-NONE-MATCH".to_string(), "*".to_string())]);
+        assert_eq!(
+            super::direct_s3::upload_precondition(&create_only)
+                .expect("should require the signed R2 create-only condition"),
+            ("if-none-match", "*")
+        );
+        let widened = std::collections::BTreeMap::from([
+            ("if-none-match".to_string(), "*".to_string()),
+            ("x-extra".to_string(), "value".to_string()),
+        ]);
+        assert!(super::direct_s3::upload_precondition(&widened).is_err());
+    }
+
+    #[test]
+    fn test_provider_asset_plans_keep_gcs_wire_shape_and_add_r2_fields_only_for_push() {
+        let gcs_request =
+            super::direct_gcs::asset_transfer_request(RemoteOperation::Push, "main", None, None);
+        let gcs_json = serde_json::to_value(gcs_request)
+            .expect("should serialize the legacy GCS asset request");
+        let gcs_object = gcs_json
+            .as_object()
+            .expect("should serialize the asset request as an object");
+        assert_eq!(gcs_object.len(), 4);
+        assert!(gcs_object.contains_key("operation"));
+        assert!(gcs_object.contains_key("branch"));
+        assert!(gcs_object.contains_key("from_commit"));
+        assert!(gcs_object.contains_key("to_commit"));
+        assert!(!gcs_object.contains_key("transfer_id"));
+        assert!(!gcs_object.contains_key("upload_sizes"));
+        assert!(!gcs_object.contains_key("max_part_size_bytes"));
+
+        let sizes = HashMap::new();
+        let s3_request = super::direct_s3::asset_transfer_request(
+            RemoteOperation::Push,
+            "main",
+            None,
+            None,
+            Some(Uuid::from_u128(7)),
+            &sizes,
+        );
+        let s3_json =
+            serde_json::to_value(s3_request).expect("should serialize the R2 asset request");
+        let s3_object = s3_json
+            .as_object()
+            .expect("should serialize the asset request as an object");
+        assert_eq!(
+            s3_object.get("transfer_id").and_then(|id| id.as_str()),
+            Some("00000000-0000-0000-0000-000000000007")
+        );
+        assert!(s3_object.contains_key("upload_sizes"));
+        assert_eq!(
+            s3_object
+                .get("max_part_size_bytes")
+                .and_then(|size| size.as_u64()),
+            Some(super::direct_s3::MAX_MULTIPART_PART_SIZE_BYTES)
+        );
+
+        let read_request = super::direct_s3::asset_transfer_request(
+            RemoteOperation::Pull,
+            "main",
+            None,
+            None,
+            None,
+            &sizes,
+        );
+        let read_json = serde_json::to_value(read_request)
+            .expect("should serialize the provider-neutral R2 read request");
+        let read_object = read_json
+            .as_object()
+            .expect("should serialize the asset request as an object");
+        assert_eq!(read_object.len(), 4);
+    }
+
+    #[test]
+    fn test_multipart_asset_plan_supports_large_native_objects_with_bounded_parts() {
+        let multipart = crate::commands::remote::client::MultipartAssetTransfer {
+            part_size_bytes: 1024 * 1024 * 1024,
+            part_count: 6,
+            upload_token: "scoped-upload-token".to_string(),
+            parts_url: "https://genhub.bio/api/repos/alice/example/asset-transfers/parts"
+                .to_string(),
+        };
+        assert!(
+            super::direct_s3::validate_multipart_asset_plan(&multipart, 6 * 1024 * 1024 * 1024)
+                .is_ok()
+        );
+
+        let inconsistent = crate::commands::remote::client::MultipartAssetTransfer {
+            part_count: 5,
+            ..multipart.clone()
+        };
+        assert!(
+            super::direct_s3::validate_multipart_asset_plan(&inconsistent, 6 * 1024 * 1024 * 1024)
+                .is_err()
+        );
+        let too_many_bytes_per_part = crate::commands::remote::client::MultipartAssetTransfer {
+            part_size_bytes: super::direct_s3::MAX_MULTIPART_PART_SIZE_BYTES + 1,
+            ..multipart
+        };
+        assert!(
+            super::direct_s3::validate_multipart_asset_plan(
+                &too_many_bytes_per_part,
+                6 * 1024 * 1024 * 1024,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_execute_pull_after_local_merge_uses_published_asset_history() {
+        let temp = tempdir().expect("should create divergent pull workspace");
+        let remote_graph_path = temp.path().join("remote.db");
+        let remote_graph =
+            get_connection(&remote_graph_path).expect("should create remote graph database");
+        Collection::create(&remote_graph, "base").expect("should create remote base state");
+        let base_hash = commit_all(&remote_graph, "base").expect("should commit remote base");
+        drop(remote_graph);
+
+        let workspace = Workspace::new(temp.path().join("local"));
+        workspace.ensure_gen_dir();
+        let local_graph = get_raw_connection(
+            workspace
+                .graph_db_path()
+                .expect("should resolve local graph database path"),
+        )
+        .expect("should open local graph database");
+        let file_remote_url = format!("file://{}", remote_graph_path.display());
+        clone_remote(&local_graph, &file_remote_url).expect("should clone the remote base");
+        drop(local_graph);
+
+        let local_contents = b"locally added asset\n";
+        let local_asset = test_asset(local_contents, "local-only.gfa", 1);
+        let local_graph = get_connection(
+            workspace
+                .graph_db_path()
+                .expect("should resolve local graph database path"),
+        )
+        .expect("should reopen local graph database");
+        AssetRef::create(&local_graph, &local_asset).expect("should add local-only asset");
+        fs::write(workspace.base_dir().join("local-only.gfa"), local_contents)
+            .expect("should materialize local-only asset");
+        let local_hash = commit_all(&local_graph, "add local-only asset")
+            .expect("should commit local-only asset");
+        drop(local_graph);
+
+        let remote_contents = b"published remote asset\n";
+        let remote_asset = test_asset(remote_contents, "remote.gfa", 2);
+        let remote_graph =
+            get_connection(&remote_graph_path).expect("should reopen remote graph database");
+        AssetRef::create(&remote_graph, &remote_asset).expect("should add published asset");
+        let remote_hash = commit_all(&remote_graph, "add published remote asset")
+            .expect("should commit published asset");
+        drop(remote_graph);
+
+        let (asset_url, asset_server) = serve_asset(remote_contents);
+        let fake_gcs = FakeGcsServer::start();
+        let gcs_database = fake_gcs.create_database(&remote_graph_path);
+        let (remote_url, api_server) =
+            serve_pull_api(&gcs_database.uri(), remote_asset.id, &asset_url, 1, false);
+        let config = get_config_connection(Some(
+            workspace
+                .gen_db_path()
+                .expect("should resolve local config database path"),
+        ))
+        .expect("should open pull config");
+        let remote =
+            Remote::create(&config, "origin", &remote_url).expect("should configure origin");
+        Defaults::set_default_remote(&config, Some(&remote.name))
+            .expect("should set the default remote");
+
+        let mut baseline = RemoteOperationRecord::begin_or_resume(
+            &config,
+            &remote.name,
+            "main",
+            StoredRemoteOperationKind::Clone,
+            None,
+        )
+        .expect("should create a completed remote-history checkpoint");
+        baseline
+            .set_destination(&config, &base_hash)
+            .expect("should record cloned remote destination");
+        baseline
+            .advance_assets_transfer_checkpoint(&config, &base_hash)
+            .expect("should checkpoint cloned remote history");
+        baseline
+            .complete(&config)
+            .expect("should complete the baseline clone operation");
+
+        let mut interrupted_pull = RemoteOperationRecord::begin_or_resume(
+            &config,
+            &remote.name,
+            "main",
+            StoredRemoteOperationKind::Pull,
+            Some(&local_hash),
+        )
+        .expect("should create a pending pull operation");
+        interrupted_pull
+            .advance_assets_transfer_checkpoint(&config, &local_hash)
+            .expect("should reproduce a legacy local-only pull checkpoint");
+
+        execute_pull(&workspace, None, None)
+            .expect("pull should retain the merge and hydrate published assets");
+
+        let requests = api_server.join().expect("pull API server should finish");
+        let asset_request = requests
+            .iter()
+            .find(|request| request.contains("/asset-transfers "))
+            .expect("should request remote asset transfers");
+        assert!(asset_request.contains("\"from_commit\":null"));
+        assert!(asset_request.contains(&format!("\"to_commit\":\"{remote_hash}\"")));
+
+        let graph = get_connection(
+            workspace
+                .graph_db_path()
+                .expect("should resolve local graph database path"),
+        )
+        .expect("should inspect merged local graph");
+        let local_destination_hash = hash_of(&graph, "main").expect("should hash merged branch");
+        let tracking_hash =
+            hash_of(&graph, "origin/main").expect("should hash remote tracking ref");
+        assert_ne!(
+            local_destination_hash, remote_hash,
+            "the local merge result should remain the branch head"
+        );
+        assert_eq!(tracking_hash, remote_hash);
+        let merged_assets =
+            AssetRef::get_cumulative_assets_at(&graph, None, Some(&local_destination_hash))
+                .expect("should read merged asset history")
+                .into_iter()
+                .map(|asset| asset.id)
+                .collect::<Vec<_>>();
+        assert!(merged_assets.contains(&local_asset.id));
+        assert!(merged_assets.contains(&remote_asset.id));
+
+        assert_eq!(
+            fs::read(workspace.base_dir().join("local-only.gfa"))
+                .expect("should preserve locally added asset bytes"),
+            local_contents
+        );
+        assert_eq!(
+            fs::read(workspace.base_dir().join("remote.gfa"))
+                .expect("should materialize remote asset bytes"),
+            remote_contents
+        );
+        let (destination, checkpoint): (DoltHashId, DoltHashId) = config
+            .query_row(
+                "SELECT to_commit, assets_transfer_checkpoint FROM remote_operations \
+                 WHERE operation = 'pull' AND completed_at IS NOT NULL",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("should read completed remote asset checkpoint");
+        assert_eq!(destination, remote_hash);
+        assert_eq!(checkpoint, remote_hash);
+        asset_server.join().expect("asset server should finish");
     }
 
     #[test]
@@ -5704,7 +6259,7 @@ mod tests {
             .expect_err("push should reject a legacy HTTP-only capability");
         let request = server.join().expect("capability server should finish");
 
-        assert!(error.to_string().contains("direct GCS session"));
+        assert!(error.to_string().contains("direct storage session"));
         assert!(request.contains("\"operation\":\"push\""));
         assert!(request.to_ascii_lowercase().contains("idempotency-token:"));
         assert!(!request.contains("/asset-transfers "));
@@ -6859,7 +7414,7 @@ mod tests {
             .expect_err("advanced push retry should reject a legacy HTTP capability");
         let requests = server.join().expect("GenHub server should finish");
 
-        assert!(error.to_string().contains("direct GCS session"));
+        assert!(error.to_string().contains("direct storage session"));
         assert_eq!(requests.len(), 6);
         assert!(requests[0].starts_with("POST /api/repos/alice/example/remote-capability "));
         assert!(requests[1].starts_with("POST /api/repos/alice/example/asset-transfers "));
@@ -6946,7 +7501,7 @@ mod tests {
             .expect_err("expired push lease should require a direct GCS capability");
         let request = server.join().expect("GenHub server should finish");
 
-        assert!(error.to_string().contains("direct GCS session"));
+        assert!(error.to_string().contains("direct storage session"));
         assert!(request.contains("\"operation\":\"push\""));
         assert!(request.to_ascii_lowercase().contains("idempotency-token:"));
         assert!(request.contains(&original_session_id.to_string()));

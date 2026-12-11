@@ -3224,9 +3224,9 @@ mod remotes {
         );
         assert_asset_store_matches(remote_repo_dir.path(), &cloned_repo_path);
         assert_eq!(
-            resolved_ref_hash(&cloned_repo_path, "feature"),
+            resolved_ref_hash(&cloned_repo_path, "origin/feature"),
             resolved_ref_hash(remote_repo_dir.path(), "feature"),
-            "clone should preserve branch refs"
+            "clone should preserve non-default branches as remote-tracking refs"
         );
         assert_eq!(
             resolved_ref_hash(&cloned_repo_path, "v1"),
