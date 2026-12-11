@@ -518,7 +518,7 @@ class RemoteTests(unittest.TestCase):
                     "local import should add archived assets",
                 )
                 with self.assertRaisesRegex(
-                    RuntimeError, "did not include a direct GCS session"
+                    RuntimeError, "did not include a direct storage session"
                 ):
                     local.push(force=True)
                 self.assertTrue(
