@@ -2495,15 +2495,16 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libdoltlite-sys"
-version = "0.38.24"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa48e9a99d2f88be2459ac2271d9a09c71a6520b52ff8685c7418145d8139ba2"
+version = "0.38.26"
+source = "git+https://github.com/Chris7/rusqdoltlite.git?rev=b3a2427655d3f1a3469c4c7d04a4d114c96b79b9#b3a2427655d3f1a3469c4c7d04a4d114c96b79b9"
 dependencies = [
  "cc",
  "curl-sys",
  "libz-sys",
+ "md-5 0.10.6",
  "openssl-sys",
  "pkg-config",
+ "sha2 0.10.9",
  "vcpkg",
 ]
 
@@ -4472,9 +4473,8 @@ dependencies = [
 
 [[package]]
 name = "rusqdoltlite"
-version = "0.41.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "322e06a68fd35fd88ca331d5c0719cb3baaca5df4fc2debb3e498eb60a225256"
+version = "0.41.3"
+source = "git+https://github.com/Chris7/rusqdoltlite.git?rev=b3a2427655d3f1a3469c4c7d04a4d114c96b79b9#b3a2427655d3f1a3469c4c7d04a4d114c96b79b9"
 dependencies = [
  "bitflags 2.11.1",
  "fallible-iterator",
@@ -4802,9 +4802,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

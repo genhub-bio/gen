@@ -24,6 +24,28 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 type ProgressSink = dyn Fn(&str) + Send + Sync;
 type SharedActivity = Arc<Mutex<Instant>>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GraphStorageProvider {
+    Gcs,
+    R2,
+}
+
+impl GraphStorageProvider {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Gcs => "GCS",
+            Self::R2 => "R2",
+        }
+    }
+
+    const fn block_label(self) -> &'static str {
+        match self {
+            Self::Gcs => "GCS",
+            Self::R2 => "storage",
+        }
+    }
+}
+
 /// Shared progress output for one remote operation.
 ///
 /// Keeping one context for the transfer lets graph, asset, heartbeat, and phase output use the
@@ -61,8 +83,14 @@ impl TransferProgress {
         &self,
         attempt: usize,
         attempts: usize,
+        storage_provider: GraphStorageProvider,
     ) -> GraphUploadProgressReporter {
-        GraphUploadProgressReporter::with_output(self.output.clone(), attempt, attempts)
+        GraphUploadProgressReporter::with_storage_provider(
+            self.output.clone(),
+            attempt,
+            attempts,
+            storage_provider,
+        )
     }
 
     pub(crate) fn asset_reporter(
@@ -249,7 +277,12 @@ impl IndicatifOutput {
         bar.set_message(message.to_string());
     }
 
-    fn graph_progress(&self, logical: Option<LogicalChunkProgress>, gcs: Option<UploadProgress>) {
+    fn graph_progress(
+        &self,
+        logical: Option<LogicalChunkProgress>,
+        storage: Option<UploadProgress>,
+        storage_label: &str,
+    ) {
         let mut details = Vec::new();
         if let Some(progress) = logical {
             details.push(format!(
@@ -260,7 +293,7 @@ impl IndicatifOutput {
         } else {
             details.push("Dolt transfer plan: waiting for destination counts".to_string());
         }
-        if let Some(progress) = gcs {
+        if let Some(progress) = storage {
             let handled_blocks = progress
                 .uploaded_blocks
                 .saturating_add(progress.reused_blocks);
@@ -270,11 +303,11 @@ impl IndicatifOutput {
             match progress.expected {
                 Some(expected) => {
                     details.push(format!(
-                        "GCS blocks: {handled_blocks} of {}; {} uploaded, {} reused",
+                        "{storage_label} blocks: {handled_blocks} of {}; {} uploaded, {} reused",
                         expected.blocks, progress.uploaded_blocks, progress.reused_blocks,
                     ));
                     details.push(format!(
-                        "GCS block-data bytes: {handled_bytes} of {} ({}, {})",
+                        "{storage_label} block-data bytes: {handled_bytes} of {} ({}, {})",
                         expected.bytes,
                         format_bytes(handled_bytes),
                         format_bytes(expected.bytes),
@@ -282,18 +315,20 @@ impl IndicatifOutput {
                 }
                 None => {
                     details.push(format!(
-                        "GCS blocks handled: {handled_blocks}; {} uploaded, {} reused; total pending",
+                        "{storage_label} blocks handled: {handled_blocks}; {} uploaded, {} reused; total pending",
                         progress.uploaded_blocks,
                         progress.reused_blocks,
                     ));
                     details.push(format!(
-                        "GCS block-data bytes handled: {handled_bytes} ({}); total pending",
+                        "{storage_label} block-data bytes handled: {handled_bytes} ({}); total pending",
                         format_bytes(handled_bytes),
                     ));
                 }
             }
         } else if logical.is_some() {
-            details.push("GCS block work: waiting for storage counters".to_string());
+            details.push(format!(
+                "{storage_label} block work: waiting for storage counters"
+            ));
         }
         self.set_details(&details);
         match logical {
@@ -525,22 +560,35 @@ pub(crate) struct GraphUploadProgressReporter {
     activity: SharedActivity,
     latest: Arc<Mutex<Option<UploadProgress>>>,
     logical_chunks: Arc<Mutex<Option<LogicalChunkProgress>>>,
+    storage_provider: GraphStorageProvider,
 }
 
 impl GraphUploadProgressReporter {
+    #[cfg(test)]
     fn with_output(output: ProgressOutput, attempt: usize, attempts: usize) -> Self {
+        Self::with_storage_provider(output, attempt, attempts, GraphStorageProvider::Gcs)
+    }
+
+    fn with_storage_provider(
+        output: ProgressOutput,
+        attempt: usize,
+        attempts: usize,
+        storage_provider: GraphStorageProvider,
+    ) -> Self {
         let now = Instant::now();
         Self {
             output: Arc::new(output.reporter()),
             attempt,
             attempts,
             started: now,
-            phase: Arc::new(Mutex::new(
-                "preparing direct GCS graph transfer".to_string(),
-            )),
+            phase: Arc::new(Mutex::new(format!(
+                "preparing direct {} graph transfer",
+                storage_provider.name(),
+            ))),
             activity: Arc::new(Mutex::new(now)),
             latest: Arc::new(Mutex::new(None)),
             logical_chunks: Arc::new(Mutex::new(None)),
+            storage_provider,
         }
     }
 
@@ -567,7 +615,7 @@ impl GraphUploadProgressReporter {
                 .logical_chunks
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            indicatif.graph_progress(logical, Some(progress));
+            indicatif.graph_progress(logical, Some(progress), self.storage_provider.block_label());
         } else {
             self.output.report(&self.format(progress), false);
         }
@@ -680,7 +728,7 @@ impl GraphUploadProgressReporter {
                 .latest
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            indicatif.graph_progress(logical, gcs);
+            indicatif.graph_progress(logical, gcs, self.storage_provider.block_label());
             if is_plan {
                 self.output.println(&message);
             }
@@ -720,7 +768,7 @@ impl GraphUploadProgressReporter {
                 .latest
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            indicatif.graph_progress(Some(progress), gcs);
+            indicatif.graph_progress(Some(progress), gcs, self.storage_provider.block_label());
         }
     }
 
@@ -785,7 +833,10 @@ impl GraphUploadProgressReporter {
                     .logical_chunks
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let mut summary = "No completed GCS block counters were reported.".to_string();
+                let mut summary = format!(
+                    "No completed {} block counters were reported.",
+                    self.storage_provider.block_label(),
+                );
                 if let Some(logical_chunks) = logical_chunks {
                     summary.push_str(&format!(
                         " Last Dolt logical chunk progress: {}.",
@@ -822,7 +873,11 @@ impl GraphUploadProgressReporter {
                     .logical_chunks
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                indicatif.graph_progress(logical, Some(latest));
+                indicatif.graph_progress(
+                    logical,
+                    Some(latest),
+                    self.storage_provider.block_label(),
+                );
                 indicatif.finish_bar("Graph block counters captured", false);
                 self.output.println(&self.format(latest));
             } else {
@@ -834,13 +889,14 @@ impl GraphUploadProgressReporter {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
         {
             let message = format!(
-                "Graph upload attempt {}/{}: Dolt logical chunk progress: {}; GCS block counters were not reported.",
+                "Graph upload attempt {}/{}: Dolt logical chunk progress: {}; {} block counters were not reported.",
                 self.attempt,
                 self.attempts,
                 format_logical_chunk_progress(logical),
+                self.storage_provider.block_label(),
             );
             if let Some(indicatif) = &self.output.output.indicatif {
-                indicatif.graph_progress(Some(logical), None);
+                indicatif.graph_progress(Some(logical), None, self.storage_provider.block_label());
                 indicatif.finish_bar("Graph logical counters captured", false);
                 self.output.println(&message);
             } else {
@@ -859,8 +915,9 @@ impl GraphUploadProgressReporter {
     }
 
     fn format_details(&self, progress: UploadProgress) -> String {
+        let storage_label = self.storage_provider.block_label();
         let counters = format!(
-            "{} GCS blocks uploaded ({}); {} GCS blocks reused ({})",
+            "{} {storage_label} blocks uploaded ({}); {} {storage_label} blocks reused ({})",
             progress.uploaded_blocks,
             format_bytes(progress.uploaded_bytes),
             progress.reused_blocks,
@@ -871,8 +928,12 @@ impl GraphUploadProgressReporter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let block_progress = match progress.expected {
-            None if logical_chunks.is_some() => format!("GCS block counters: {counters}"),
-            None => format!("Expected GCS block total and byte size pending; {counters}"),
+            None if logical_chunks.is_some() => {
+                format!("{storage_label} block counters: {counters}")
+            }
+            None => {
+                format!("Expected {storage_label} block total and byte size pending; {counters}")
+            }
             Some(expected) => {
                 let handled_blocks = progress
                     .uploaded_blocks
@@ -881,7 +942,7 @@ impl GraphUploadProgressReporter {
                     .uploaded_bytes
                     .saturating_add(progress.reused_bytes);
                 format!(
-                    "GCS blocks handled: {handled_blocks} of {} ({}); {} of {} GCS block-data bytes handled ({}); {counters}",
+                    "{storage_label} blocks handled: {handled_blocks} of {} ({}); {} of {} {storage_label} block-data bytes handled ({}); {counters}",
                     expected.blocks,
                     completion_percentage(handled_blocks, expected.blocks),
                     format_bytes(handled_bytes),
@@ -1563,8 +1624,8 @@ pub(crate) mod tests {
     };
 
     use super::{
-        AssetUploadProgressReporter, BarKind, GraphUploadProgressReporter, IndicatifOutput,
-        LogicalChunkProgress, ProgressHeartbeat, ProgressOutput, TransferProgress,
+        AssetUploadProgressReporter, BarKind, GraphStorageProvider, GraphUploadProgressReporter,
+        IndicatifOutput, LogicalChunkProgress, ProgressHeartbeat, ProgressOutput, TransferProgress,
         UploadBodyReader,
     };
 
@@ -1661,6 +1722,35 @@ pub(crate) mod tests {
         assert!(!lines[0].contains('%'));
         assert!(lines[0].contains("3 GCS blocks uploaded (12.0 MiB)"));
         assert!(lines[0].contains("2 GCS blocks reused (8.0 MiB)"));
+    }
+
+    #[test]
+    fn test_r2_graph_progress_uses_storage_counter_labels() {
+        let (output, lines) = captured_output(Duration::ZERO);
+        let progress = GraphUploadProgressReporter::with_storage_provider(
+            output,
+            1,
+            1,
+            GraphStorageProvider::R2,
+        );
+        progress.report(UploadProgress {
+            uploaded_blocks: 1,
+            uploaded_bytes: 4 * 1024 * 1024,
+            reused_blocks: 0,
+            reused_bytes: 0,
+            expected: Some(UploadPlan {
+                blocks: 1,
+                bytes: 4 * 1024 * 1024,
+            }),
+        });
+        progress.failed();
+
+        let lines = lines.lock().expect("should read R2 graph progress");
+        assert!(lines.iter().any(|line| {
+            line.contains("storage blocks uploaded (4.0 MiB)")
+                && line.contains("storage blocks reused (0 B)")
+        }));
+        assert!(lines.iter().all(|line| !line.contains("GCS")));
     }
 
     #[test]
@@ -1803,6 +1893,7 @@ pub(crate) mod tests {
                 acknowledged_bytes: 0,
             }),
             None,
+            "GCS",
         );
 
         let state = indicatif
