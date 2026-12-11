@@ -16,10 +16,12 @@ use reqwest::StatusCode;
 use rusqlite::blockcachevfs::{
     AuthError, AuthRefreshReason, CloudConnectionIdentity, CloudConnectionUri, S3Credentials,
 };
-use url::{Host, Url};
+use url::Url;
 use uuid::Uuid;
 
-use super::{file_graph_url, push_session::PushGraphTransferError};
+use super::{
+    direct_push::DirectStorageProvider, file_graph_url, push_session::PushGraphTransferError,
+};
 use crate::commands::remote::{
     AuthTokens,
     client::{
@@ -225,6 +227,25 @@ enum CapabilityRefreshFailure {
     InvalidScope,
 }
 
+impl DirectStorageProvider {
+    fn validate_capability_scope(
+        self,
+        repository_api_base: &Url,
+        direct_push: &DirectPushCapability,
+        uri: &CloudConnectionUri,
+    ) -> Result<(), PushGraphTransferError> {
+        let result = match self {
+            Self::S3 => {
+                super::direct_s3::validate_capability_scope(repository_api_base, direct_push, uri)
+            }
+            Self::Gcs => {
+                super::direct_gcs::validate_capability_scope(repository_api_base, direct_push, uri)
+            }
+        };
+        result.map_err(|message| PushGraphTransferError::Protocol(message.to_string()))
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct PushCapabilityRenewal {
     expected_repository_api_base: Url,
@@ -232,7 +253,7 @@ pub(super) struct PushCapabilityRenewal {
     pub(super) expected_session_id: Uuid,
     expected_transfer_id: Uuid,
     expected_uri_identity: CloudConnectionIdentity,
-    uses_s3: bool,
+    provider: DirectStorageProvider,
     fetch: Arc<PushCapabilityFetcher>,
     state: Arc<Mutex<PushCapabilityState>>,
 }
@@ -258,7 +279,6 @@ impl PushCapabilityRenewal {
                 "GenHub repository API base is invalid".to_string(),
             ));
         }
-        let repository_origin = repository_api_base_url.origin().ascii_serialization();
         if response.transfer_id != expected_transfer_id || response.remote_url.is_some() {
             return Err(PushGraphTransferError::Protocol(
                 "GenHub returned a push capability for a different transfer".to_string(),
@@ -281,41 +301,13 @@ impl PushCapabilityRenewal {
                     "GenHub returned an invalid direct object-storage database URI".to_string(),
                 )
             })?;
-        let uses_s3 = connection_uri.s3_credentials().is_some();
-        if !uses_s3 && connection_uri.gcs_access_token().is_none() {
-            return Err(PushGraphTransferError::Protocol(
-                "GenHub returned an invalid direct object-storage database URI".to_string(),
-            ));
-        }
+        let provider = DirectStorageProvider::from_connection_uri(&connection_uri)?;
+        provider.validate_capability_scope(
+            &repository_api_base_url,
+            direct_push,
+            &connection_uri,
+        )?;
         let expected_uri_identity = connection_uri.identity();
-        if uses_s3
-            && direct_push.write_credentials.is_some()
-            && direct_s3_write_credentials(direct_push).is_none()
-        {
-            return Err(PushGraphTransferError::Protocol(
-                "GenHub returned invalid S3 write credentials".to_string(),
-            ));
-        }
-        if uses_s3 {
-            if !direct_push_endpoints_match(&repository_api_base_url, direct_push) {
-                return Err(PushGraphTransferError::Protocol(
-                    "GenHub returned invalid direct-push endpoints for the repository".to_string(),
-                ));
-            }
-        } else {
-            if !same_http_origin(&repository_origin, &direct_push.publish_url) {
-                return Err(PushGraphTransferError::Protocol(
-                    "GenHub returned a direct-push publication URL outside the repository origin"
-                        .to_string(),
-                ));
-            }
-            if !same_http_origin(&repository_origin, &direct_push.abort_url) {
-                return Err(PushGraphTransferError::Protocol(
-                    "GenHub returned a direct-push abort URL outside the repository origin"
-                        .to_string(),
-                ));
-            }
-        }
         let expected_scope = direct_push.session_scope.clone();
         let renewal = Self {
             expected_repository_api_base: repository_api_base_url,
@@ -323,7 +315,7 @@ impl PushCapabilityRenewal {
             expected_session_id,
             expected_transfer_id,
             expected_uri_identity,
-            uses_s3,
+            provider,
             fetch,
             state: Arc::new(Mutex::new(PushCapabilityState {
                 response,
@@ -376,7 +368,7 @@ impl PushCapabilityRenewal {
         let direct_push = response.direct_push.as_ref().ok_or_else(|| {
             AuthError("GenHub did not return a direct-push capability".to_string())
         })?;
-        direct_s3_write_credentials(direct_push)
+        super::direct_s3::direct_s3_write_credentials(direct_push)
             .ok_or_else(|| AuthError("GenHub returned invalid S3 write credentials".to_string()))
     }
 
@@ -428,49 +420,36 @@ impl PushCapabilityRenewal {
         &self,
         response: &CapabilityResponse,
     ) -> Result<(), CapabilityRefreshFailure> {
-        let repository_origin = self
-            .expected_repository_api_base
-            .origin()
-            .ascii_serialization();
         let direct_push = response
             .direct_push
             .as_ref()
             .ok_or(CapabilityRefreshFailure::InvalidScope)?;
         let uri_identity_matches =
             CloudConnectionUri::parse(&direct_push.database_uri).is_ok_and(|uri| {
-                let valid_credentials = if self.uses_s3 {
-                    uri.s3_credentials().is_some()
-                        && direct_push
-                            .write_credentials
-                            .as_ref()
-                            .is_none_or(|_| direct_s3_write_credentials(direct_push).is_some())
-                } else {
-                    uri.gcs_access_token().is_some()
-                };
-                valid_credentials && uri.identity() == self.expected_uri_identity
+                self.provider
+                    .validate_capability_scope(
+                        &self.expected_repository_api_base,
+                        direct_push,
+                        &uri,
+                    )
+                    .is_ok()
+                    && uri.identity() == self.expected_uri_identity
             });
         if !uri_identity_matches {
             return Err(CapabilityRefreshFailure::InvalidScope);
         }
-        let endpoint_scope_matches = if self.uses_s3 {
-            direct_push_endpoints_match(&self.expected_repository_api_base, direct_push)
-        } else {
-            same_http_origin(&repository_origin, &direct_push.publish_url)
-                && same_http_origin(&repository_origin, &direct_push.abort_url)
-        };
         if response.remote_url.is_some()
             || response.transfer_id != self.expected_transfer_id
             || direct_push.session_id != self.expected_session_id
             || direct_push.session_scope != self.expected_scope
-            || !endpoint_scope_matches
         {
             return Err(CapabilityRefreshFailure::InvalidScope);
         }
         Ok(())
     }
 
-    pub(super) const fn uses_s3(&self) -> bool {
-        self.uses_s3
+    pub(super) const fn provider(&self) -> DirectStorageProvider {
+        self.provider
     }
 
     pub(super) fn capability_response(&self) -> Result<CapabilityResponse, PushGraphTransferError> {
@@ -689,77 +668,6 @@ fn direct_push_access_token(response: &CapabilityResponse) -> Result<String, Aut
         .gcs_access_token()
         .map(str::to_string)
         .ok_or_else(|| AuthError("GenHub returned an invalid direct GCS database URI".to_string()))
-}
-
-fn same_http_origin(expected_origin: &str, candidate_url: &str) -> bool {
-    let Ok(expected) = Url::parse(expected_origin) else {
-        return false;
-    };
-    let Ok(candidate) = Url::parse(candidate_url) else {
-        return false;
-    };
-    matches!(candidate.scheme(), "http" | "https")
-        && candidate.username().is_empty()
-        && candidate.password().is_none()
-        && candidate.fragment().is_none()
-        && expected.origin() == candidate.origin()
-}
-
-fn direct_push_endpoints_match(
-    repository_api_base: &Url,
-    direct_push: &DirectPushCapability,
-) -> bool {
-    let Some(publish_url) = Url::parse(&direct_push.publish_url).ok() else {
-        return false;
-    };
-    let Some(abort_url) = Url::parse(&direct_push.abort_url).ok() else {
-        return false;
-    };
-    let expected_origin = repository_api_base.origin();
-    let is_safe_endpoint = |endpoint: &Url| {
-        let secure_scheme = endpoint.scheme() == "https"
-            || (cfg!(debug_assertions)
-                && endpoint.scheme() == "http"
-                && endpoint.host().is_some_and(is_loopback_host));
-        secure_scheme
-            && endpoint.username().is_empty()
-            && endpoint.password().is_none()
-            && endpoint.query().is_none()
-            && endpoint.fragment().is_none()
-            && expected_origin == endpoint.origin()
-    };
-    if !is_safe_endpoint(&publish_url) || !is_safe_endpoint(&abort_url) {
-        return false;
-    }
-    let route_prefix = format!("{}/dolt/", repository_api_base.path().trim_end_matches('/'));
-    let Some(capability_path) = publish_url.path().strip_prefix(&route_prefix) else {
-        return false;
-    };
-    let Some(capability) = capability_path.strip_suffix("/publish") else {
-        return false;
-    };
-    if capability.is_empty() || capability.contains('/') {
-        return false;
-    }
-    abort_url.path() == format!("{route_prefix}{capability}/abort")
-}
-
-fn direct_s3_write_credentials(direct_push: &DirectPushCapability) -> Option<S3Credentials> {
-    let credentials = direct_push.write_credentials.as_ref()?;
-    S3Credentials::new(
-        credentials.access_key_id.clone(),
-        credentials.secret_access_key.clone(),
-        Some(credentials.session_token.clone()),
-    )
-    .ok()
-}
-
-fn is_loopback_host(host: Host<&str>) -> bool {
-    match host {
-        Host::Domain(domain) => domain.eq_ignore_ascii_case("localhost"),
-        Host::Ipv4(address) => address.is_loopback(),
-        Host::Ipv6(address) => address.is_loopback(),
-    }
 }
 
 /// GenHub graph operations need scoped credentials, while configured local file remotes need none.
@@ -1706,7 +1614,7 @@ mod tests {
         let repository_api_base = Url::parse("http://127.0.0.1:8080/api/repos/alice/example")
             .expect("should parse the test repository API base");
         assert_eq!(
-            super::direct_push_endpoints_match(
+            super::super::direct_s3::direct_push_endpoints_match(
                 &repository_api_base,
                 response
                     .direct_push

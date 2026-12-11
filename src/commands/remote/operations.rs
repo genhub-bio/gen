@@ -65,7 +65,7 @@ use std::{
     error::Error,
     fmt,
     fs::{self, OpenOptions},
-    io::{self, BufReader, Read as _, Seek as _, Write as _},
+    io::{self, BufReader, Read as _, Write as _},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -113,6 +113,8 @@ use uuid::Uuid;
 
 mod capability;
 mod direct_gcs;
+mod direct_push;
+mod direct_s3;
 mod push_lock;
 mod push_session;
 
@@ -120,7 +122,10 @@ use capability::{
     PushCapabilityRenewal, PushTransferLease, acquire_push_session_renewal, s3_read_auth_refresh,
     transfer_authorization,
 };
-use direct_gcs::run_push_graph_transfer;
+use direct_push::{
+    AssetUploadMode, AssetUploadPlan, DirectStorageProvider, PushAssetAuthorization,
+    run_push_graph_transfer,
+};
 use push_session::PushGraphTransferError;
 
 pub(super) struct PushGraphTransferRequest<'request> {
@@ -138,10 +143,8 @@ use crate::{
     commands::remote::{
         client::{
             AssetTransfer, AssetTransferCompletionRequest, AssetTransferRequest,
-            AssetUploadReceipt, MultipartAssetAbortUpload, MultipartAssetPartGrantRequest,
-            MultipartAssetPartReceipt, MultipartAssetUploadReceipt, RemoteClientError,
-            RemoteOperation, RepositoryRemote, abort_asset_multipart_uploads,
-            acquire_asset_multipart_part_grants, acquire_asset_transfers, complete_asset_transfers,
+            AssetUploadReceipt, MultipartAssetUploadReceipt, RemoteClientError, RemoteOperation,
+            RepositoryRemote, acquire_asset_transfers, complete_asset_transfers,
         },
         login_origin,
         progress::{
@@ -598,19 +601,11 @@ fn sanitize_progress_label(name: &str) -> String {
         .collect()
 }
 
-const S3_MINIMUM_MULTIPART_PART_SIZE_BYTES: u64 = 5 * 1024 * 1024;
-const S3_MAXIMUM_MULTIPART_PARTS: u32 = 10_000;
-const MAX_MULTIPART_PART_SIZE_BYTES: u64 = 1024 * 1024 * 1024;
-const MULTIPART_PART_GRANT_BATCH_SIZE: usize = 16;
-const MULTIPART_ABORT_BATCH_SIZE: usize = 100;
-const MULTIPART_PART_URL_REFRESH_MARGIN_SECONDS: u64 = 10 * 60;
-const MULTIPART_LEASE_REFRESH_INTERVAL: std::time::Duration =
-    std::time::Duration::from_secs(5 * 60);
-
 struct AssetUploadJob<'transfer> {
     transfer: &'transfer AssetTransfer,
     repository: &'transfer RepositoryRemote,
     source_path: PathBuf,
+    provider: DirectStorageProvider,
 }
 
 struct AssetUploadResult {
@@ -622,6 +617,18 @@ struct AssetUploadResult {
 struct AssetUploadResults {
     receipts: Vec<AssetUploadReceipt>,
     multipart_uploads: Vec<MultipartAssetUploadReceipt>,
+}
+
+fn validate_asset_upload_url(url: &str) -> Result<(), Box<dyn Error>> {
+    let parsed = Url::parse(url).map_err(|_| "asset upload capability has an invalid URL")?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("asset upload capability has an invalid URL".into());
+    }
+    Ok(())
 }
 
 fn asset_upload_source_path(
@@ -705,46 +712,46 @@ fn upload_asset_with_progress(
         .into());
     }
     progress.checksum_verified();
-    if job.transfer.already_present {
-        if let Some(multipart) = &job.transfer.multipart {
-            abort_multipart_transfer_best_effort(job.repository, asset.id, &multipart.upload_token);
-            return Err("asset transfer marks an object present and multipart at once".into());
-        }
-        progress.upload_already_present();
-        return Ok(AssetUploadResult {
-            receipt: AssetUploadReceipt {
-                id: asset.id,
-                crc32c,
-            },
-            multipart_upload: None,
-        });
-    }
-    if let Some(multipart) = job.transfer.multipart.as_ref() {
-        if !job.transfer.url.is_empty() || !job.transfer.upload_headers.is_empty() {
-            abort_multipart_transfer_best_effort(job.repository, asset.id, &multipart.upload_token);
-            return Err("multipart asset transfer contains single-PUT fields".into());
-        }
-        if let Err(error) = validate_multipart_asset_plan(multipart, length) {
-            abort_multipart_transfer_best_effort(job.repository, asset.id, &multipart.upload_token);
+    let upload_mode = match job.provider.upload_mode(job.transfer, length) {
+        Ok(mode) => mode,
+        Err(error) => {
+            if let Some(multipart) = job.transfer.multipart.as_ref() {
+                job.provider
+                    .abort_transfer(job.repository, asset.id, &multipart.upload_token);
+            }
             return Err(error);
         }
-        progress.upload_started();
-        let multipart_upload =
-            upload_asset_multipart(client, asset, &job, multipart, length, progress)?;
-        progress.upload_accepted();
-        return Ok(AssetUploadResult {
-            receipt: AssetUploadReceipt {
-                id: asset.id,
-                crc32c,
-            },
-            multipart_upload: Some(multipart_upload),
-        });
-    }
-    if job.transfer.url.is_empty() {
-        return Err("asset transfer did not include an upload capability".into());
-    }
-    let (condition_header, condition_value) =
-        asset_upload_precondition(&job.transfer.url, &job.transfer.upload_headers)?;
+    };
+    let (condition_header, condition_value) = match upload_mode {
+        AssetUploadMode::AlreadyPresent => {
+            progress.upload_already_present();
+            return Ok(AssetUploadResult {
+                receipt: AssetUploadReceipt {
+                    id: asset.id,
+                    crc32c,
+                },
+                multipart_upload: None,
+            });
+        }
+        AssetUploadMode::Multipart(multipart) => {
+            progress.upload_started();
+            let multipart_upload = job
+                .provider
+                .upload_multipart(client, asset, &job, multipart, length, progress)?;
+            progress.upload_accepted();
+            return Ok(AssetUploadResult {
+                receipt: AssetUploadReceipt {
+                    id: asset.id,
+                    crc32c,
+                },
+                multipart_upload: Some(multipart_upload),
+            });
+        }
+        AssetUploadMode::SinglePut {
+            condition_header,
+            condition_value,
+        } => (condition_header, condition_value),
+    };
     validate_asset_upload_url(&job.transfer.url)?;
     progress.upload_started();
     let request_body = UploadBodyReader::new(fs::File::open(&job.source_path)?, progress.clone());
@@ -782,338 +789,6 @@ fn upload_asset_with_progress(
     })
 }
 
-fn validate_multipart_asset_plan(
-    multipart: &crate::commands::remote::client::MultipartAssetTransfer,
-    length: u64,
-) -> Result<(), Box<dyn Error>> {
-    if multipart.part_size_bytes < S3_MINIMUM_MULTIPART_PART_SIZE_BYTES
-        || multipart.part_size_bytes > MAX_MULTIPART_PART_SIZE_BYTES
-        || multipart.part_count == 0
-        || multipart.part_count > S3_MAXIMUM_MULTIPART_PARTS
-        || length == 0
-        || length.div_ceil(multipart.part_size_bytes) != u64::from(multipart.part_count)
-    {
-        return Err("multipart asset transfer has an invalid part plan".into());
-    }
-    validate_asset_upload_url(&multipart.parts_url)
-}
-
-fn validate_asset_upload_url(url: &str) -> Result<(), Box<dyn Error>> {
-    let parsed = Url::parse(url).map_err(|_| "asset upload capability has an invalid URL")?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.fragment().is_some()
-    {
-        return Err("asset upload capability has an invalid URL".into());
-    }
-    Ok(())
-}
-
-fn upload_asset_multipart(
-    client: &Client,
-    asset: &AssetRef,
-    job: &AssetUploadJob<'_>,
-    multipart: &crate::commands::remote::client::MultipartAssetTransfer,
-    length: u64,
-    progress: &AssetUploadProgressReporter,
-) -> Result<MultipartAssetUploadReceipt, Box<dyn Error>> {
-    let mut receipts = Vec::with_capacity(multipart.part_count as usize);
-    let result = (|| {
-        for first_part in (1..=multipart.part_count).step_by(MULTIPART_PART_GRANT_BATCH_SIZE) {
-            let last_part = first_part
-                .saturating_add(MULTIPART_PART_GRANT_BATCH_SIZE as u32 - 1)
-                .min(multipart.part_count);
-            let part_numbers = (first_part..=last_part).collect::<Vec<_>>();
-            let grants = acquire_asset_multipart_part_grants(
-                job.repository,
-                &multipart.parts_url,
-                &MultipartAssetPartGrantRequest {
-                    upload_token: &multipart.upload_token,
-                    part_numbers: &part_numbers,
-                },
-                login_origin,
-            )?;
-            let mut grants_by_part = validate_multipart_part_grants(&part_numbers, grants.parts)?;
-            let mut pending_part_numbers = part_numbers;
-            let mut grant_issued_at = Instant::now();
-            while let Some(part_number) = pending_part_numbers.first().copied() {
-                if grant_issued_at.elapsed().as_secs() >= MULTIPART_PART_URL_REFRESH_MARGIN_SECONDS
-                {
-                    let refreshed = acquire_asset_multipart_part_grants(
-                        job.repository,
-                        &multipart.parts_url,
-                        &MultipartAssetPartGrantRequest {
-                            upload_token: &multipart.upload_token,
-                            part_numbers: &pending_part_numbers,
-                        },
-                        login_origin,
-                    )?;
-                    grants_by_part.extend(validate_multipart_part_grants(
-                        &pending_part_numbers,
-                        refreshed.parts,
-                    )?);
-                    grant_issued_at = Instant::now();
-                }
-                let url = grants_by_part
-                    .get(&part_number)
-                    .ok_or("GenHub omitted a requested multipart part URL")?;
-                let offset = u64::from(part_number - 1) * multipart.part_size_bytes;
-                let part_length = (length - offset).min(multipart.part_size_bytes);
-                let keepalive = MultipartLeaseKeepalive::start(
-                    job.repository,
-                    multipart,
-                    &pending_part_numbers,
-                )?;
-                let upload_result = upload_multipart_part(
-                    client,
-                    asset,
-                    &job.source_path,
-                    url,
-                    offset,
-                    part_length,
-                    progress,
-                );
-                let keepalive_result = keepalive.stop();
-                let etag = upload_result?;
-                keepalive_result?;
-                receipts.push(MultipartAssetPartReceipt { part_number, etag });
-                pending_part_numbers.remove(0);
-            }
-        }
-        Ok::<(), Box<dyn Error>>(())
-    })();
-    if let Err(error) = result {
-        let _ = abort_asset_multipart_uploads(
-            job.repository,
-            &[MultipartAssetAbortUpload {
-                id: asset.id,
-                upload_token: multipart.upload_token.clone(),
-            }],
-            login_origin,
-        );
-        return Err(error);
-    }
-    Ok(MultipartAssetUploadReceipt {
-        id: asset.id,
-        upload_token: multipart.upload_token.clone(),
-        parts: receipts,
-    })
-}
-
-fn validate_multipart_part_grants(
-    requested: &[u32],
-    grants: Vec<crate::commands::remote::client::MultipartAssetPartGrant>,
-) -> Result<HashMap<u32, String>, Box<dyn Error>> {
-    if grants.len() != requested.len() {
-        return Err("GenHub returned an incomplete multipart URL batch".into());
-    }
-    let mut by_number = HashMap::with_capacity(grants.len());
-    for grant in grants {
-        validate_asset_upload_url(&grant.url)?;
-        if !requested.contains(&grant.part_number)
-            || by_number.insert(grant.part_number, grant.url).is_some()
-        {
-            return Err("GenHub returned an invalid multipart URL batch".into());
-        }
-    }
-    Ok(by_number)
-}
-
-struct MultipartLeaseKeepalive {
-    stop: std::sync::mpsc::SyncSender<()>,
-    worker: std::thread::JoinHandle<Result<(), &'static str>>,
-}
-
-impl MultipartLeaseKeepalive {
-    fn start(
-        repository: &RepositoryRemote,
-        multipart: &crate::commands::remote::client::MultipartAssetTransfer,
-        part_numbers: &[u32],
-    ) -> Result<Self, Box<dyn Error>> {
-        let repository = repository.clone();
-        let parts_url = multipart.parts_url.clone();
-        let upload_token = multipart.upload_token.clone();
-        let part_numbers = part_numbers.to_vec();
-        let (stop, stopped) = std::sync::mpsc::sync_channel(0);
-        let worker = std::thread::Builder::new()
-            .name("genhub-r2-lease-refresh".to_string())
-            .spawn(move || {
-                loop {
-                    match stopped.recv_timeout(MULTIPART_LEASE_REFRESH_INTERVAL) {
-                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                            return Ok(());
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            let response = acquire_asset_multipart_part_grants(
-                                &repository,
-                                &parts_url,
-                                &MultipartAssetPartGrantRequest {
-                                    upload_token: &upload_token,
-                                    part_numbers: &part_numbers,
-                                },
-                                login_origin,
-                            )
-                            .map_err(|_| "GenHub multipart lease refresh failed")?;
-                            validate_multipart_part_grants(&part_numbers, response.parts).map_err(
-                                |_| "GenHub returned an invalid multipart refresh grant",
-                            )?;
-                        }
-                    }
-                }
-            })?;
-        Ok(Self { stop, worker })
-    }
-
-    fn stop(self) -> Result<(), &'static str> {
-        let _ = self.stop.send(());
-        self.worker
-            .join()
-            .map_err(|_| "GenHub multipart lease refresh worker failed")?
-    }
-}
-
-struct UploadPartBodyReader<R> {
-    reader: R,
-    progress: AssetUploadProgressReporter,
-    offset: u64,
-    bytes_read: u64,
-}
-
-impl<R> UploadPartBodyReader<R> {
-    fn new(reader: R, progress: AssetUploadProgressReporter, offset: u64) -> Self {
-        Self {
-            reader,
-            progress,
-            offset,
-            bytes_read: 0,
-        }
-    }
-}
-
-impl<R: io::Read> io::Read for UploadPartBodyReader<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let length = self.reader.read(buffer)?;
-        if length > 0 {
-            self.bytes_read += length as u64;
-            self.progress.upload_bytes(self.offset + self.bytes_read);
-        }
-        Ok(length)
-    }
-}
-
-fn upload_multipart_part(
-    client: &Client,
-    asset: &AssetRef,
-    source_path: &Path,
-    url: &str,
-    offset: u64,
-    length: u64,
-    progress: &AssetUploadProgressReporter,
-) -> Result<String, Box<dyn Error>> {
-    validate_asset_upload_url(url)?;
-    let mut file = fs::File::open(source_path)?;
-    file.seek(std::io::SeekFrom::Start(offset))?;
-    let body = UploadPartBodyReader::new(file.take(length), progress.clone(), offset);
-    let response = {
-        let _heartbeat = progress.heartbeat("sending an asset part to private storage");
-        client
-            .put(url)
-            .header(reqwest::header::CONTENT_LENGTH, length)
-            .body(Body::sized(body, length))
-            .send()
-            .map_err(|error| error.without_url())?
-    };
-    if !response.status().is_success() {
-        return Err(format!(
-            "Asset {} multipart upload failed with HTTP {}",
-            asset.id,
-            response.status()
-        )
-        .into());
-    }
-    response
-        .headers()
-        .get(reqwest::header::ETAG)
-        .and_then(|etag| etag.to_str().ok())
-        .filter(|etag| !etag.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| "private storage did not return a multipart part ETag".into())
-}
-
-fn asset_upload_precondition(
-    url: &str,
-    upload_headers: &std::collections::BTreeMap<String, String>,
-) -> Result<(&'static str, &'static str), Box<dyn Error>> {
-    if upload_headers.is_empty() {
-        let is_s3 = Url::parse(url).is_ok_and(|url| {
-            url.query_pairs()
-                .any(|(name, _)| name.eq_ignore_ascii_case("x-amz-algorithm"))
-        });
-        if is_s3 {
-            return Err("R2 asset upload capability is missing its create-only condition".into());
-        }
-        return Ok(("x-goog-if-generation-match", "0"));
-    }
-    if upload_headers.len() == 1
-        && upload_headers
-            .get("if-none-match")
-            .is_some_and(|value| value == "*")
-    {
-        return Ok(("if-none-match", "*"));
-    }
-    Err("Asset upload capability must include exactly the create-only If-None-Match header".into())
-}
-
-fn abort_multipart_uploads_best_effort(
-    repository: &RepositoryRemote,
-    uploads: &[MultipartAssetUploadReceipt],
-) {
-    let abort_uploads = uploads
-        .iter()
-        .map(|upload| MultipartAssetAbortUpload {
-            id: upload.id,
-            upload_token: upload.upload_token.clone(),
-        })
-        .collect::<Vec<_>>();
-    for batch in abort_uploads.chunks(MULTIPART_ABORT_BATCH_SIZE) {
-        let _ = abort_asset_multipart_uploads(repository, batch, login_origin);
-    }
-}
-
-fn abort_multipart_transfers_best_effort(
-    repository: &RepositoryRemote,
-    transfers: &[AssetTransfer],
-) {
-    let uploads = transfers
-        .iter()
-        .filter_map(|transfer| {
-            transfer
-                .multipart
-                .as_ref()
-                .map(|multipart| MultipartAssetAbortUpload {
-                    id: transfer.id,
-                    upload_token: multipart.upload_token.clone(),
-                })
-        })
-        .collect::<Vec<_>>();
-    for batch in uploads.chunks(MULTIPART_ABORT_BATCH_SIZE) {
-        let _ = abort_asset_multipart_uploads(repository, batch, login_origin);
-    }
-}
-
-fn abort_multipart_transfer_best_effort(
-    repository: &RepositoryRemote,
-    id: HashId,
-    upload_token: &str,
-) {
-    let upload = MultipartAssetAbortUpload {
-        id,
-        upload_token: upload_token.to_string(),
-    };
-    let _ = abort_asset_multipart_uploads(repository, &[upload], login_origin);
-}
-
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum DownloadAssetOutcome {
     Unchanged,
@@ -1137,7 +812,7 @@ struct AssetTransferTarget<'transfer> {
 
 struct AssetTransferRun<'transfer> {
     target: AssetTransferTarget<'transfer>,
-    transfer_id: Option<Uuid>,
+    push_authorization: Option<PushAssetAuthorization>,
     progress: &'transfer TransferProgress,
 }
 
@@ -2163,7 +1838,7 @@ fn transfer_assets(
 ) -> Result<AssetUploadResults, Box<dyn Error>> {
     let AssetTransferRun {
         target,
-        transfer_id,
+        push_authorization: recorded_push_authorization,
         progress,
     } = request;
     let asset_history_heartbeat = progress.heartbeat("planning branch asset history");
@@ -2249,19 +1924,20 @@ fn transfer_assets(
     }
 
     let repository = RepositoryRemote::parse(&remote.url)?;
-    let mut upload_sources = HashMap::new();
-    let mut upload_sizes = HashMap::new();
-    let push_transfer_id = if operation == RemoteOperation::Push {
-        let transfer_id = transfer_id.ok_or("push asset transfer has no active lease ID")?;
-        for asset in assets.values() {
-            let source_path = asset_upload_source_path(workspace, asset)?;
-            let size = fs::metadata(&source_path)?.len();
-            upload_sizes.insert(asset.id, size);
-            upload_sources.insert(asset.id, source_path);
-        }
-        Some(transfer_id)
+    let push_authorization = if operation == RemoteOperation::Push {
+        Some(
+            recorded_push_authorization
+                .ok_or("push asset transfer has no active lease authorization")?,
+        )
     } else {
         None
+    };
+    let mut upload_plan = if let Some(authorization) = push_authorization {
+        authorization
+            .provider
+            .prepare_upload_plan(workspace, &assets)?
+    } else {
+        AssetUploadPlan::default()
     };
     if operation == RemoteOperation::Push {
         let local_asset_count = assets.len();
@@ -2278,29 +1954,41 @@ fn transfer_assets(
             before_transfer()?;
         }
     }
+    let asset_transfer_request = if let Some(authorization) = push_authorization {
+        authorization.provider.asset_transfer_request(
+            operation,
+            target.branch,
+            target.range.from_commit,
+            Some(&commit_hash),
+            Some(authorization.transfer_id),
+            &upload_plan.sizes,
+        )
+    } else {
+        AssetTransferRequest {
+            operation,
+            branch: target.branch,
+            from_commit: target.range.from_commit,
+            to_commit: Some(&commit_hash),
+            transfer_id: None,
+            upload_sizes: None,
+            max_part_size_bytes: None,
+        }
+    };
     let response = {
         let _heartbeat = progress.heartbeat("requesting GenHub asset transfer URLs");
-        acquire_asset_transfers(
-            &repository,
-            &AssetTransferRequest {
-                operation,
-                branch: target.branch,
-                from_commit: target.range.from_commit,
-                to_commit: Some(&commit_hash),
-                transfer_id: push_transfer_id,
-                upload_sizes: push_transfer_id.map(|_| &upload_sizes),
-                max_part_size_bytes: push_transfer_id.map(|_| MAX_MULTIPART_PART_SIZE_BYTES),
-            },
-            login_origin,
-        )?
+        acquire_asset_transfers(&repository, &asset_transfer_request, login_origin)?
     };
     let client = Client::new();
     let unexpected_transfer = response.assets.iter().find(|transfer| {
         !range_assets.contains_key(&transfer.id) && !excluded_assets.contains_key(&transfer.id)
     });
     if let Some(transfer) = unexpected_transfer {
-        if operation == RemoteOperation::Push {
-            abort_multipart_transfers_best_effort(&repository, &response.assets);
+        if operation == RemoteOperation::Push
+            && let Some(authorization) = push_authorization
+        {
+            authorization
+                .provider
+                .abort_transfers(&repository, &response.assets);
         }
         return Err(format!(
             "GenHub returned an asset transfer not present on branch '{}': {}",
@@ -2309,6 +1997,9 @@ fn transfer_assets(
         .into());
     }
     if operation == RemoteOperation::Push {
+        let provider = push_authorization
+            .ok_or("push asset transfer has no active lease authorization")?
+            .provider;
         let upload_total = response
             .assets
             .iter()
@@ -2334,16 +2025,17 @@ fn transfer_assets(
                 let _heartbeat =
                     progress.heartbeat("refreshing the push lease before asset upload");
                 if let Err(error) = before_transfer() {
-                    abort_multipart_uploads_best_effort(
-                        &repository,
-                        &upload_results.multipart_uploads,
-                    );
+                    provider.abort_uploads(&repository, &upload_results.multipart_uploads);
                     return Err(error);
                 }
             }
-            let Some(source_path) = upload_sources.remove(&asset.id) else {
-                abort_multipart_uploads_best_effort(&repository, &upload_results.multipart_uploads);
-                return Err("asset upload source path disappeared".into());
+            let source_path = match provider.take_upload_source(workspace, &asset, &mut upload_plan)
+            {
+                Ok(source_path) => source_path,
+                Err(error) => {
+                    provider.abort_uploads(&repository, &upload_results.multipart_uploads);
+                    return Err(error);
+                }
             };
             let upload_result = match upload_asset(
                 &client,
@@ -2352,6 +2044,7 @@ fn transfer_assets(
                     transfer: &transfer,
                     repository: &repository,
                     source_path,
+                    provider,
                 },
                 upload_index,
                 upload_total,
@@ -2359,10 +2052,7 @@ fn transfer_assets(
             ) {
                 Ok(result) => result,
                 Err(error) => {
-                    abort_multipart_uploads_best_effort(
-                        &repository,
-                        &upload_results.multipart_uploads,
-                    );
+                    provider.abort_uploads(&repository, &upload_results.multipart_uploads);
                     return Err(error);
                 }
             };
@@ -2372,7 +2062,7 @@ fn transfer_assets(
             }
         }
         if !assets.is_empty() {
-            abort_multipart_uploads_best_effort(&repository, &upload_results.multipart_uploads);
+            provider.abort_uploads(&repository, &upload_results.multipart_uploads);
             return Err(format!(
                 "GenHub omitted {} local asset transfer(s) for branch '{}'",
                 assets.len(),
@@ -2629,7 +2319,7 @@ pub fn clone_into_workspace(
                     materialize: true,
                 },
             },
-            transfer_id: None,
+            push_authorization: None,
             progress: &progress,
         },
         |commit_hash| {
@@ -3085,12 +2775,16 @@ pub fn execute_push(
     } else {
         previous_hash
     };
-    let push_transfer_id = push_context
+    let push_authorization = push_context
         .as_ref()
-        .map(|(_, renewal, _)| renewal.push_lease())
+        .map(|(_, renewal, _)| {
+            renewal.push_lease().map(|lease| PushAssetAuthorization {
+                provider: renewal.provider(),
+                transfer_id: lease.transfer_id,
+            })
+        })
         .transpose()
-        .map_err(|error| RemotePushError::GraphTransfer(Box::new(error)))?
-        .map(|lease| lease.transfer_id);
+        .map_err(|error| RemotePushError::GraphTransfer(Box::new(error)))?;
     let upload_receipts_result = {
         let mut refresh_push_lease = || {
             if let Some((operation, renewal, destination_hash)) = push_context.as_mut() {
@@ -3114,7 +2808,7 @@ pub fn execute_push(
                         materialize: true,
                     },
                 },
-                transfer_id: push_transfer_id,
+                push_authorization,
                 progress: &progress,
             },
             |_| Ok(()),
@@ -3133,7 +2827,9 @@ pub fn execute_push(
             persist_refreshed_push_lease(operation, &config, destination_hash, renewal)
         {
             let repository = RepositoryRemote::parse(&remote.url)?;
-            abort_multipart_uploads_best_effort(&repository, &upload_results.multipart_uploads);
+            renewal
+                .provider()
+                .abort_uploads(&repository, &upload_results.multipart_uploads);
             return Err(remote_push_asset_error(
                 Some(operation),
                 &config,
@@ -3162,7 +2858,9 @@ pub fn execute_push(
             )
         };
         if let Err(error) = verification_result {
-            abort_multipart_uploads_best_effort(&repository, &upload_results.multipart_uploads);
+            renewal
+                .provider()
+                .abort_uploads(&repository, &upload_results.multipart_uploads);
             progress.println(&format!(
                 "GenHub did not confirm asset verification after {}; per-asset request progress above reflects bytes consumed.",
                 format_elapsed(verification_started.elapsed()),
@@ -3286,7 +2984,7 @@ pub fn execute_pull(
                     materialize: true,
                 },
             },
-            transfer_id: None,
+            push_authorization: None,
             progress: &progress,
         },
         |commit_hash| {
@@ -3343,7 +3041,7 @@ pub fn execute_fetch(
                     materialize: false,
                 },
             },
-            transfer_id: None,
+            push_authorization: None,
             progress: &progress,
         },
         |_| Ok(()),
@@ -3436,13 +3134,12 @@ mod tests {
 
     use super::{
         AssetDownloadBatch, AssetTransfer, AssetTransferRange, AssetTransferRun,
-        AssetTransferTarget, AssetUploadJob, DownloadAssetOutcome, RemoteOperation,
-        RepositoryRemote, asset_upload_precondition, asset_upload_source_path,
-        canonical_remote_url, clone_destination_name, clone_into_workspace,
-        download_to_staged_path_with_progress, ensure_graph_remote, execute_pull, execute_push,
-        file_graph_url, get_remaining_assets_to_transfer, hash_of, resolve_remote,
-        run_graph_transfer, temporary_path, transfer_assets, upload_asset,
-        validate_multipart_asset_plan,
+        AssetTransferTarget, AssetUploadJob, DirectStorageProvider, DownloadAssetOutcome,
+        RemoteOperation, RepositoryRemote, asset_upload_source_path, canonical_remote_url,
+        clone_destination_name, clone_into_workspace, download_to_staged_path_with_progress,
+        ensure_graph_remote, execute_pull, execute_push, file_graph_url,
+        get_remaining_assets_to_transfer, hash_of, resolve_remote, run_graph_transfer,
+        temporary_path, transfer_assets, upload_asset,
     };
     use crate::{
         commands::remote::{
@@ -5314,7 +5011,7 @@ mod tests {
                         materialize: true,
                     },
                 },
-                transfer_id: None,
+                push_authorization: None,
                 progress: &crate::commands::remote::progress::TransferProgress::stderr(),
             },
             |_| Ok(()),
@@ -5388,7 +5085,7 @@ mod tests {
                         materialize: true,
                     },
                 },
-                transfer_id: None,
+                push_authorization: None,
                 progress: &crate::commands::remote::progress::TransferProgress::stderr(),
             },
             |_| Ok(()),
@@ -5738,6 +5435,7 @@ mod tests {
                 transfer: &transfer,
                 repository: &repository,
                 source_path: upload_source,
+                provider: DirectStorageProvider::S3,
             },
             1,
             1,
@@ -5789,33 +5487,86 @@ mod tests {
     }
 
     #[test]
-    fn test_asset_upload_precondition_preserves_gcs_and_requires_r2_condition() {
+    fn test_provider_specific_asset_preconditions_keep_gcs_and_r2_contracts() {
         let empty = std::collections::BTreeMap::new();
         assert_eq!(
-            asset_upload_precondition("https://storage.googleapis.com/bucket/object", &empty)
+            super::direct_gcs::upload_precondition(&empty)
                 .expect("should keep the legacy GCS condition"),
             ("x-goog-if-generation-match", "0")
         );
-        assert!(asset_upload_precondition(
-            "https://account.r2.cloudflarestorage.com/bucket/object?X-Amz-Algorithm=AWS4-HMAC-SHA256",
-            &empty,
-        )
-        .is_err());
+        assert!(super::direct_s3::upload_precondition(&empty).is_err());
         let create_only =
-            std::collections::BTreeMap::from([("if-none-match".to_string(), "*".to_string())]);
+            std::collections::BTreeMap::from([("IF-NONE-MATCH".to_string(), "*".to_string())]);
         assert_eq!(
-            asset_upload_precondition(
-                "https://account.r2.cloudflarestorage.com/bucket/object?X-Amz-Algorithm=AWS4-HMAC-SHA256",
-                &create_only,
-            )
-            .expect("should require the signed R2 create-only condition"),
+            super::direct_s3::upload_precondition(&create_only)
+                .expect("should require the signed R2 create-only condition"),
             ("if-none-match", "*")
         );
         let widened = std::collections::BTreeMap::from([
             ("if-none-match".to_string(), "*".to_string()),
             ("x-extra".to_string(), "value".to_string()),
         ]);
-        assert!(asset_upload_precondition("https://bucket/object", &widened).is_err());
+        assert!(super::direct_s3::upload_precondition(&widened).is_err());
+    }
+
+    #[test]
+    fn test_provider_asset_plans_keep_gcs_wire_shape_and_add_r2_fields_only_for_push() {
+        let gcs_request =
+            super::direct_gcs::asset_transfer_request(RemoteOperation::Push, "main", None, None);
+        let gcs_json = serde_json::to_value(gcs_request)
+            .expect("should serialize the legacy GCS asset request");
+        let gcs_object = gcs_json
+            .as_object()
+            .expect("should serialize the asset request as an object");
+        assert_eq!(gcs_object.len(), 4);
+        assert!(gcs_object.contains_key("operation"));
+        assert!(gcs_object.contains_key("branch"));
+        assert!(gcs_object.contains_key("from_commit"));
+        assert!(gcs_object.contains_key("to_commit"));
+        assert!(!gcs_object.contains_key("transfer_id"));
+        assert!(!gcs_object.contains_key("upload_sizes"));
+        assert!(!gcs_object.contains_key("max_part_size_bytes"));
+
+        let sizes = HashMap::new();
+        let s3_request = super::direct_s3::asset_transfer_request(
+            RemoteOperation::Push,
+            "main",
+            None,
+            None,
+            Some(Uuid::from_u128(7)),
+            &sizes,
+        );
+        let s3_json =
+            serde_json::to_value(s3_request).expect("should serialize the R2 asset request");
+        let s3_object = s3_json
+            .as_object()
+            .expect("should serialize the asset request as an object");
+        assert_eq!(
+            s3_object.get("transfer_id").and_then(|id| id.as_str()),
+            Some("00000000-0000-0000-0000-000000000007")
+        );
+        assert!(s3_object.contains_key("upload_sizes"));
+        assert_eq!(
+            s3_object
+                .get("max_part_size_bytes")
+                .and_then(|size| size.as_u64()),
+            Some(super::direct_s3::MAX_MULTIPART_PART_SIZE_BYTES)
+        );
+
+        let read_request = super::direct_s3::asset_transfer_request(
+            RemoteOperation::Pull,
+            "main",
+            None,
+            None,
+            None,
+            &sizes,
+        );
+        let read_json = serde_json::to_value(read_request)
+            .expect("should serialize the provider-neutral R2 read request");
+        let read_object = read_json
+            .as_object()
+            .expect("should serialize the asset request as an object");
+        assert_eq!(read_object.len(), 4);
     }
 
     #[test]
@@ -5827,20 +5578,29 @@ mod tests {
             parts_url: "https://genhub.bio/api/repos/alice/example/asset-transfers/parts"
                 .to_string(),
         };
-        assert!(validate_multipart_asset_plan(&multipart, 6 * 1024 * 1024 * 1024).is_ok());
+        assert!(
+            super::direct_s3::validate_multipart_asset_plan(&multipart, 6 * 1024 * 1024 * 1024)
+                .is_ok()
+        );
 
         let inconsistent = crate::commands::remote::client::MultipartAssetTransfer {
             part_count: 5,
             ..multipart.clone()
         };
-        assert!(validate_multipart_asset_plan(&inconsistent, 6 * 1024 * 1024 * 1024).is_err());
+        assert!(
+            super::direct_s3::validate_multipart_asset_plan(&inconsistent, 6 * 1024 * 1024 * 1024)
+                .is_err()
+        );
         let too_many_bytes_per_part = crate::commands::remote::client::MultipartAssetTransfer {
-            part_size_bytes: super::MAX_MULTIPART_PART_SIZE_BYTES + 1,
+            part_size_bytes: super::direct_s3::MAX_MULTIPART_PART_SIZE_BYTES + 1,
             ..multipart
         };
         assert!(
-            validate_multipart_asset_plan(&too_many_bytes_per_part, 6 * 1024 * 1024 * 1024,)
-                .is_err()
+            super::direct_s3::validate_multipart_asset_plan(
+                &too_many_bytes_per_part,
+                6 * 1024 * 1024 * 1024,
+            )
+            .is_err()
         );
     }
 

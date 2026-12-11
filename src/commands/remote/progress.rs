@@ -27,28 +27,28 @@ type SharedActivity = Arc<Mutex<Instant>>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GraphStorageProvider {
     Gcs,
-    R2,
+    S3Compatible,
 }
 
 impl GraphStorageProvider {
-    const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Gcs => "GCS",
-            Self::R2 => "R2",
+            Self::S3Compatible => "S3-compatible storage",
         }
     }
 
     const fn block_label(self) -> &'static str {
         match self {
             Self::Gcs => "GCS",
-            Self::R2 => "storage",
+            Self::S3Compatible => "storage",
         }
     }
 
     const fn summary_label(self) -> &'static str {
         match self {
             Self::Gcs => "GCS",
-            Self::R2 => "Storage",
+            Self::S3Compatible => "Storage",
         }
     }
 }
@@ -1761,7 +1761,7 @@ pub(crate) mod tests {
             output,
             1,
             1,
-            GraphStorageProvider::R2,
+            GraphStorageProvider::S3Compatible,
         );
         progress.report(UploadProgress {
             uploaded_blocks: 1,
