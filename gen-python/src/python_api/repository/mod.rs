@@ -546,18 +546,26 @@ impl PyRepository {
         }
     }
 
-    /// Returns the public bucket and endpoint origin for the direct browser asset reader.
+    /// Returns the provider, bucket, endpoint origin, and path style for browser asset URLs.
     ///
     /// This is only a storage identity hint for validating signed file URLs. Credentials and
     /// signed URLs remain owned by the graph and asset-reader connections.
     #[cfg(feature = "remote")]
     #[getter(_browser_asset_storage_scope)]
     #[gen_stub(skip)]
-    fn browser_asset_storage_scope(&self) -> Option<(String, String)> {
+    fn browser_asset_storage_scope(&self) -> Option<(String, String, String, bool)> {
         self.context
             .workspace()
             .asset_reader_source()
             .and_then(|source| source.public_storage_scope())
+            .map(|scope| {
+                (
+                    scope.bucket,
+                    scope.origin,
+                    scope.provider.as_str().to_string(),
+                    scope.bucket_in_path,
+                )
+            })
     }
 
     // Raw database access

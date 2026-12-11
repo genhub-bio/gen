@@ -4,50 +4,39 @@ use std::{collections::HashMap, error::Error, path::PathBuf};
 
 use gen_core::{HashId, config::Workspace};
 use gen_models::assets::AssetRef;
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 use reqwest::blocking::Client;
 use rusqlite::blockcachevfs::CloudConnectionUri;
 
+#[cfg(all(
+    feature = "browser-cloud",
+    any(target_os = "emscripten", test),
+    not(all(feature = "remote-native", not(target_os = "emscripten")))
+))]
+use super::direct_browser::{DirectGraphPushRequest, push_graph_through_direct_session};
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
+use super::direct_gcs::{DirectGraphPushRequest, push_graph_through_direct_session};
 use super::{
-    PushGraphTransferRequest,
+    AssetUploadMode, DirectStorageProvider, PushGraphTransferRequest,
     capability::{
         PushCapabilityRenewal, push_capability_renewal, transfer_authorization,
         wrap_push_authorization_error,
     },
-    direct_gcs::{self, DirectGraphPushRequest, push_graph_through_direct_session},
+    direct_gcs,
     push_session::PushGraphTransferError,
     restore_canonical_url,
 };
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
+use crate::commands::remote::progress::{AssetUploadProgressReporter, GraphStorageProvider};
 use crate::commands::remote::{
     client::{RemoteClientError, RemoteOperation},
     login_origin,
-    progress::{AssetUploadProgressReporter, GraphStorageProvider},
 };
-
-#[derive(Clone, Copy)]
-pub(super) struct PushAssetAuthorization {
-    pub(super) provider: DirectStorageProvider,
-    pub(super) transfer_id: uuid::Uuid,
-}
 
 #[derive(Default)]
 pub(super) struct AssetUploadPlan {
     pub(super) sources: HashMap<HashId, PathBuf>,
     pub(super) sizes: HashMap<HashId, u64>,
-}
-
-pub(super) enum AssetUploadMode<'transfer> {
-    AlreadyPresent,
-    SinglePut {
-        condition_header: &'static str,
-        condition_value: &'static str,
-    },
-    Multipart(&'transfer crate::commands::remote::client::MultipartAssetTransfer),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum DirectStorageProvider {
-    Gcs,
-    S3,
 }
 
 impl DirectStorageProvider {
@@ -65,6 +54,7 @@ impl DirectStorageProvider {
         }
     }
 
+    #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
     pub(super) fn progress_provider(self) -> GraphStorageProvider {
         match self {
             Self::Gcs => GraphStorageProvider::Gcs,
@@ -72,8 +62,11 @@ impl DirectStorageProvider {
         }
     }
 
-    pub(super) fn display_name(self) -> &'static str {
-        self.progress_provider().name()
+    pub(super) const fn display_name(self) -> &'static str {
+        match self {
+            Self::Gcs => "GCS",
+            Self::S3 => "S3-compatible storage",
+        }
     }
 
     pub(super) fn configure_session(
@@ -82,7 +75,7 @@ impl DirectStorageProvider {
         renewal: &PushCapabilityRenewal,
     ) -> rusqlite::blockcachevfs::BlockCacheSessionOptions {
         match self {
-            Self::Gcs => direct_gcs::configure_session(options, renewal),
+            Self::Gcs => super::direct_gcs::configure_session(options, renewal),
             Self::S3 => super::direct_s3::configure_session(options, renewal),
         }
     }
@@ -148,6 +141,7 @@ impl DirectStorageProvider {
         }
     }
 
+    #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
     pub(super) fn upload_multipart(
         self,
         client: &Client,
@@ -165,6 +159,7 @@ impl DirectStorageProvider {
         }
     }
 
+    #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
     pub(super) fn abort_uploads(
         self,
         repository: &crate::commands::remote::client::RepositoryRemote,
@@ -175,6 +170,7 @@ impl DirectStorageProvider {
         }
     }
 
+    #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
     pub(super) fn abort_transfers(
         self,
         repository: &crate::commands::remote::client::RepositoryRemote,
@@ -185,6 +181,7 @@ impl DirectStorageProvider {
         }
     }
 
+    #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
     pub(super) fn abort_transfer(
         self,
         repository: &crate::commands::remote::client::RepositoryRemote,
@@ -196,6 +193,7 @@ impl DirectStorageProvider {
         }
     }
 
+    #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
     pub(super) const fn staging_destination(self) -> &'static str {
         match self {
             Self::Gcs => "GCS",
@@ -353,3 +351,6 @@ pub(super) fn run_push_graph_transfer(
         last_error.expect("should retain authorization error"),
     ))
 }
+
+#[cfg(test)]
+mod tests;

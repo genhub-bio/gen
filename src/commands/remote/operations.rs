@@ -66,16 +66,26 @@
 //! conflict copy with the expected checksum is reused. The command warns the user and
 //! leaves choosing the correct file to them.
 
+#[cfg(any(
+    test,
+    not(all(feature = "remote-native", not(target_os = "emscripten")))
+))]
+use std::collections::BTreeMap;
+#[cfg(not(all(feature = "remote-native", not(target_os = "emscripten"))))]
+use std::io::{Seek as _, SeekFrom};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     error::Error,
     fmt,
     fs::{self, OpenOptions},
-    io::{self, BufReader, Read as _, Seek as _, SeekFrom, Write as _},
+    io::{self, BufReader, Read as _, Write as _},
     path::{Path, PathBuf},
     time::Instant,
 };
-#[cfg(not(target_os = "emscripten"))]
+#[cfg(all(
+    not(all(feature = "remote-native", not(target_os = "emscripten"))),
+    not(target_os = "emscripten")
+))]
 use std::{
     sync::mpsc::{self, RecvTimeoutError, SyncSender},
     thread::{self, JoinHandle},
@@ -91,9 +101,11 @@ use gen_core::{
     errors::{ConfigError, ConnectionError},
 };
 use gen_http::{
-    Client, Error as HttpError, HeaderName, HeaderValue, Method, Request, Response, StatusCode,
-    header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE},
+    Client, Error as HttpError, HeaderValue, Method, Request, Response, StatusCode,
+    header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE},
 };
+#[cfg(not(all(feature = "remote-native", not(target_os = "emscripten"))))]
+use gen_http::{HeaderName, header::CONTENT_TYPE};
 use gen_models::{
     assets::{AssetRef, AssetView, LocalAssetUri, materialization_destination_path},
     db::{ConfigConnection, GraphConnection},
@@ -109,6 +121,8 @@ use gen_models::{
 };
 use indexmap::IndexMap;
 use md5::Md5;
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
+use reqwest::blocking::{Body, Client as NativeHttpClient};
 #[cfg(all(feature = "browser-cloud", target_os = "emscripten"))]
 use rusqlite::Connection;
 use rusqlite::{Error as SqlError, RemoteFailureKind};
@@ -143,31 +157,46 @@ mod push_session;
 #[cfg(all(feature = "browser-cloud", target_os = "emscripten"))]
 pub use direct_read::{BrowserGraphOpen, open_browser_graph};
 use push_session::PushGraphTransferError;
+#[cfg(all(feature = "browser-cloud", any(target_os = "emscripten", test)))]
+mod direct_browser;
 #[cfg(any(
-    all(feature = "browser-cloud", target_os = "emscripten"),
-    all(test, feature = "browser-cloud")
+    all(feature = "remote-native", not(target_os = "emscripten")),
+    all(feature = "browser-cloud", any(target_os = "emscripten", test))
 ))]
 mod direct_gcs;
-#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
-#[path = "operations/direct_gcs_native.rs"]
-mod direct_gcs_native;
+#[cfg(any(
+    all(feature = "remote-native", not(target_os = "emscripten")),
+    all(feature = "browser-cloud", any(target_os = "emscripten", test))
+))]
+mod direct_push;
+#[cfg(any(
+    all(feature = "remote-native", not(target_os = "emscripten")),
+    all(feature = "browser-cloud", any(target_os = "emscripten", test))
+))]
+mod direct_s3;
 #[cfg(not(target_os = "emscripten"))]
 mod push_lock;
 
 #[cfg(any(
     all(feature = "remote-native", not(target_os = "emscripten")),
-    feature = "browser-cloud"
+    all(feature = "browser-cloud", target_os = "emscripten")
 ))]
 use capability::s3_read_auth_refresh;
 use capability::{
     PushCapabilityRenewal, PushTransferLease, acquire_push_session_renewal, transfer_authorization,
 };
-#[cfg(all(feature = "browser-cloud", target_os = "emscripten"))]
-use direct_gcs::run_push_graph_transfer as run_direct_gcs_graph_transfer;
-#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
-use direct_gcs_native::run_push_graph_transfer as run_direct_gcs_graph_transfer;
+#[cfg(any(
+    all(feature = "remote-native", not(target_os = "emscripten")),
+    all(feature = "browser-cloud", target_os = "emscripten")
+))]
+use direct_push::run_push_graph_transfer as run_direct_push_graph_transfer;
 use gen_models::history::dolt::{push, push_force};
 
+#[cfg(not(all(feature = "remote-native", not(target_os = "emscripten"))))]
+use crate::commands::remote::client::{
+    MultipartAssetAbortUpload, MultipartAssetPartGrantRequest, MultipartAssetPartReceipt,
+    abort_asset_multipart_uploads, acquire_asset_multipart_part_grants,
+};
 #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 use crate::commands::remote::progress::GraphUploadProgressReporter;
 use crate::{
@@ -180,10 +209,8 @@ use crate::{
     commands::remote::{
         client::{
             AssetTransfer, AssetTransferCompletionRequest, AssetTransferRequest,
-            AssetUploadReceipt, MultipartAssetAbortUpload, MultipartAssetPartGrantRequest,
-            MultipartAssetPartReceipt, MultipartAssetUploadReceipt, RemoteClientError,
-            RemoteOperation, RepositoryRemote, abort_asset_multipart_uploads,
-            acquire_asset_multipart_part_grants, acquire_asset_transfers, complete_asset_transfers,
+            AssetUploadReceipt, MultipartAssetUploadReceipt, RemoteClientError, RemoteOperation,
+            RepositoryRemote, acquire_asset_transfers, complete_asset_transfers,
         },
         login_origin,
         progress::{
@@ -195,6 +222,33 @@ use crate::{
 };
 
 const BROWSER_ASSET_RANGE_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DirectStorageProvider {
+    Gcs,
+    S3,
+}
+
+enum AssetUploadMode<'transfer> {
+    AlreadyPresent,
+    SinglePut {
+        condition_header: &'static str,
+        condition_value: &'static str,
+    },
+    Multipart(&'transfer crate::commands::remote::client::MultipartAssetTransfer),
+}
+
+#[cfg(any(
+    all(feature = "remote-native", not(target_os = "emscripten")),
+    all(feature = "browser-cloud", any(target_os = "emscripten", test))
+))]
+use direct_push::AssetUploadPlan;
+
+#[derive(Clone, Copy)]
+struct PushAssetAuthorization {
+    provider: DirectStorageProvider,
+    transfer_id: Uuid,
+}
 
 struct CapabilityGraphRemote {
     url: String,
@@ -794,12 +848,16 @@ fn sanitize_progress_label(name: &str) -> String {
         .collect()
 }
 
-const S3_MINIMUM_MULTIPART_PART_SIZE_BYTES: u64 = 5 * 1024 * 1024;
-const S3_MAXIMUM_MULTIPART_PARTS: u32 = 10_000;
+#[cfg(not(all(feature = "remote-native", not(target_os = "emscripten"))))]
 const MULTIPART_PART_GRANT_BATCH_SIZE: usize = 16;
+#[cfg(not(all(feature = "remote-native", not(target_os = "emscripten"))))]
 const MULTIPART_ABORT_BATCH_SIZE: usize = 100;
+#[cfg(not(all(feature = "remote-native", not(target_os = "emscripten"))))]
 const MULTIPART_PART_URL_REFRESH_MARGIN_SECONDS: u64 = 10 * 60;
-#[cfg(not(target_os = "emscripten"))]
+#[cfg(all(
+    not(all(feature = "remote-native", not(target_os = "emscripten"))),
+    not(target_os = "emscripten")
+))]
 const MULTIPART_LEASE_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 #[cfg(target_os = "emscripten")]
@@ -811,6 +869,7 @@ struct AssetUploadJob<'transfer> {
     transfer: &'transfer AssetTransfer,
     repository: &'transfer RepositoryRemote,
     source_path: PathBuf,
+    provider: DirectStorageProvider,
 }
 
 struct AssetUploadResult {
@@ -847,7 +906,6 @@ fn asset_upload_source_path(
 }
 
 fn upload_asset(
-    client: &Client,
     asset: &AssetRef,
     job: AssetUploadJob<'_>,
     index: usize,
@@ -861,7 +919,7 @@ fn upload_asset(
         progress_asset_name(asset, &job.source_path),
         length,
     );
-    let result = upload_asset_with_progress(client, asset, job, length, &progress);
+    let result = upload_asset_with_progress(asset, job, length, &progress);
     if result.is_err() {
         progress.failed();
     }
@@ -869,7 +927,6 @@ fn upload_asset(
 }
 
 fn upload_asset_with_progress(
-    client: &Client,
     asset: &AssetRef,
     job: AssetUploadJob<'_>,
     length: u64,
@@ -896,8 +953,7 @@ fn upload_asset_with_progress(
         )
         .into());
     }
-    let file = fs::File::open(&job.source_path)?;
-    if file.metadata()?.len() != length {
+    if fs::metadata(&job.source_path)?.len() != length {
         return Err(format!(
             "Asset {} at {} changed size while its checksum was being verified",
             asset.id,
@@ -906,49 +962,155 @@ fn upload_asset_with_progress(
         .into());
     }
     progress.checksum_verified();
-    if job.transfer.already_present {
-        if let Some(multipart) = &job.transfer.multipart {
-            abort_multipart_transfer_best_effort(job.repository, asset.id, &multipart.upload_token);
-            return Err("asset transfer marks an object present and multipart at once".into());
+    let upload_mode = asset_upload_mode(job.provider, job.transfer, length).inspect_err(|_| {
+        if let Some(multipart) = job.transfer.multipart.as_ref() {
+            abort_multipart_transfer_best_effort(
+                job.provider,
+                job.repository,
+                asset.id,
+                &multipart.upload_token,
+            );
         }
-        progress.upload_already_present();
-        return Ok(AssetUploadResult {
-            receipt: AssetUploadReceipt {
-                id: asset.id,
-                crc32c,
-            },
-            multipart_upload: None,
-        });
-    }
-    if let Some(multipart) = job.transfer.multipart.as_ref() {
-        if !job.transfer.url.is_empty() || !job.transfer.upload_headers.is_empty() {
-            abort_multipart_transfer_best_effort(job.repository, asset.id, &multipart.upload_token);
-            return Err("multipart asset transfer contains single-PUT fields".into());
+    })?;
+    let multipart_upload = match upload_mode {
+        AssetUploadMode::AlreadyPresent => {
+            progress.upload_already_present();
+            None
         }
-        if let Err(error) = validate_multipart_asset_plan(multipart, length) {
-            abort_multipart_transfer_best_effort(job.repository, asset.id, &multipart.upload_token);
-            return Err(error);
+        AssetUploadMode::Multipart(multipart) => {
+            if !job.transfer.url.is_empty() || !job.transfer.upload_headers.is_empty() {
+                abort_multipart_transfer_best_effort(
+                    job.provider,
+                    job.repository,
+                    asset.id,
+                    &multipart.upload_token,
+                );
+                return Err("multipart asset transfer contains single-PUT fields".into());
+            }
+            progress.upload_started();
+            let receipt = upload_asset_multipart(asset, &job, multipart, length, progress)?;
+            progress.upload_accepted();
+            Some(receipt)
         }
-        progress.upload_started();
-        let multipart_upload =
-            upload_asset_multipart(client, asset, &job, multipart, length, progress)?;
-        progress.upload_accepted();
-        return Ok(AssetUploadResult {
-            receipt: AssetUploadReceipt {
-                id: asset.id,
-                crc32c,
-            },
-            multipart_upload: Some(multipart_upload),
-        });
+        AssetUploadMode::SinglePut {
+            condition_header,
+            condition_value,
+        } => {
+            validate_asset_upload_url(&job.transfer.url)?;
+            progress.upload_started();
+            let already_present = send_single_put(
+                asset,
+                &job,
+                condition_header,
+                condition_value,
+                &md5,
+                length,
+                progress,
+            )?;
+            if already_present {
+                progress.upload_already_present();
+            } else {
+                progress.upload_accepted();
+            }
+            None
+        }
+    };
+    Ok(AssetUploadResult {
+        receipt: AssetUploadReceipt {
+            id: asset.id,
+            crc32c,
+        },
+        multipart_upload,
+    })
+}
+
+fn asset_upload_mode<'transfer>(
+    provider: DirectStorageProvider,
+    transfer: &'transfer AssetTransfer,
+    length: u64,
+) -> Result<AssetUploadMode<'transfer>, Box<dyn Error>> {
+    #[cfg(any(
+        all(feature = "remote-native", not(target_os = "emscripten")),
+        all(feature = "browser-cloud", any(target_os = "emscripten", test))
+    ))]
+    {
+        provider.upload_mode(transfer, length)
     }
-    if job.transfer.url.is_empty() {
-        return Err("asset transfer did not include an upload capability".into());
+    #[cfg(not(any(
+        all(feature = "remote-native", not(target_os = "emscripten")),
+        all(feature = "browser-cloud", any(target_os = "emscripten", test))
+    )))]
+    {
+        if transfer.already_present {
+            if transfer.multipart.is_some() {
+                return Err("asset transfer marks an object present and multipart at once".into());
+            }
+            return Ok(AssetUploadMode::AlreadyPresent);
+        }
+        if transfer.multipart.is_some() {
+            return Err("multipart asset transfer requires direct storage support".into());
+        }
+        if transfer.url.is_empty() {
+            return Err("asset transfer did not include an upload capability".into());
+        }
+        let (condition_header, condition_value) =
+            asset_upload_precondition(provider, &transfer.upload_headers)?;
+        Ok(AssetUploadMode::SinglePut {
+            condition_header,
+            condition_value,
+        })
     }
-    let (precondition_header, precondition_value) =
-        asset_upload_precondition(&job.transfer.url, &job.transfer.upload_headers)?;
-    validate_asset_upload_url(&job.transfer.url)?;
-    progress.upload_started();
-    let request_body = UploadBodyReader::new(file, progress.clone());
+}
+
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
+fn send_single_put(
+    asset: &AssetRef,
+    job: &AssetUploadJob<'_>,
+    condition_header: &'static str,
+    condition_value: &'static str,
+    md5: &str,
+    length: u64,
+    progress: &AssetUploadProgressReporter,
+) -> Result<bool, Box<dyn Error>> {
+    let client = NativeHttpClient::new();
+    let request_body = UploadBodyReader::new(fs::File::open(&job.source_path)?, progress.clone());
+    let response = {
+        let _heartbeat =
+            progress.heartbeat("sending the asset request and waiting for storage acceptance");
+        client
+            .put(&job.transfer.url)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .header("content-md5", md5)
+            .header(condition_header, condition_value)
+            .body(Body::sized(request_body, length))
+            .send()
+            .map_err(|error| error.without_url())?
+    };
+    if !response.status().is_success()
+        && response.status() != reqwest::StatusCode::PRECONDITION_FAILED
+    {
+        return Err(format!(
+            "Asset {} upload failed with HTTP {}",
+            asset.id,
+            response.status()
+        )
+        .into());
+    }
+    Ok(response.status() == reqwest::StatusCode::PRECONDITION_FAILED)
+}
+
+#[cfg(not(all(feature = "remote-native", not(target_os = "emscripten"))))]
+fn send_single_put(
+    asset: &AssetRef,
+    job: &AssetUploadJob<'_>,
+    condition_header: &'static str,
+    condition_value: &'static str,
+    md5: &str,
+    length: u64,
+    progress: &AssetUploadProgressReporter,
+) -> Result<bool, Box<dyn Error>> {
+    let client = Client::new();
+    let request_body = UploadBodyReader::new(fs::File::open(&job.source_path)?, progress.clone());
     let mut request = Request::new(Method::PUT, job.transfer.url.to_string());
     request.headers.insert(
         CONTENT_TYPE,
@@ -956,12 +1118,12 @@ fn upload_asset_with_progress(
     );
     request.headers.insert(
         HeaderName::from_static("content-md5"),
-        HeaderValue::from_str(&md5)
+        HeaderValue::from_str(md5)
             .map_err(|error| HttpError::InvalidRequestHeader(error.to_string()))?,
     );
     request.headers.insert(
-        HeaderName::from_static(precondition_header),
-        HeaderValue::from_static(precondition_value),
+        HeaderName::from_static(condition_header),
+        HeaderValue::from_static(condition_value),
     );
     #[cfg(not(target_os = "emscripten"))]
     request.headers.insert(
@@ -983,34 +1145,40 @@ fn upload_asset_with_progress(
         )
         .into());
     }
-    if response.status() == StatusCode::PRECONDITION_FAILED {
-        progress.upload_already_present();
-    } else {
-        progress.upload_accepted();
-    }
-    Ok(AssetUploadResult {
-        receipt: AssetUploadReceipt {
-            id: asset.id,
-            crc32c,
-        },
-        multipart_upload: None,
-    })
+    Ok(response.status() == StatusCode::PRECONDITION_FAILED)
 }
 
-fn validate_multipart_asset_plan(
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
+fn upload_asset_multipart(
+    asset: &AssetRef,
+    job: &AssetUploadJob<'_>,
     multipart: &crate::commands::remote::client::MultipartAssetTransfer,
     length: u64,
-) -> Result<(), Box<dyn Error>> {
-    if multipart.part_size_bytes < S3_MINIMUM_MULTIPART_PART_SIZE_BYTES
-        || multipart.part_size_bytes > MAX_MULTIPART_PART_SIZE_BYTES
-        || multipart.part_count == 0
-        || multipart.part_count > S3_MAXIMUM_MULTIPART_PARTS
-        || length == 0
-        || length.div_ceil(multipart.part_size_bytes) != u64::from(multipart.part_count)
+    progress: &AssetUploadProgressReporter,
+) -> Result<MultipartAssetUploadReceipt, Box<dyn Error>> {
+    let client = NativeHttpClient::new();
+    job.provider
+        .upload_multipart(&client, asset, job, multipart, length, progress)
+}
+
+#[cfg(not(all(feature = "remote-native", not(target_os = "emscripten"))))]
+fn upload_asset_multipart(
+    asset: &AssetRef,
+    job: &AssetUploadJob<'_>,
+    multipart: &crate::commands::remote::client::MultipartAssetTransfer,
+    length: u64,
+    progress: &AssetUploadProgressReporter,
+) -> Result<MultipartAssetUploadReceipt, Box<dyn Error>> {
+    #[cfg(any(feature = "browser-cloud", test))]
     {
-        return Err("multipart asset transfer has an invalid part plan".into());
+        let client = Client::new();
+        return upload_asset_multipart_browser(&client, asset, job, multipart, length, progress);
     }
-    validate_asset_upload_url(&multipart.parts_url)
+    #[cfg(not(any(feature = "browser-cloud", test)))]
+    {
+        let _ = (asset, job, multipart, length, progress);
+        Err("multipart asset transfer requires browser-cloud or remote-native support".into())
+    }
 }
 
 fn validate_asset_upload_url(url: &str) -> Result<(), Box<dyn Error>> {
@@ -1025,7 +1193,19 @@ fn validate_asset_upload_url(url: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn upload_asset_multipart(
+#[cfg(test)]
+fn validate_multipart_asset_plan(
+    multipart: &crate::commands::remote::client::MultipartAssetTransfer,
+    length: u64,
+) -> Result<(), Box<dyn Error>> {
+    direct_s3::validate_multipart_asset_plan(multipart, length)
+}
+
+#[cfg(all(
+    not(all(feature = "remote-native", not(target_os = "emscripten"))),
+    any(feature = "browser-cloud", test)
+))]
+fn upload_asset_multipart_browser(
     client: &Client,
     asset: &AssetRef,
     job: &AssetUploadJob<'_>,
@@ -1119,6 +1299,7 @@ fn upload_asset_multipart(
     })
 }
 
+#[cfg(not(all(feature = "remote-native", not(target_os = "emscripten"))))]
 fn validate_multipart_part_grants(
     requested: &[u32],
     grants: Vec<crate::commands::remote::client::MultipartAssetPartGrant>,
@@ -1140,13 +1321,19 @@ fn validate_multipart_part_grants(
     Ok(grants_by_part)
 }
 
-#[cfg(not(target_os = "emscripten"))]
+#[cfg(all(
+    not(all(feature = "remote-native", not(target_os = "emscripten"))),
+    not(target_os = "emscripten")
+))]
 struct MultipartLeaseKeepalive {
     stop: SyncSender<()>,
     worker: JoinHandle<Result<HashMap<u32, String>, &'static str>>,
 }
 
-#[cfg(not(target_os = "emscripten"))]
+#[cfg(all(
+    not(all(feature = "remote-native", not(target_os = "emscripten"))),
+    not(target_os = "emscripten")
+))]
 impl MultipartLeaseKeepalive {
     fn start(
         repository: &RepositoryRemote,
@@ -1201,6 +1388,7 @@ impl MultipartLeaseKeepalive {
     }
 }
 
+#[cfg(not(all(feature = "remote-native", not(target_os = "emscripten"))))]
 fn upload_multipart_part(
     client: &Client,
     asset: &AssetRef,
@@ -1244,28 +1432,47 @@ fn upload_multipart_part(
         .ok_or_else(|| "private storage did not return a multipart part ETag".into())
 }
 
+#[cfg(any(
+    test,
+    not(all(feature = "remote-native", not(target_os = "emscripten")))
+))]
 fn asset_upload_precondition(
-    url: &str,
+    provider: DirectStorageProvider,
     upload_headers: &BTreeMap<String, String>,
 ) -> Result<(&'static str, &'static str), Box<dyn Error>> {
-    if upload_headers.is_empty() {
-        let has_s3_signature = Url::parse(url).is_ok_and(|url| {
-            url.query_pairs()
-                .any(|(name, _)| name.eq_ignore_ascii_case("x-amz-algorithm"))
-        });
-        if has_s3_signature {
-            return Err("R2 asset upload capability is missing its create-only condition".into());
-        }
-        return Ok(("x-goog-if-generation-match", "0"));
-    }
-    if upload_headers.len() == 1
-        && upload_headers
-            .get("if-none-match")
-            .is_some_and(|value| value == "*")
+    #[cfg(any(
+        all(feature = "remote-native", not(target_os = "emscripten")),
+        all(feature = "browser-cloud", any(target_os = "emscripten", test))
+    ))]
     {
-        return Ok(("if-none-match", "*"));
+        match provider {
+            DirectStorageProvider::Gcs => direct_gcs::upload_precondition(upload_headers),
+            DirectStorageProvider::S3 => direct_s3::upload_precondition(upload_headers),
+        }
     }
-    Err("Asset upload capability must include exactly the create-only If-None-Match header".into())
+    #[cfg(not(any(
+        all(feature = "remote-native", not(target_os = "emscripten")),
+        all(feature = "browser-cloud", any(target_os = "emscripten", test))
+    )))]
+    {
+        match provider {
+            DirectStorageProvider::Gcs
+                if upload_headers.is_empty()
+                    || (upload_headers.len() == 1
+                        && upload_headers.iter().any(|(name, value)| {
+                            name.eq_ignore_ascii_case("x-goog-if-generation-match") && value == "0"
+                        })) =>
+            {
+                Ok(("x-goog-if-generation-match", "0"))
+            }
+            DirectStorageProvider::Gcs => {
+                Err("GCS asset upload capability contains unexpected headers".into())
+            }
+            DirectStorageProvider::S3 => {
+                Err("S3 asset upload capability must include a create-only condition".into())
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1284,7 +1491,7 @@ struct AssetTransferTarget<'transfer> {
 
 struct AssetTransferRun<'transfer> {
     target: AssetTransferTarget<'transfer>,
-    transfer_id: Option<Uuid>,
+    push_authorization: Option<PushAssetAuthorization>,
     progress: &'transfer TransferProgress,
 }
 
@@ -2027,7 +2234,7 @@ fn transfer_assets(
 ) -> Result<AssetUploadResults, Box<dyn Error>> {
     let AssetTransferRun {
         target,
-        transfer_id,
+        push_authorization: recorded_push_authorization,
         progress,
     } = request;
     let asset_history_heartbeat = progress.heartbeat("planning branch asset history");
@@ -2113,20 +2320,49 @@ fn transfer_assets(
     }
 
     let repository = RepositoryRemote::parse(&remote.url)?;
+    let push_authorization = if operation == RemoteOperation::Push {
+        Some(
+            recorded_push_authorization
+                .ok_or("push asset transfer has no active lease authorization")?,
+        )
+    } else {
+        None
+    };
+
+    #[cfg(any(
+        all(feature = "remote-native", not(target_os = "emscripten")),
+        all(feature = "browser-cloud", any(target_os = "emscripten", test))
+    ))]
+    let mut upload_plan = if let Some(authorization) = push_authorization {
+        authorization
+            .provider
+            .prepare_upload_plan(workspace, &assets)?
+    } else {
+        AssetUploadPlan::default()
+    };
+
+    #[cfg(not(any(
+        all(feature = "remote-native", not(target_os = "emscripten")),
+        all(feature = "browser-cloud", any(target_os = "emscripten", test))
+    )))]
     let mut upload_sources = HashMap::new();
+    #[cfg(not(any(
+        all(feature = "remote-native", not(target_os = "emscripten")),
+        all(feature = "browser-cloud", any(target_os = "emscripten", test))
+    )))]
     let mut upload_sizes = HashMap::new();
-    let push_transfer_id = if operation == RemoteOperation::Push {
-        let transfer_id = transfer_id.ok_or("push asset transfer has no active lease ID")?;
+    #[cfg(not(any(
+        all(feature = "remote-native", not(target_os = "emscripten")),
+        all(feature = "browser-cloud", any(target_os = "emscripten", test))
+    )))]
+    if push_authorization.is_some() {
         for asset in assets.values() {
             let source_path = asset_upload_source_path(workspace, asset)?;
             let size = fs::metadata(&source_path)?.len();
             upload_sizes.insert(asset.id, size);
             upload_sources.insert(asset.id, source_path);
         }
-        Some(transfer_id)
-    } else {
-        None
-    };
+    }
     if operation == RemoteOperation::Push {
         let local_asset_count = assets.len();
         let asset_label = if local_asset_count == 1 {
@@ -2142,29 +2378,73 @@ fn transfer_assets(
             before_transfer()?;
         }
     }
+
+    #[cfg(any(
+        all(feature = "remote-native", not(target_os = "emscripten")),
+        all(feature = "browser-cloud", any(target_os = "emscripten", test))
+    ))]
+    let asset_transfer_request = if let Some(authorization) = push_authorization {
+        authorization.provider.asset_transfer_request(
+            operation,
+            target.branch,
+            target.range.from_commit,
+            Some(&commit_hash),
+            Some(authorization.transfer_id),
+            &upload_plan.sizes,
+        )
+    } else {
+        AssetTransferRequest {
+            operation,
+            branch: target.branch,
+            from_commit: target.range.from_commit,
+            to_commit: Some(&commit_hash),
+            transfer_id: None,
+            upload_sizes: None,
+            max_part_size_bytes: None,
+        }
+    };
+
+    #[cfg(not(any(
+        all(feature = "remote-native", not(target_os = "emscripten")),
+        all(feature = "browser-cloud", any(target_os = "emscripten", test))
+    )))]
+    let asset_transfer_request = if let Some(authorization) = push_authorization {
+        let is_s3 = authorization.provider == DirectStorageProvider::S3;
+        AssetTransferRequest {
+            operation,
+            branch: target.branch,
+            from_commit: target.range.from_commit,
+            to_commit: Some(&commit_hash),
+            transfer_id: is_s3.then_some(authorization.transfer_id),
+            upload_sizes: is_s3.then_some(&upload_sizes),
+            max_part_size_bytes: is_s3.then_some(MAX_MULTIPART_PART_SIZE_BYTES),
+        }
+    } else {
+        AssetTransferRequest {
+            operation,
+            branch: target.branch,
+            from_commit: target.range.from_commit,
+            to_commit: Some(&commit_hash),
+            transfer_id: None,
+            upload_sizes: None,
+            max_part_size_bytes: None,
+        }
+    };
     let response = {
         let _heartbeat = progress.heartbeat("requesting GenHub asset transfer URLs");
-        acquire_asset_transfers(
-            &repository,
-            &AssetTransferRequest {
-                operation,
-                branch: target.branch,
-                from_commit: target.range.from_commit,
-                to_commit: Some(&commit_hash),
-                transfer_id: push_transfer_id,
-                upload_sizes: push_transfer_id.map(|_| &upload_sizes),
-                max_part_size_bytes: push_transfer_id.map(|_| MAX_MULTIPART_PART_SIZE_BYTES),
-            },
-            login_origin,
-        )?
+        acquire_asset_transfers(&repository, &asset_transfer_request, login_origin)?
     };
     let client = Client::new();
     let unexpected_transfer = response.assets.iter().find(|transfer| {
         !range_assets.contains_key(&transfer.id) && !excluded_assets.contains_key(&transfer.id)
     });
     if let Some(transfer) = unexpected_transfer {
-        if operation == RemoteOperation::Push {
-            abort_multipart_transfers_best_effort(&repository, &response.assets);
+        if let Some(authorization) = push_authorization {
+            abort_multipart_transfers_best_effort(
+                authorization.provider,
+                &repository,
+                &response.assets,
+            );
         }
         return Err(format!(
             "GenHub returned an asset transfer not present on branch '{}': {}",
@@ -2173,6 +2453,9 @@ fn transfer_assets(
         .into());
     }
     if operation == RemoteOperation::Push {
+        let provider = push_authorization
+            .ok_or("push asset transfer has no active lease authorization")?
+            .provider;
         let upload_total = response
             .assets
             .iter()
@@ -2199,31 +2482,64 @@ fn transfer_assets(
                     progress.heartbeat("refreshing the push lease before asset upload");
                 if let Err(error) = before_transfer() {
                     abort_multipart_uploads_best_effort(
+                        provider,
                         &repository,
                         &upload_results.multipart_uploads,
                     );
                     return Err(error);
                 }
             }
-            let Some(source_path) = upload_sources.remove(&asset.id) else {
-                abort_multipart_uploads_best_effort(&repository, &upload_results.multipart_uploads);
-                return Err("asset upload source path disappeared".into());
+
+            #[cfg(any(
+                all(feature = "remote-native", not(target_os = "emscripten")),
+                all(feature = "browser-cloud", any(target_os = "emscripten", test))
+            ))]
+            let source_path = match provider.take_upload_source(workspace, &asset, &mut upload_plan)
+            {
+                Ok(source_path) => source_path,
+                Err(error) => {
+                    abort_multipart_uploads_best_effort(
+                        provider,
+                        &repository,
+                        &upload_results.multipart_uploads,
+                    );
+                    return Err(error);
+                }
             };
-            let upload_result = match upload_asset(
-                &client,
+
+            #[cfg(not(any(
+                all(feature = "remote-native", not(target_os = "emscripten")),
+                all(feature = "browser-cloud", any(target_os = "emscripten", test))
+            )))]
+            let source_path = match upload_sources.remove(&asset.id) {
+                Some(source_path) => source_path,
+                None => {
+                    abort_multipart_uploads_best_effort(
+                        provider,
+                        &repository,
+                        &upload_results.multipart_uploads,
+                    );
+                    return Err("asset upload source path disappeared".into());
+                }
+            };
+
+            let upload_result = upload_asset(
                 &asset,
                 AssetUploadJob {
                     transfer: &transfer,
                     repository: &repository,
                     source_path,
+                    provider,
                 },
                 upload_index,
                 upload_total,
                 progress,
-            ) {
+            );
+            let upload_result = match upload_result {
                 Ok(result) => result,
                 Err(error) => {
                     abort_multipart_uploads_best_effort(
+                        provider,
                         &repository,
                         &upload_results.multipart_uploads,
                     );
@@ -2236,7 +2552,11 @@ fn transfer_assets(
             }
         }
         if !assets.is_empty() {
-            abort_multipart_uploads_best_effort(&repository, &upload_results.multipart_uploads);
+            abort_multipart_uploads_best_effort(
+                provider,
+                &repository,
+                &upload_results.multipart_uploads,
+            );
             return Err(format!(
                 "GenHub omitted {} local asset transfer(s) for branch '{}'",
                 assets.len(),
@@ -2301,7 +2621,8 @@ fn transfer_assets(
     Ok(AssetUploadResults::default())
 }
 
-fn abort_multipart_uploads_best_effort(
+#[cfg(not(all(feature = "remote-native", not(target_os = "emscripten"))))]
+fn abort_multipart_uploads_via_api_best_effort(
     repository: &RepositoryRemote,
     uploads: &[MultipartAssetUploadReceipt],
 ) {
@@ -2317,7 +2638,8 @@ fn abort_multipart_uploads_best_effort(
     }
 }
 
-fn abort_multipart_transfers_best_effort(
+#[cfg(not(all(feature = "remote-native", not(target_os = "emscripten"))))]
+fn abort_multipart_transfers_via_api_best_effort(
     repository: &RepositoryRemote,
     transfers: &[AssetTransfer],
 ) {
@@ -2338,7 +2660,8 @@ fn abort_multipart_transfers_best_effort(
     }
 }
 
-fn abort_multipart_transfer_best_effort(
+#[cfg(not(all(feature = "remote-native", not(target_os = "emscripten"))))]
+fn abort_multipart_transfer_via_api_best_effort(
     repository: &RepositoryRemote,
     id: HashId,
     upload_token: &str,
@@ -2348,6 +2671,68 @@ fn abort_multipart_transfer_best_effort(
         upload_token: upload_token.to_string(),
     }];
     let _ = abort_asset_multipart_uploads(repository, &uploads, login_origin);
+}
+
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
+fn abort_multipart_uploads_best_effort(
+    provider: DirectStorageProvider,
+    repository: &RepositoryRemote,
+    uploads: &[MultipartAssetUploadReceipt],
+) {
+    provider.abort_uploads(repository, uploads);
+}
+
+#[cfg(not(all(feature = "remote-native", not(target_os = "emscripten"))))]
+fn abort_multipart_uploads_best_effort(
+    provider: DirectStorageProvider,
+    repository: &RepositoryRemote,
+    uploads: &[MultipartAssetUploadReceipt],
+) {
+    if provider == DirectStorageProvider::S3 {
+        abort_multipart_uploads_via_api_best_effort(repository, uploads);
+    }
+}
+
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
+fn abort_multipart_transfers_best_effort(
+    provider: DirectStorageProvider,
+    repository: &RepositoryRemote,
+    transfers: &[AssetTransfer],
+) {
+    provider.abort_transfers(repository, transfers);
+}
+
+#[cfg(not(all(feature = "remote-native", not(target_os = "emscripten"))))]
+fn abort_multipart_transfers_best_effort(
+    provider: DirectStorageProvider,
+    repository: &RepositoryRemote,
+    transfers: &[AssetTransfer],
+) {
+    if provider == DirectStorageProvider::S3 {
+        abort_multipart_transfers_via_api_best_effort(repository, transfers);
+    }
+}
+
+#[cfg(not(all(feature = "remote-native", not(target_os = "emscripten"))))]
+fn abort_multipart_transfer_best_effort(
+    provider: DirectStorageProvider,
+    repository: &RepositoryRemote,
+    id: HashId,
+    upload_token: &str,
+) {
+    if provider == DirectStorageProvider::S3 {
+        abort_multipart_transfer_via_api_best_effort(repository, id, upload_token);
+    }
+}
+
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
+fn abort_multipart_transfer_best_effort(
+    provider: DirectStorageProvider,
+    repository: &RepositoryRemote,
+    id: HashId,
+    upload_token: &str,
+) {
+    provider.abort_transfer(repository, id, upload_token);
 }
 
 pub fn clone_into_workspace(
@@ -2540,7 +2925,7 @@ pub fn clone_into_workspace(
                     materialize: true,
                 },
             },
-            transfer_id: None,
+            push_authorization: None,
             progress: &progress,
         },
         |commit_hash| {
@@ -2684,7 +3069,7 @@ fn run_push_graph_transfer(
         all(feature = "browser-cloud", target_os = "emscripten")
     ))]
     {
-        run_direct_gcs_graph_transfer(request)
+        run_direct_push_graph_transfer(request)
     }
     #[cfg(not(any(
         all(feature = "remote-native", not(target_os = "emscripten")),
@@ -3122,12 +3507,25 @@ pub fn execute_push(
     } else {
         previous_hash
     };
-    let push_transfer_id = push_context
+    #[cfg(any(
+        all(feature = "remote-native", not(target_os = "emscripten")),
+        all(feature = "browser-cloud", target_os = "emscripten")
+    ))]
+    let push_authorization = push_context
         .as_ref()
-        .map(|(_, renewal, _)| renewal.push_lease())
+        .map(|(_, renewal, _)| {
+            renewal.push_lease().map(|lease| PushAssetAuthorization {
+                provider: renewal.provider(),
+                transfer_id: lease.transfer_id,
+            })
+        })
         .transpose()
-        .map_err(|error| RemotePushError::GraphTransfer(Box::new(error)))?
-        .map(|lease| lease.transfer_id);
+        .map_err(|error| RemotePushError::GraphTransfer(Box::new(error)))?;
+    #[cfg(not(any(
+        all(feature = "remote-native", not(target_os = "emscripten")),
+        all(feature = "browser-cloud", target_os = "emscripten")
+    )))]
+    let push_authorization = None;
     let upload_receipts_result = {
         let mut refresh_push_lease = || {
             if let Some((operation, renewal, destination_hash)) = push_context.as_mut() {
@@ -3151,7 +3549,7 @@ pub fn execute_push(
                         materialize: true,
                     },
                 },
-                transfer_id: push_transfer_id,
+                push_authorization,
                 progress: &progress,
             },
             |_| Ok(()),
@@ -3170,7 +3568,11 @@ pub fn execute_push(
             persist_refreshed_push_lease(operation, &config, destination_hash, renewal)
         {
             let repository = RepositoryRemote::parse(&remote.url)?;
-            abort_multipart_uploads_best_effort(&repository, &upload_results.multipart_uploads);
+            abort_multipart_uploads_best_effort(
+                renewal.provider(),
+                &repository,
+                &upload_results.multipart_uploads,
+            );
             return Err(remote_push_asset_error(
                 Some(operation),
                 &config,
@@ -3199,7 +3601,11 @@ pub fn execute_push(
             )
         };
         if let Err(error) = verification_result {
-            abort_multipart_uploads_best_effort(&repository, &upload_results.multipart_uploads);
+            abort_multipart_uploads_best_effort(
+                renewal.provider(),
+                &repository,
+                &upload_results.multipart_uploads,
+            );
             progress.println(&format!(
                 "GenHub did not confirm asset verification after {}; per-asset request progress above reflects bytes consumed.",
                 format_elapsed(verification_started.elapsed()),
@@ -3325,7 +3731,7 @@ pub fn execute_pull_with_assets(
                         materialize: true,
                     },
                 },
-                transfer_id: None,
+                push_authorization: None,
                 progress: &progress,
             },
             |commit_hash| {
@@ -3398,7 +3804,7 @@ pub fn execute_fetch_with_assets(
                         materialize: false,
                     },
                 },
-                transfer_id: None,
+                push_authorization: None,
                 progress: &progress,
             },
             |_| Ok(()),
@@ -3440,7 +3846,7 @@ pub fn clone_destination_path(
     Ok(parent.base_dir().join(clone_destination_name(remote_url)?))
 }
 
-#[cfg(all(test, not(target_os = "emscripten")))]
+#[cfg(all(test, feature = "remote-native", not(target_os = "emscripten")))]
 mod tests {
     mod fake_gcs {
         include!(concat!(
@@ -3512,12 +3918,12 @@ mod tests {
 
     use super::{
         AssetDownloadBatch, AssetTransfer, AssetTransferRange, AssetTransferRun,
-        AssetTransferTarget, AssetUploadJob, DownloadAssetOutcome, RemoteOperation,
-        RepositoryRemote, asset_upload_source_path, canonical_remote_url, clone_destination_name,
-        clone_into_workspace, download_to_staged_path_with_progress, ensure_graph_remote,
-        execute_fetch_with_assets, execute_pull, execute_pull_with_assets, execute_push,
-        file_graph_url, get_remaining_assets_to_transfer, resolve_remote, run_graph_transfer,
-        temporary_path, transfer_assets, upload_asset,
+        AssetTransferTarget, AssetUploadJob, DirectStorageProvider, DownloadAssetOutcome,
+        RemoteOperation, RepositoryRemote, asset_upload_source_path, canonical_remote_url,
+        clone_destination_name, clone_into_workspace, download_to_staged_path_with_progress,
+        ensure_graph_remote, execute_fetch_with_assets, execute_pull, execute_pull_with_assets,
+        execute_push, file_graph_url, get_remaining_assets_to_transfer, resolve_remote,
+        run_graph_transfer, temporary_path, transfer_assets, upload_asset,
     };
     #[cfg(feature = "remote-native")]
     use crate::commands::remote::client::{CapabilityResponse, DirectPushCapability};
@@ -5867,7 +6273,7 @@ mod tests {
                         materialize: true,
                     },
                 },
-                transfer_id: None,
+                push_authorization: None,
                 progress: &crate::commands::remote::progress::TransferProgress::stderr(),
             },
             |_| Ok(()),
@@ -5941,7 +6347,7 @@ mod tests {
                         materialize: true,
                     },
                 },
-                transfer_id: None,
+                push_authorization: None,
                 progress: &crate::commands::remote::progress::TransferProgress::stderr(),
             },
             |_| Ok(()),
@@ -6279,12 +6685,12 @@ mod tests {
         let source_path = asset_upload_source_path(&source_workspace, &asset)
             .expect("should resolve source symlink asset bytes");
         upload_asset(
-            &client,
             &asset,
             AssetUploadJob {
                 transfer: &transfer,
                 repository: &repository,
                 source_path,
+                provider: DirectStorageProvider::Gcs,
             },
             1,
             1,
@@ -7255,8 +7661,12 @@ mod tests {
             BrowserAssetSource::new(
                 crate::commands::remote::client::RepositoryRemote::parse(remote_url)
                     .expect("should parse repository URL"),
-                "bucket".to_string(),
-                "https://storage.googleapis.com",
+                gen_core::AssetStorageScope {
+                    provider: gen_core::AssetStorageProvider::Gcs,
+                    bucket: "bucket".to_string(),
+                    origin: "https://storage.googleapis.com".to_string(),
+                    bucket_in_path: true,
+                },
                 "main",
                 second_parent,
             )
@@ -7399,8 +7809,12 @@ mod tests {
             BrowserAssetSource::new(
                 crate::commands::remote::client::RepositoryRemote::parse(&remote_url)
                     .expect("should parse repository URL"),
-                "bucket".to_string(),
-                "https://storage.googleapis.com",
+                gen_core::AssetStorageScope {
+                    provider: gen_core::AssetStorageProvider::Gcs,
+                    bucket: "bucket".to_string(),
+                    origin: "https://storage.googleapis.com".to_string(),
+                    bucket_in_path: true,
+                },
                 "main",
                 base_hash,
             )
@@ -9182,9 +9596,10 @@ mod tests {
 
         use super::{
             super::{
-                CapabilityTransportIdentity, RemoteOperation, asset_upload_precondition,
-                clone_into_workspace, ensure_graph_remote, fetch, run_graph_transfer,
-                validate_capability_transport_identity, validate_multipart_asset_plan,
+                CapabilityTransportIdentity, DirectStorageProvider, RemoteOperation,
+                asset_upload_precondition, clone_into_workspace, ensure_graph_remote, fetch,
+                run_graph_transfer, validate_capability_transport_identity,
+                validate_multipart_asset_plan,
             },
             ENVIRONMENT_LOCK, EnvironmentGuard, TEST_TRANSFER_ID, read_mock_http_request,
             serve_capability_replies,
@@ -9532,29 +9947,31 @@ mod tests {
         fn test_asset_upload_accepts_only_the_signed_create_only_header() {
             assert_eq!(
                 asset_upload_precondition(
-                    "https://storage.googleapis.com/bucket/object?X-Goog-Algorithm=GOOG4-RSA-SHA256",
+                    DirectStorageProvider::Gcs,
                     &std::collections::BTreeMap::new(),
                 )
-                    .expect("should preserve the legacy GCS create-only condition"),
+                .expect("should preserve the legacy GCS create-only condition"),
                 ("x-goog-if-generation-match", "0"),
             );
-            assert!(asset_upload_precondition(
-                "https://account.r2.cloudflarestorage.com/bucket/object?X-Amz-Algorithm=AWS4-HMAC-SHA256",
-                &std::collections::BTreeMap::new(),
-            )
-            .is_err());
+            assert!(
+                asset_upload_precondition(
+                    DirectStorageProvider::S3,
+                    &std::collections::BTreeMap::new(),
+                )
+                .is_err()
+            );
 
             let mut r2_headers = std::collections::BTreeMap::new();
             r2_headers.insert("if-none-match".to_string(), "*".to_string());
             assert_eq!(
-                asset_upload_precondition("https://r2.example/asset", &r2_headers)
+                asset_upload_precondition(DirectStorageProvider::S3, &r2_headers)
                     .expect("should accept the signed R2 create-only header"),
                 ("if-none-match", "*"),
             );
 
             r2_headers.insert("authorization".to_string(), "unexpected".to_string());
             assert!(
-                asset_upload_precondition("https://r2.example/asset", &r2_headers)
+                asset_upload_precondition(DirectStorageProvider::S3, &r2_headers)
                     .expect_err("should reject untrusted headers from the capability response")
                     .to_string()
                     .contains("create-only If-None-Match")

@@ -141,16 +141,25 @@ def _url_origin(parts: Any) -> str:
     return f"{scheme}://{host}"
 
 
-def _storage_scope_values(storage_scope: Any) -> tuple[str, str] | None:
+def _storage_scope_values(
+    storage_scope: Any,
+) -> tuple[str, str, str | None, bool] | None:
     if storage_scope is None:
         return None
-    if (
-        not isinstance(storage_scope, (tuple, list))
-        or len(storage_scope) != 2
-        or not all(isinstance(value, str) and value for value in storage_scope)
-    ):
+    if not isinstance(storage_scope, (tuple, list)):
         raise ValueError
-    bucket, endpoint = storage_scope
+    if len(storage_scope) == 2:
+        bucket, endpoint = storage_scope
+        provider = None
+        bucket_in_path = True
+    elif len(storage_scope) == 4:
+        bucket, endpoint, provider, bucket_in_path = storage_scope
+        if provider not in {"gcs", "s3"} or type(bucket_in_path) is not bool:
+            raise ValueError
+    else:
+        raise ValueError
+    if not all(isinstance(value, str) and value for value in (bucket, endpoint)):
+        raise ValueError
     parts = urlsplit(endpoint)
     if (
         parts.username is not None
@@ -163,11 +172,16 @@ def _storage_scope_values(storage_scope: Any) -> tuple[str, str] | None:
     origin = _url_origin(parts)
     if parts.scheme.lower() == "http" and not _is_loopback_http_url(endpoint):
         raise ValueError
-    return bucket, origin
+    return bucket, origin, provider, bucket_in_path
 
 
 def _asset_path_is_scoped(
-    path: str, *, bucket: str | None, namespace: str, slug: str
+    path: str,
+    *,
+    bucket: str | None,
+    bucket_in_path: bool,
+    namespace: str,
+    slug: str,
 ) -> bool:
     components = [unquote(component) for component in path.split("/")]
     if components and components[0] == "":
@@ -179,10 +193,12 @@ def _asset_path_is_scoped(
         return False
     expected = ["repos", namespace, slug, ".gen", "assets"]
     if bucket is not None:
+        if bucket_in_path:
+            expected.insert(0, bucket)
         return (
-            len(components) == 7
-            and components[:6] == [bucket, *expected]
-            and bool(components[6])
+            len(components) == len(expected) + 1
+            and components[:-1] == expected
+            and bool(components[-1])
         )
     return any(
         components[index : index + len(expected)] == expected
@@ -231,9 +247,9 @@ def signed_url_expiration(
     url: Any,
     repository_url: str,
     logical_path: str,
-    storage_scope: tuple[str, str] | None = None,
+    storage_scope: tuple[str, str] | tuple[str, str, str, bool] | None = None,
 ) -> datetime:
-    """Accept scoped GCS or SigV4 URLs, including exact local R2 development endpoints."""
+    """Accept provider-matched signed URLs within the graph's exact storage scope."""
     if not isinstance(url, str):
         raise BrowserFileError("Repository file does not have a signed storage URL")
     try:
@@ -244,6 +260,8 @@ def signed_url_expiration(
             raise ValueError
 
         expected_origin = None
+        provider = None
+        bucket_in_path = True
         if scope is None:
             host = (parts.hostname or "").lower()
             google_storage = (
@@ -258,7 +276,7 @@ def signed_url_expiration(
                 raise ValueError
             bucket = None
         else:
-            bucket, expected_origin = scope
+            bucket, expected_origin, provider, bucket_in_path = scope
             actual_origin = _url_origin(parts)
             if actual_origin != expected_origin:
                 raise ValueError
@@ -268,12 +286,14 @@ def signed_url_expiration(
                 not local_repository or not _is_loopback_http_url(url)
             ):
                 raise ValueError
-            if urlsplit(storage_scope[1]).scheme.lower() != parts.scheme.lower():
-                raise ValueError
 
         namespace, slug = _repository_identity(repository_url)
         if not _asset_path_is_scoped(
-            parts.path, bucket=bucket, namespace=namespace, slug=slug
+            parts.path,
+            bucket=bucket,
+            bucket_in_path=bucket_in_path,
+            namespace=namespace,
+            slug=slug,
         ):
             raise ValueError
 
@@ -281,16 +301,17 @@ def signed_url_expiration(
             key.casefold(): values
             for key, values in parse_qs(parts.query, keep_blank_values=True).items()
         }
-        if any(key.startswith("x-amz-") for key in query):
-            if any(key.startswith("x-goog-") for key in query):
-                raise ValueError
+        has_s3_signature = any(key.startswith("x-amz-") for key in query)
+        has_gcs_signature = any(key.startswith("x-goog-") for key in query)
+        if has_s3_signature and has_gcs_signature:
+            raise ValueError
+        if provider == "s3" and (has_gcs_signature or not has_s3_signature):
+            raise ValueError
+        if provider == "gcs" and (has_s3_signature or not has_gcs_signature):
+            raise ValueError
+        if has_s3_signature:
             expires_at = _sigv4_expiration(query)
         else:
-            if (
-                scope is not None
-                and expected_origin != "https://storage.googleapis.com"
-            ):
-                raise ValueError
             signature = query.get("x-goog-signature", [""])[0]
             signed_date = query.get("x-goog-date", [""])[0]
             expires_in = int(query.get("x-goog-expires", ["0"])[0])

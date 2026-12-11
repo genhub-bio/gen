@@ -1,9 +1,12 @@
 //! S3/R2-specific session and asset transfer behavior.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     error::Error,
     fs,
+};
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
+use std::{
     io::{self, Read as _, Seek as _},
     path::Path,
     time::Instant,
@@ -11,16 +14,22 @@ use std::{
 
 use gen_core::{HashId, config::Workspace};
 use gen_models::assets::AssetRef;
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 use reqwest::blocking::{Body, Client};
 use rusqlite::blockcachevfs::{BlockCacheSessionOptions, CloudConnectionUri, S3Credentials};
 use url::{Host, Url};
 
-use super::{AssetUploadJob, capability::PushCapabilityRenewal, direct_push::AssetUploadPlan};
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
+use super::AssetUploadJob;
+use super::{capability::PushCapabilityRenewal, direct_push::AssetUploadPlan};
+use crate::commands::remote::client::{
+    AssetTransfer, AssetTransferRequest, DirectPushCapability, RemoteOperation,
+};
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 use crate::commands::remote::{
     client::{
-        AssetTransfer, AssetTransferRequest, DirectPushCapability, MultipartAssetAbortUpload,
-        MultipartAssetPartGrantRequest, MultipartAssetPartReceipt, MultipartAssetUploadReceipt,
-        RemoteOperation, RepositoryRemote, abort_asset_multipart_uploads,
+        MultipartAssetAbortUpload, MultipartAssetPartGrantRequest, MultipartAssetPartReceipt,
+        MultipartAssetUploadReceipt, RepositoryRemote, abort_asset_multipart_uploads,
         acquire_asset_multipart_part_grants,
     },
     login_origin,
@@ -149,39 +158,39 @@ pub(super) fn asset_transfer_request<'request>(
         to_commit,
         transfer_id: is_push.then_some(transfer_id).flatten(),
         upload_sizes: is_push.then_some(upload_sizes),
-        max_part_size_bytes: is_push.then_some(MAX_MULTIPART_PART_SIZE_BYTES),
+        max_part_size_bytes: is_push.then_some(super::MAX_MULTIPART_PART_SIZE_BYTES),
     }
 }
 
 pub(super) fn upload_mode<'transfer>(
     transfer: &'transfer AssetTransfer,
     length: u64,
-) -> Result<super::direct_push::AssetUploadMode<'transfer>, Box<dyn Error>> {
+) -> Result<super::AssetUploadMode<'transfer>, Box<dyn Error>> {
     if transfer.already_present {
         if transfer.multipart.is_some() {
             return Err("asset transfer marks an object present and multipart at once".into());
         }
-        return Ok(super::direct_push::AssetUploadMode::AlreadyPresent);
+        return Ok(super::AssetUploadMode::AlreadyPresent);
     }
     if let Some(multipart) = transfer.multipart.as_ref() {
         if !transfer.url.is_empty() || !transfer.upload_headers.is_empty() {
             return Err("multipart asset transfer contains single-PUT fields".into());
         }
         validate_multipart_asset_plan(multipart, length)?;
-        return Ok(super::direct_push::AssetUploadMode::Multipart(multipart));
+        return Ok(super::AssetUploadMode::Multipart(multipart));
     }
     if transfer.url.is_empty() {
         return Err("asset transfer did not include an upload capability".into());
     }
     let (condition_header, condition_value) = upload_precondition(&transfer.upload_headers)?;
-    Ok(super::direct_push::AssetUploadMode::SinglePut {
+    Ok(super::AssetUploadMode::SinglePut {
         condition_header,
         condition_value,
     })
 }
 
 pub(super) fn upload_precondition(
-    upload_headers: &std::collections::BTreeMap<String, String>,
+    upload_headers: &BTreeMap<String, String>,
 ) -> Result<(&'static str, &'static str), Box<dyn Error>> {
     if upload_headers.len() == 1
         && upload_headers
@@ -198,10 +207,13 @@ pub(super) fn upload_precondition(
 
 const S3_MINIMUM_MULTIPART_PART_SIZE_BYTES: u64 = 5 * 1024 * 1024;
 const S3_MAXIMUM_MULTIPART_PARTS: u32 = 10_000;
-pub(super) const MAX_MULTIPART_PART_SIZE_BYTES: u64 = 1024 * 1024 * 1024;
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 const MULTIPART_PART_GRANT_BATCH_SIZE: usize = 16;
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 const MULTIPART_ABORT_BATCH_SIZE: usize = 100;
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 const MULTIPART_PART_URL_REFRESH_MARGIN_SECONDS: u64 = 10 * 60;
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 const MULTIPART_LEASE_REFRESH_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(5 * 60);
 
@@ -210,7 +222,7 @@ pub(super) fn validate_multipart_asset_plan(
     length: u64,
 ) -> Result<(), Box<dyn Error>> {
     if multipart.part_size_bytes < S3_MINIMUM_MULTIPART_PART_SIZE_BYTES
-        || multipart.part_size_bytes > MAX_MULTIPART_PART_SIZE_BYTES
+        || multipart.part_size_bytes > super::MAX_MULTIPART_PART_SIZE_BYTES
         || multipart.part_count == 0
         || multipart.part_count > S3_MAXIMUM_MULTIPART_PARTS
         || length == 0
@@ -221,6 +233,7 @@ pub(super) fn validate_multipart_asset_plan(
     super::validate_asset_upload_url(&multipart.parts_url)
 }
 
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 pub(super) fn upload_asset_multipart(
     client: &Client,
     asset: &AssetRef,
@@ -312,6 +325,7 @@ pub(super) fn upload_asset_multipart(
     })
 }
 
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 fn validate_multipart_part_grants(
     requested: &[u32],
     grants: Vec<crate::commands::remote::client::MultipartAssetPartGrant>,
@@ -331,11 +345,13 @@ fn validate_multipart_part_grants(
     Ok(by_number)
 }
 
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 struct MultipartLeaseKeepalive {
     stop: std::sync::mpsc::SyncSender<()>,
     worker: std::thread::JoinHandle<Result<(), &'static str>>,
 }
 
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 impl MultipartLeaseKeepalive {
     fn start(
         repository: &RepositoryRemote,
@@ -384,6 +400,7 @@ impl MultipartLeaseKeepalive {
     }
 }
 
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 struct UploadPartBodyReader<R> {
     reader: R,
     progress: AssetUploadProgressReporter,
@@ -391,6 +408,7 @@ struct UploadPartBodyReader<R> {
     bytes_read: u64,
 }
 
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 impl<R> UploadPartBodyReader<R> {
     fn new(reader: R, progress: AssetUploadProgressReporter, offset: u64) -> Self {
         Self {
@@ -402,6 +420,7 @@ impl<R> UploadPartBodyReader<R> {
     }
 }
 
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 impl<R: io::Read> io::Read for UploadPartBodyReader<R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let length = self.reader.read(buffer)?;
@@ -413,6 +432,7 @@ impl<R: io::Read> io::Read for UploadPartBodyReader<R> {
     }
 }
 
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 fn upload_multipart_part(
     client: &Client,
     asset: &AssetRef,
@@ -452,6 +472,7 @@ fn upload_multipart_part(
         .ok_or_else(|| "private storage did not return a multipart part ETag".into())
 }
 
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 pub(super) fn abort_multipart_uploads_best_effort(
     repository: &RepositoryRemote,
     uploads: &[MultipartAssetUploadReceipt],
@@ -468,6 +489,7 @@ pub(super) fn abort_multipart_uploads_best_effort(
     }
 }
 
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 pub(super) fn abort_multipart_transfers_best_effort(
     repository: &RepositoryRemote,
     transfers: &[AssetTransfer],
@@ -489,6 +511,7 @@ pub(super) fn abort_multipart_transfers_best_effort(
     }
 }
 
+#[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
 pub(super) fn abort_multipart_transfer_best_effort(
     repository: &RepositoryRemote,
     id: HashId,

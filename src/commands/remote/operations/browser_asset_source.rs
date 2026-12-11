@@ -11,7 +11,10 @@ use std::{
 };
 
 use chrono::{NaiveDateTime, Utc};
-use gen_core::{AssetReadRequest, AssetReadSeek, DoltHashId, HashId, config::AssetReaderSource};
+use gen_core::{
+    AssetReadRequest, AssetReadSeek, AssetStorageProvider, AssetStorageScope, DoltHashId, HashId,
+    config::AssetReaderSource,
+};
 use gen_models::assets::{AssetUri, LocalAssetUri};
 use url::Url;
 
@@ -36,8 +39,7 @@ struct SourceState {
 
 struct BrowserAssetSourceInner {
     repository: RepositoryRemote,
-    bucket: String,
-    storage_origin: String,
+    storage_scope: AssetStorageScope,
     namespace: String,
     slug: String,
     state: Mutex<SourceState>,
@@ -61,13 +63,12 @@ impl BrowserAssetSource {
     /// invalid.
     pub(super) fn new(
         repository: RepositoryRemote,
-        bucket: String,
-        storage_origin: &str,
+        storage_scope: AssetStorageScope,
         branch: &str,
         snapshot_hash: DoltHashId,
     ) -> io::Result<Self> {
         validate_branch(branch)?;
-        let storage_origin = canonical_storage_origin(storage_origin)?;
+        let storage_scope = validate_storage_scope(storage_scope)?;
         let repository_url = Url::parse(repository.canonical_url())
             .map_err(|_| invalid_source("invalid repository identity"))?;
         let segments = repository_url
@@ -81,8 +82,7 @@ impl BrowserAssetSource {
         Ok(Self {
             inner: Arc::new(BrowserAssetSourceInner {
                 repository,
-                bucket,
-                storage_origin,
+                storage_scope,
                 namespace: (*namespace).to_string(),
                 slug: (*slug).to_string(),
                 state: Mutex::new(SourceState {
@@ -100,48 +100,73 @@ impl BrowserAssetSource {
     }
 }
 
-/// Extracts the bucket and exact object-storage origin from a validated CAB URI.
+/// Extracts the provider and exact asset URL scope from a validated CAB URI.
 ///
-/// GCS keeps its default Google endpoint. S3 requires an explicit endpoint so signed object URLs
-/// can be restricted to the same R2 or local-compatible service that owns the graph.
+/// GCS defaults to its Google endpoint. S3-compatible custom endpoints use path-style URLs. AWS
+/// uses virtual-hosted URLs for ordinary bucket names and path-style URLs for dotted names.
 ///
 /// # Errors
 ///
-/// Returns an error if the CAB URI is malformed, has duplicate endpoint parameters, or names an
-/// unsupported storage endpoint.
-pub(super) fn cloud_storage_scope(uri: &str) -> io::Result<(String, String)> {
-    let (scheme, rest) = uri
-        .split_once("://")
-        .ok_or_else(|| invalid_source("invalid CAB storage URI"))?;
-    let (location, query) = rest
-        .split_once('?')
-        .ok_or_else(|| invalid_source("invalid CAB storage URI"))?;
-    let (bucket, _) = location
-        .split_once('/')
-        .ok_or_else(|| invalid_source("invalid CAB storage URI"))?;
-    if !matches!(scheme, "gcs" | "s3") || bucket.is_empty() {
-        return Err(invalid_source("invalid CAB storage URI"));
+/// Returns an error if the CAB URI is malformed or names an unsupported storage endpoint.
+pub(super) fn cloud_storage_scope(uri: &str) -> io::Result<AssetStorageScope> {
+    rusqlite::blockcachevfs::CloudConnectionUri::parse(uri)
+        .map_err(|_| invalid_source("invalid CAB storage URI"))?;
+    let parsed = Url::parse(uri).map_err(|_| invalid_source("invalid CAB storage URI"))?;
+    let bucket = parsed
+        .host_str()
+        .filter(|bucket| !bucket.is_empty())
+        .ok_or_else(|| invalid_source("invalid CAB storage URI"))?
+        .to_string();
+    let mut endpoint = None;
+    let mut region = None;
+    for (key, value) in parsed.query_pairs() {
+        match key.as_ref() {
+            "endpoint" if endpoint.is_some() => {
+                return Err(invalid_source("duplicate CAB storage endpoint"));
+            }
+            "endpoint" => endpoint = Some(value.into_owned()),
+            "region" if region.is_some() => {
+                return Err(invalid_source("duplicate S3 storage region"));
+            }
+            "region" => region = Some(value.into_owned()),
+            _ => {}
+        }
     }
-    let mut endpoints = url::form_urlencoded::parse(query.as_bytes())
-        .filter(|(name, _)| name == "endpoint")
-        .map(|(_, value)| value.into_owned());
-    let endpoint = match (scheme, endpoints.next()) {
-        ("gcs", Some(endpoint)) => endpoint,
-        ("gcs", None) => "https://storage.googleapis.com".to_string(),
-        ("s3", Some(endpoint)) => endpoint,
-        ("s3", None) => return Err(invalid_source("S3 CAB storage requires an endpoint")),
-        _ => return Err(invalid_source("invalid CAB storage URI")),
-    };
-    if endpoints.next().is_some() {
-        return Err(invalid_source("duplicate CAB storage endpoint"));
+    match parsed.scheme() {
+        "gcs" => {
+            let endpoint = endpoint
+                .as_deref()
+                .unwrap_or("https://storage.googleapis.com");
+            Ok(AssetStorageScope {
+                provider: AssetStorageProvider::Gcs,
+                bucket,
+                origin: canonical_storage_origin(endpoint)?,
+                bucket_in_path: true,
+            })
+        }
+        "s3" => {
+            let region = region
+                .as_deref()
+                .filter(|region| !region.is_empty())
+                .ok_or_else(|| invalid_source("invalid S3 storage region"))?;
+            let (endpoint, bucket_in_path) = match endpoint {
+                Some(endpoint) => (endpoint, true),
+                None => (format!("https://{bucket}.s3.{region}.amazonaws.com"), false),
+            };
+            Ok(AssetStorageScope {
+                provider: AssetStorageProvider::S3,
+                bucket,
+                origin: canonical_storage_origin(&endpoint)?,
+                bucket_in_path,
+            })
+        }
+        _ => Err(invalid_source("invalid CAB storage URI")),
     }
-    let origin = canonical_storage_origin(&endpoint)?;
-    Ok((bucket.to_string(), origin))
 }
 
 impl AssetReaderSource for BrowserAssetSource {
-    fn public_storage_scope(&self) -> Option<(String, String)> {
-        Some((self.inner.bucket.clone(), self.inner.storage_origin.clone()))
+    fn public_storage_scope(&self) -> Option<AssetStorageScope> {
+        Some(self.inner.storage_scope.clone())
     }
 
     fn set_ref(&self, branch: &str, snapshot_hash: &str) -> io::Result<()> {
@@ -325,13 +350,13 @@ fn validate_signed_asset_url(
     let parsed =
         Url::parse(url).map_err(|_| invalid_source("GenHub returned an invalid asset URL"))?;
     if !matches!(parsed.scheme(), "http" | "https")
-        || parsed.origin().ascii_serialization() != inner.storage_origin
+        || parsed.origin().ascii_serialization() != inner.storage_scope.origin
         || parsed.host_str().is_none()
         || !parsed.username().is_empty()
         || parsed.password().is_some()
         || parsed.fragment().is_some()
         || parsed.query().is_none_or(str::is_empty)
-        || !valid_sigv4_query(&parsed)
+        || !valid_signed_query(&parsed, inner.storage_scope.provider)
     {
         return Err(invalid_source("GenHub returned an invalid asset URL"));
     }
@@ -339,20 +364,39 @@ fn validate_signed_asset_url(
         .path_segments()
         .ok_or_else(|| invalid_source("GenHub returned an invalid asset URL"))?
         .collect::<Vec<_>>();
-    if segments.len() != 7
-        || segments[0] != inner.bucket
-        || segments[1] != "repos"
-        || segments[2] != inner.namespace
-        || segments[3] != inner.slug
-        || segments[4] != ".gen"
-        || segments[5] != "assets"
-        || segments[6] != expected_filename
-    {
+    let (bucket_matches, object_segments) = if inner.storage_scope.bucket_in_path {
+        match segments.split_first() {
+            Some((bucket, rest)) => (*bucket == inner.storage_scope.bucket, rest),
+            None => (false, &[][..]),
+        }
+    } else {
+        (true, segments.as_slice())
+    };
+    let expected_segments = [
+        "repos",
+        inner.namespace.as_str(),
+        inner.slug.as_str(),
+        ".gen",
+        "assets",
+        expected_filename,
+    ];
+    if !bucket_matches || object_segments != expected_segments {
         return Err(invalid_source(
             "GenHub returned an asset URL outside the authorized repository",
         ));
     }
     Ok(())
+}
+
+/// Checks storage scope metadata before the scope crosses into the browser bridge.
+fn validate_storage_scope(mut scope: AssetStorageScope) -> io::Result<AssetStorageScope> {
+    if scope.bucket.is_empty()
+        || (scope.provider == AssetStorageProvider::Gcs && !scope.bucket_in_path)
+    {
+        return Err(invalid_source("invalid CAB storage scope"));
+    }
+    scope.origin = canonical_storage_origin(&scope.origin)?;
+    Ok(scope)
 }
 
 /// Canonicalizes the exact storage origin allowed by this graph capability.
@@ -423,10 +467,28 @@ fn signed_url_near_expiry(url: &str) -> bool {
 }
 
 /// Requires complete SigV4 expiry and signature parameters when an S3 URL uses them.
-fn valid_sigv4_query(url: &Url) -> bool {
-    let query = url.query_pairs().collect::<HashMap<_, _>>();
+fn valid_signed_query(url: &Url, provider: AssetStorageProvider) -> bool {
+    let query = url
+        .query_pairs()
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect::<HashMap<_, _>>();
+    let has_google_signature = query.keys().any(|key| key.starts_with("X-Goog-"));
+    let has_s3_signature = query.keys().any(|key| key.starts_with("X-Amz-"));
+    match provider {
+        AssetStorageProvider::Gcs => {
+            !has_s3_signature
+                && has_google_signature
+                && query
+                    .get("X-Goog-Signature")
+                    .is_some_and(|signature| !signature.is_empty())
+        }
+        AssetStorageProvider::S3 => !has_google_signature && valid_sigv4_query(&query),
+    }
+}
+
+fn valid_sigv4_query(query: &HashMap<String, String>) -> bool {
     if !query.keys().any(|key| key.starts_with("X-Amz-")) {
-        return true;
+        return false;
     }
     let (Some(date), Some(seconds), Some(signature)) = (
         query.get("X-Amz-Date"),
@@ -522,14 +584,17 @@ mod tests {
         thread::{self, JoinHandle},
     };
 
-    use gen_core::{AssetReadRequest, DoltHashId, HashId, Sha256Hash, config::AssetReaderSource};
+    use gen_core::{
+        AssetReadRequest, AssetStorageProvider, AssetStorageScope, DoltHashId, HashId, Sha256Hash,
+        config::AssetReaderSource,
+    };
     use gen_models::assets::AssetUri;
     use serde_json::Value;
     use url::Url;
 
     use super::{
-        BrowserAssetSource, SourceRef, resolve_asset_url, signed_url_near_expiry,
-        validate_signed_asset_url,
+        BrowserAssetSource, SourceRef, cloud_storage_scope, resolve_asset_url,
+        signed_url_near_expiry, validate_signed_asset_url,
     };
     use crate::commands::remote::client::RepositoryRemote;
 
@@ -630,8 +695,12 @@ mod tests {
     fn make_source(repository_url: &str) -> BrowserAssetSource {
         BrowserAssetSource::new(
             RepositoryRemote::parse(repository_url).expect("should parse repository URL"),
-            "cab-bucket".to_string(),
-            "https://storage.googleapis.com",
+            AssetStorageScope {
+                provider: AssetStorageProvider::Gcs,
+                bucket: "cab-bucket".to_string(),
+                origin: "https://storage.googleapis.com".to_string(),
+                bucket_in_path: true,
+            },
             "main",
             DoltHashId([1; 20]),
         )
@@ -643,8 +712,12 @@ mod tests {
         let source = BrowserAssetSource::new(
             RepositoryRemote::parse("https://genhub.example/api/repos/alice/graph")
                 .expect("should parse repository URL"),
-            "cab-bucket".to_string(),
-            "https://storage.googleapis.com",
+            AssetStorageScope {
+                provider: AssetStorageProvider::Gcs,
+                bucket: "cab-bucket".to_string(),
+                origin: "https://storage.googleapis.com".to_string(),
+                bucket_in_path: true,
+            },
             "main",
             DoltHashId([1; 20]),
         )
@@ -666,6 +739,12 @@ mod tests {
                 "accepted unsafe URL: {invalid_url}"
             );
         }
+        validate_signed_asset_url(
+            &source.inner,
+            "https://storage.googleapis.com/cab-bucket/repos/alice/graph/.gen/assets/abc.fa.bgz?X-Amz-Date=29990101T000000Z&X-Amz-Expires=900&X-Amz-Signature=wrong-provider",
+            "abc.fa.bgz",
+        )
+        .expect_err("should reject a SigV4 URL for a GCS graph scope");
     }
 
     #[test]
@@ -673,18 +752,22 @@ mod tests {
         let source = BrowserAssetSource::new(
             RepositoryRemote::parse("https://genhub.example/api/repos/alice/graph")
                 .expect("should parse repository URL"),
-            "cab-bucket".to_string(),
-            "https://account.r2.cloudflarestorage.com",
+            cloud_storage_scope(
+                "s3://cab-bucket/repos/alice/graph/.gen/graph_db/?vfs=blockcachevfs&region=auto&access_id=id&secret_access_key=secret&endpoint=https%3A%2F%2Faccount.r2.cloudflarestorage.com",
+            )
+            .expect("should parse the R2 scope"),
             "main",
             DoltHashId([1; 20]),
         )
         .expect("should create an R2 asset source");
         assert_eq!(
             source.public_storage_scope(),
-            Some((
-                "cab-bucket".to_string(),
-                "https://account.r2.cloudflarestorage.com".to_string()
-            ))
+            Some(AssetStorageScope {
+                provider: AssetStorageProvider::S3,
+                bucket: "cab-bucket".to_string(),
+                origin: "https://account.r2.cloudflarestorage.com".to_string(),
+                bucket_in_path: true,
+            })
         );
         let valid_url = "https://account.r2.cloudflarestorage.com/cab-bucket/repos/alice/graph/.gen/assets/abc.fa.bgz?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=temporary&X-Amz-Date=29990101T000000Z&X-Amz-Expires=900&X-Amz-SignedHeaders=host&X-Amz-Signature=short";
         validate_signed_asset_url(&source.inner, valid_url, "abc.fa.bgz")
@@ -695,8 +778,10 @@ mod tests {
                 "https://genhub.example/api/repos/alice%40example.com/graph%20name",
             )
             .expect("should parse percent-encoded repository identity"),
-            "cab-bucket".to_string(),
-            "https://account.r2.cloudflarestorage.com",
+            cloud_storage_scope(
+                "s3://cab-bucket/repos/alice/graph/.gen/graph_db/?vfs=blockcachevfs&region=auto&access_id=id&secret_access_key=secret&endpoint=https%3A%2F%2Faccount.r2.cloudflarestorage.com",
+            )
+            .expect("should parse the R2 scope"),
             "main",
             DoltHashId([1; 20]),
         )
@@ -728,22 +813,24 @@ mod tests {
         let source = BrowserAssetSource::new(
             RepositoryRemote::parse("https://genhub.example/api/repos/alice/graph")
                 .expect("should parse repository URL"),
-            "cab-bucket".to_string(),
-            "http://127.0.0.1:4443",
+            cloud_storage_scope(
+                "gcs://cab-bucket/.gen/graph_db/?vfs=blockcachevfs&project=test&access_token=token&endpoint=http%3A%2F%2F127.0.0.1%3A4443",
+            )
+            .expect("should parse the local GCS scope"),
             "main",
             DoltHashId([1; 20]),
         )
         .expect("should accept the explicitly configured local emulator");
         validate_signed_asset_url(
             &source.inner,
-            "http://127.0.0.1:4443/cab-bucket/repos/alice/graph/.gen/assets/abc.fa.bgz?sig=local",
+            "http://127.0.0.1:4443/cab-bucket/repos/alice/graph/.gen/assets/abc.fa.bgz?X-Goog-Date=29990101T000000Z&X-Goog-Expires=900&X-Goog-Signature=local",
             "abc.fa.bgz",
         )
         .expect("should accept a URL at the exact CAB endpoint");
         assert!(
             validate_signed_asset_url(
                 &source.inner,
-                "http://127.0.0.1:4444/cab-bucket/repos/alice/graph/.gen/assets/abc.fa.bgz?sig=local",
+                "http://127.0.0.1:4444/cab-bucket/repos/alice/graph/.gen/assets/abc.fa.bgz?X-Goog-Date=29990101T000000Z&X-Goog-Expires=900&X-Goog-Signature=local",
                 "abc.fa.bgz",
             )
             .is_err(),
@@ -753,8 +840,12 @@ mod tests {
             BrowserAssetSource::new(
                 RepositoryRemote::parse("https://genhub.example/api/repos/alice/graph")
                     .expect("should parse repository URL"),
-                "cab-bucket".to_string(),
-                "http://storage.example.test:4443",
+                AssetStorageScope {
+                    provider: AssetStorageProvider::Gcs,
+                    bucket: "cab-bucket".to_string(),
+                    origin: "http://storage.example.test:4443".to_string(),
+                    bucket_in_path: true,
+                },
                 "main",
                 DoltHashId([1; 20]),
             )
@@ -768,8 +859,12 @@ mod tests {
         let source = BrowserAssetSource::new(
             RepositoryRemote::parse("https://genhub.example/repos/alice/graph")
                 .expect("should parse repository URL"),
-            "cab-bucket".to_string(),
-            "https://storage.googleapis.com",
+            AssetStorageScope {
+                provider: AssetStorageProvider::Gcs,
+                bucket: "cab-bucket".to_string(),
+                origin: "https://storage.googleapis.com".to_string(),
+                bucket_in_path: true,
+            },
             "main",
             DoltHashId([1; 20]),
         )
@@ -834,57 +929,121 @@ mod tests {
     #[test]
     fn cloud_storage_scope_defaults_to_google_and_accepts_only_loopback_http() {
         assert_eq!(
-            super::cloud_storage_scope("gcs://bucket/.gen/graph_db/?vfs=blockcachevfs")
-                .expect("should use the production storage default"),
-            (
-                "bucket".to_string(),
-                "https://storage.googleapis.com".to_string()
+            cloud_storage_scope(
+                "gcs://bucket/.gen/graph_db/?vfs=blockcachevfs&project=test&access_token=token",
             )
+            .expect("should use the production storage default"),
+            AssetStorageScope {
+                provider: AssetStorageProvider::Gcs,
+                bucket: "bucket".to_string(),
+                origin: "https://storage.googleapis.com".to_string(),
+                bucket_in_path: true,
+            }
         );
         assert_eq!(
-            super::cloud_storage_scope(
-                "gcs://bucket/.gen/graph_db/?vfs=blockcachevfs&endpoint=http%3A%2F%2F127.0.0.1%3A4443"
+            cloud_storage_scope(
+                "gcs://bucket/.gen/graph_db/?vfs=blockcachevfs&project=test&access_token=token&endpoint=http%3A%2F%2F127.0.0.1%3A4443"
             )
             .expect("should accept the local fake GCS endpoint"),
-            ("bucket".to_string(), "http://127.0.0.1:4443".to_string())
+            AssetStorageScope {
+                provider: AssetStorageProvider::Gcs,
+                bucket: "bucket".to_string(),
+                origin: "http://127.0.0.1:4443".to_string(),
+                bucket_in_path: true,
+            }
         );
-        assert!(super::cloud_storage_scope(
-            "gcs://bucket/.gen/graph_db/?vfs=blockcachevfs&endpoint=http%3A%2F%2Fstorage.example.test%3A4443"
+        assert!(cloud_storage_scope(
+            "gcs://bucket/.gen/graph_db/?vfs=blockcachevfs&project=test&access_token=token&endpoint=http%3A%2F%2Fstorage.example.test%3A4443"
         )
         .is_err());
     }
 
     #[test]
-    fn test_cloud_storage_scope_accepts_r2_and_local_s3_endpoints() {
+    fn cloud_storage_scope_accepts_r2_and_default_aws_endpoints() {
         assert_eq!(
-            super::cloud_storage_scope(
+            cloud_storage_scope(
                 "s3://bucket/repos/alice/graph/.gen/graph_db/?vfs=blockcachevfs&region=auto&access_id=id&secret_access_key=secret&endpoint=https%3A%2F%2Faccount.r2.cloudflarestorage.com"
             )
             .expect("should accept the explicit R2 endpoint"),
-            (
-                "bucket".to_string(),
-                "https://account.r2.cloudflarestorage.com".to_string()
-            )
+            AssetStorageScope {
+                provider: AssetStorageProvider::S3,
+                bucket: "bucket".to_string(),
+                origin: "https://account.r2.cloudflarestorage.com".to_string(),
+                bucket_in_path: true,
+            }
         );
         assert_eq!(
-            super::cloud_storage_scope(
+            cloud_storage_scope(
                 "s3://bucket/repos/alice/graph/.gen/graph_db/?vfs=blockcachevfs&region=us-east-1&access_id=id&secret_access_key=secret&endpoint=http%3A%2F%2F127.0.0.1%3A14567"
             )
             .expect("should accept the loopback Floci endpoint"),
-            ("bucket".to_string(), "http://127.0.0.1:14567".to_string())
+            AssetStorageScope {
+                provider: AssetStorageProvider::S3,
+                bucket: "bucket".to_string(),
+                origin: "http://127.0.0.1:14567".to_string(),
+                bucket_in_path: true,
+            }
         );
-        assert!(super::cloud_storage_scope(
-            "s3://bucket/repos/alice/graph/.gen/graph_db/?vfs=blockcachevfs&region=auto&access_id=id&secret_access_key=secret"
-        )
-        .is_err());
-        assert!(super::cloud_storage_scope(
+        assert_eq!(
+            cloud_storage_scope(
+                "s3://bucket/repos/alice/graph/.gen/graph_db/?vfs=blockcachevfs&region=us-east-1&access_id=id&secret_access_key=secret"
+            )
+            .expect("should accept the default AWS endpoint"),
+            AssetStorageScope {
+                provider: AssetStorageProvider::S3,
+                bucket: "bucket".to_string(),
+                origin: "https://bucket.s3.us-east-1.amazonaws.com".to_string(),
+                bucket_in_path: false,
+            }
+        );
+        assert!(cloud_storage_scope(
             "s3://bucket/repos/alice/graph/.gen/graph_db/?vfs=blockcachevfs&region=auto&access_id=id&secret_access_key=secret&endpoint=https%3A%2F%2Faccount.r2.cloudflarestorage.com&endpoint=https%3A%2F%2Fother.r2.cloudflarestorage.com"
         )
         .is_err());
-        assert!(super::cloud_storage_scope(
+        assert!(cloud_storage_scope(
             "s3://bucket/repos/alice/graph/.gen/graph_db/?vfs=blockcachevfs&region=auto&access_id=id&secret_access_key=secret&endpoint=http%3A%2F%2Fstorage.example.test%3A14567"
         )
         .is_err());
+    }
+
+    #[test]
+    fn default_aws_asset_urls_use_virtual_hosted_bucket_paths() {
+        let scope = cloud_storage_scope(
+            "s3://cab-bucket/repos/alice/graph/.gen/graph_db/?vfs=blockcachevfs&region=us-west-2&access_id=id&secret_access_key=secret",
+        )
+        .expect("should parse the default AWS S3 scope");
+        let source = BrowserAssetSource::new(
+            RepositoryRemote::parse("https://genhub.example/api/repos/alice/graph")
+                .expect("should parse repository URL"),
+            scope,
+            "main",
+            DoltHashId([1; 20]),
+        )
+        .expect("should create an AWS S3 asset source");
+        let signed_url = "https://cab-bucket.s3.us-west-2.amazonaws.com/repos/alice/graph/.gen/assets/abc.fa.bgz?X-Amz-Date=29990101T000000Z&X-Amz-Expires=900&X-Amz-Signature=short";
+        validate_signed_asset_url(&source.inner, signed_url, "abc.fa.bgz")
+            .expect("should accept a virtual-hosted AWS URL without a bucket path segment");
+        assert!(validate_signed_asset_url(
+            &source.inner,
+            "https://cab-bucket.s3.us-west-2.amazonaws.com/cab-bucket/repos/alice/graph/.gen/assets/abc.fa.bgz?X-Amz-Date=29990101T000000Z&X-Amz-Expires=900&X-Amz-Signature=short",
+            "abc.fa.bgz",
+        )
+        .is_err());
+        assert!(validate_signed_asset_url(
+            &source.inner,
+            "https://cab-bucket.s3.us-west-2.amazonaws.com/repos/alice/graph/.gen/assets/abc.fa.bgz?X-Goog-Signature=wrong-provider",
+            "abc.fa.bgz",
+        )
+        .is_err());
+        let dotted_scope = cloud_storage_scope(
+            "s3://private.assets/repos/alice/graph/.gen/graph_db/?vfs=blockcachevfs&region=us-west-2&access_id=id&secret_access_key=secret",
+        )
+        .expect("should accept a dotted AWS bucket using the module's virtual-hosted style");
+        assert_eq!(
+            dotted_scope.origin,
+            "https://private.assets.s3.us-west-2.amazonaws.com"
+        );
+        assert!(!dotted_scope.bucket_in_path);
     }
 
     #[test]

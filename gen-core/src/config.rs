@@ -16,6 +16,39 @@ pub trait AssetReadSeek: Read + Seek + Send {}
 
 impl<T> AssetReadSeek for T where T: Read + Seek + Send {}
 
+/// Storage provider used by a workspace's remote asset reader.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AssetStorageProvider {
+    /// Google Cloud Storage, including compatible local endpoints.
+    Gcs,
+    /// S3-compatible storage, including Cloudflare R2.
+    S3,
+}
+
+impl AssetStorageProvider {
+    /// Returns the provider name used by the browser's private storage-scope bridge.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gcs => "gcs",
+            Self::S3 => "s3",
+        }
+    }
+}
+
+/// Credential-free identity needed to validate a signed remote asset URL.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssetStorageScope {
+    /// Cloud storage provider that signed the asset URL.
+    pub provider: AssetStorageProvider,
+    /// Bucket containing the repository assets.
+    pub bucket: String,
+    /// Exact HTTP origin allowed for the signed URL.
+    pub origin: String,
+    /// Whether the bucket appears as the first path component in signed URLs.
+    pub bucket_in_path: bool,
+}
+
 /// Identity required to open one archived repository asset from an external read source.
 pub struct AssetReadRequest<'asset> {
     /// Stable Gen asset reference identity.
@@ -31,10 +64,10 @@ pub struct AssetReadRequest<'asset> {
 /// A source is attached only to workspaces that explicitly opt into remote asset reads. The
 /// source controls which published branch snapshot its IDs and URLs may resolve against.
 pub trait AssetReaderSource: Send + Sync {
-    /// Returns the public bucket and endpoint origin used for remote asset reads, if any.
+    /// Returns the provider, bucket, origin, and URL addressing style for remote asset reads.
     ///
     /// This identifies the storage service without exposing credentials or signed URLs.
-    fn public_storage_scope(&self) -> Option<(String, String)> {
+    fn public_storage_scope(&self) -> Option<AssetStorageScope> {
         None
     }
 

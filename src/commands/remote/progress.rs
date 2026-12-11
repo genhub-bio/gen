@@ -32,7 +32,7 @@ type SharedActivity = Arc<Mutex<Instant>>;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum GraphStorageProvider {
     Gcs,
-    R2,
+    S3Compatible,
 }
 
 #[cfg(all(feature = "remote-native", not(target_os = "emscripten")))]
@@ -40,21 +40,21 @@ impl GraphStorageProvider {
     const fn name(self) -> &'static str {
         match self {
             Self::Gcs => "GCS",
-            Self::R2 => "R2",
+            Self::S3Compatible => "S3-compatible storage",
         }
     }
 
     const fn block_label(self) -> &'static str {
         match self {
             Self::Gcs => "GCS",
-            Self::R2 => "storage",
+            Self::S3Compatible => "storage",
         }
     }
 
     const fn summary_label(self) -> &'static str {
         match self {
             Self::Gcs => "GCS",
-            Self::R2 => "Storage",
+            Self::S3Compatible => "Storage",
         }
     }
 }
@@ -1843,13 +1843,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_r2_graph_progress_keeps_capitalized_storage_summary() {
+    fn test_s3_compatible_graph_progress_keeps_storage_block_summary() {
         let (output, lines) = captured_output(Duration::ZERO);
         let progress = GraphUploadProgressReporter::with_storage_provider(
             output,
             1,
             1,
-            GraphStorageProvider::R2,
+            GraphStorageProvider::S3Compatible,
         );
         progress.report(UploadProgress {
             uploaded_blocks: 1,
@@ -1861,7 +1861,7 @@ pub(crate) mod tests {
             ..UploadProgress::default()
         });
 
-        let lines = lines.lock().expect("should read R2 progress output");
+        let lines = lines.lock().expect("should read storage progress output");
         assert!(lines[0].contains("Storage blocks handled: 1 of 1 (100%)"));
         assert!(lines[0].contains("1 storage blocks uploaded (4.0 KiB)"));
     }

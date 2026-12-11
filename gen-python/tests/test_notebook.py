@@ -338,6 +338,20 @@ class SignedAssetUrlTests(unittest.TestCase):
             f"&X-Amz-Signature={'b' * 64}"
         )
 
+    def _signed_aws_virtual_hosted_url(
+        self, origin, *, repository="repository", bucket_in_path=False
+    ):
+        signed_date = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        bucket_prefix = "/private-assets" if bucket_in_path else ""
+        return (
+            f"{origin}{bucket_prefix}/repos/test/{repository}/.gen/assets/"
+            f"{'a' * 64}.none.bgz?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+            f"&X-Amz-Credential=test%2F{signed_date[:8]}%2Fus-east-1"
+            f"%2Fs3%2Faws4_request&X-Amz-Date={signed_date}"
+            "&X-Amz-Expires=900&X-Amz-SignedHeaders=host"
+            f"&X-Amz-Signature={'b' * 64}"
+        )
+
     def test_loopback_storage_urls_are_accepted_only_for_loopback_repositories(self):
         local_repository_urls = (
             "http://localhost:3000/api/repos/test/repository",
@@ -426,6 +440,61 @@ class SignedAssetUrlTests(unittest.TestCase):
                 "X-Amz-Signature=", "X-Amz-Signature=short&X-Amz-Signature="
             ),
             valid_url + "&X-Goog-Signature=legacy",
+        )
+        for storage_url in invalid_urls:
+            with self.subTest(storage_url=storage_url.split("?", 1)[0]):
+                with self.assertRaisesRegex(
+                    BrowserFileError, "safe, expiring storage URL"
+                ):
+                    signed_url_expiration(
+                        storage_url, REPOSITORY_URL, "reference.fa", scope
+                    )
+
+    def test_scoped_gcs_signed_urls_accept_a_local_custom_endpoint(self):
+        repository_url = "http://localhost:3000/api/repos/test/repository"
+        endpoint = "http://127.0.0.1:14568"
+        scope = ("genhub-test-data", endpoint, "gcs", True)
+        signed_date = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        url = (
+            f"{endpoint}/genhub-test-data/repos/test/repository/.gen/assets/"
+            f"{'a' * 64}.none.bgz?X-Goog-Date={signed_date}"
+            "&X-Goog-Expires=900&X-Goog-Signature=local-signature"
+        )
+        expires_at = signed_url_expiration(url, repository_url, "reference.fa", scope)
+        self.assertGreater(expires_at, datetime.now(timezone.utc))
+
+        invalid_urls = (
+            url.replace("127.0.0.1:14568", "127.0.0.1:14567"),
+            self._signed_r2_url(endpoint, bucket="genhub-test-data"),
+            url.replace("/repos/test/repository/", "/repos/test/other/"),
+        )
+        for storage_url in invalid_urls:
+            with self.subTest(storage_url=storage_url.split("?", 1)[0]):
+                with self.assertRaisesRegex(
+                    BrowserFileError, "safe, expiring storage URL"
+                ):
+                    signed_url_expiration(
+                        storage_url, repository_url, "reference.fa", scope
+                    )
+
+    def test_aws_virtual_hosted_scope_omits_bucket_path_segment(self):
+        origin = "https://private-assets.s3.us-east-1.amazonaws.com"
+        scope = ("private-assets", origin, "s3", False)
+        valid_url = self._signed_aws_virtual_hosted_url(origin)
+        expires_at = signed_url_expiration(
+            valid_url, REPOSITORY_URL, "reference.fa", scope
+        )
+        self.assertGreater(expires_at, datetime.now(timezone.utc))
+
+        invalid_urls = (
+            self._signed_aws_virtual_hosted_url(origin, bucket_in_path=True),
+            self._signed_aws_virtual_hosted_url(
+                "https://other.s3.us-east-1.amazonaws.com"
+            ),
+            valid_url.replace(
+                "X-Amz-Algorithm=AWS4-HMAC-SHA256",
+                "X-Goog-Signature=wrong-provider&X-Amz-Algorithm=AWS4-HMAC-SHA256",
+            ),
         )
         for storage_url in invalid_urls:
             with self.subTest(storage_url=storage_url.split("?", 1)[0]):
@@ -593,7 +662,7 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
                     f"&X-Goog-Expires=900&X-Goog-Signature={signature}"
                 )
             else:
-                bucket, endpoint = storage_scope
+                bucket, endpoint = storage_scope[:2]
                 url = (
                     f"{endpoint}/{bucket}/repos/test/repository/.gen/assets/"
                     f"{signature}.none.bgz?X-Amz-Algorithm=AWS4-HMAC-SHA256"
@@ -1111,6 +1180,8 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
         repository._browser_asset_storage_scope = (
             "genhub-test-data",
             "http://127.0.0.1:14567",
+            "s3",
+            True,
         )
         self.remote_asset_contents[path] = payload
         self.asset_sizes[path] = len(payload)

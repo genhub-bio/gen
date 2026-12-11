@@ -14,7 +14,10 @@ pub mod region;
 pub mod strand;
 pub mod traits;
 
-pub use config::{AssetReadRequest, AssetReadSeek, AssetReaderSource, Workspace};
+pub use config::{
+    AssetReadRequest, AssetReadSeek, AssetReaderSource, AssetStorageProvider, AssetStorageScope,
+    Workspace,
+};
 use errors::HashError;
 pub use generated::gen_core_capnp;
 pub use path::PathBlock;

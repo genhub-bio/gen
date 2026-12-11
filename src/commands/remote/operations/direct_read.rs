@@ -237,17 +237,11 @@ pub fn open_browser_graph(
         .map_err(|_| "reading the published graph ref failed".to_string())?;
     ensure_graph_remote(&graph, "origin", repository.canonical_url())
         .map_err(|_| "configuring the graph remote failed".to_string())?;
-    let (bucket, storage_origin) = cloud_storage_scope(cloud_uri.as_str())
+    let storage_scope = cloud_storage_scope(cloud_uri.as_str())
         .map_err(|_| "GenHub returned an invalid graph read capability".to_string())?;
     let asset_reader_source = Arc::new(
-        BrowserAssetSource::new(
-            repository.clone(),
-            bucket,
-            &storage_origin,
-            &branch,
-            published_hash,
-        )
-        .map_err(|_| "configuring the browser asset source failed".to_string())?,
+        BrowserAssetSource::new(repository.clone(), storage_scope, &branch, published_hash)
+            .map_err(|_| "configuring the browser asset source failed".to_string())?,
     );
 
     Ok(BrowserGraphOpen {
