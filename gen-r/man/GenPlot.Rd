@@ -61,7 +61,7 @@ A \code{gen_plot} environment with methods:
 \item{\code{highlight_match(match_locus, color = "yellow")}}{Highlight a search result locus on the graph. \code{color} may be a named terminal color (e.g. \code{"yellow"}, \code{"red"}, \code{"cyan"}) or a CSS hex string (e.g. \code{"#4393c3"}). Returns self invisibly.}
 \item{\code{clear_highlights()}}{Remove all highlights. Returns self invisibly.}
 \item{\code{add_track_file(path, name = NULL, sample = NULL)}}{Add a GFF3 or BED file and render annotations as inline graph highlights with floating labels. \code{sample} is the sample whose path defines the coordinate space (default \code{"reference"}).}
-\item{\code{add_track_group(group)}}{Add a DB-stored annotation group as inline graph highlights with floating labels.}
+\item{\code{add_track_group(group)}}{Add a DB-stored annotation group, or an annotation file recorded in the repository, as inline graph highlights with floating labels. Recorded files are not shown until added.}
 \item{\code{list_annotations()}}{Return a list of \code{gen_annotation} records from the database. Each record has \code{id}, \code{name}, \code{group}, \code{kind}, \code{segments}, \code{length}, and \code{locus} fields.}
 \item{\code{go_to(annotation, center = TRUE)}}{Navigate to an annotation returned by \code{list_annotations()}, centering it unless \code{center = FALSE}. Sets detail to \code{"full"}. Returns self invisibly.}
 \item{\code{clone()}}{Copy the controller and its current rendering state. Changes to the copy do not affect the original.}

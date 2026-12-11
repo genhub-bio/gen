@@ -1,8 +1,15 @@
-use r#gen::views::annotation_track::{AnnotationSpan, annotation_segments_from_graph_locus};
+use r#gen::views::{
+    annotation_track::annotation_segments_from_graph_locus, annotations::FileFeature,
+};
 use gen_annotations::projection::AnnotationSegment;
 use gen_core::HashId;
 use gen_graph::{GraphNode, GraphNodeSlice};
-use gen_models::{ForeignKeyCache, annotations::Annotation, db::DbContext, locus::GraphLocus};
+use gen_models::{
+    ForeignKeyCache,
+    annotations::{Annotation, AnnotationExtra, GffExtra},
+    db::DbContext,
+    locus::GraphLocus,
+};
 use pyo3::{exceptions::PyRuntimeError, prelude::*, types::PyAny};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use serde_json::{Map, Value, to_string as json_to_string, to_value as json_to_value};
@@ -37,11 +44,22 @@ impl PyAnnotation {
     ///
     /// Files carry no accession, so `accession_id` stays zeroed as it does for annotations built
     /// from a `Locus`; the file's display name plays the part of the annotation group.
-    pub(crate) fn from_file_span(
-        span: &AnnotationSpan,
+    pub(crate) fn from_file_feature(
+        feature: &FileFeature,
         group: &str,
         sequence_graph: &PySequenceGraph,
     ) -> Self {
+        let span = &feature.span;
+        let extra = feature
+            .feature_type
+            .as_ref()
+            .map(|feature_type| AnnotationExtra {
+                gff: Some(GffExtra {
+                    ty: feature_type.clone(),
+                    ..GffExtra::default()
+                }),
+                ..AnnotationExtra::default()
+            });
         let ann_segments = span.segments.clone();
         PyAnnotation {
             inner: Annotation {
@@ -52,7 +70,7 @@ impl PyAnnotation {
                 cached_accession: ForeignKeyCache::default(),
                 cached_interval_tree: None,
                 history_ref: None,
-                extra: None,
+                extra,
             },
             context: sequence_graph.context.clone(),
             ann_segments,

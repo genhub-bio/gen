@@ -2,8 +2,10 @@ pub mod annotation_files;
 pub mod annotation_groups;
 #[cfg(all(feature = "cli", not(target_os = "emscripten")))]
 mod annotation_loading;
+pub mod annotation_search;
 pub mod annotation_track;
 pub mod annotations;
+mod block_cache;
 #[cfg(all(feature = "cli", not(target_os = "emscripten")))]
 pub mod block_group;
 #[cfg(all(feature = "cli", not(target_os = "emscripten")))]
@@ -38,6 +40,7 @@ pub mod patch;
 pub mod path_scale;
 pub mod png_export;
 pub mod port_graph_source;
+pub mod region_match;
 #[cfg(all(feature = "cli", not(target_os = "emscripten")))]
 pub mod region_search;
 #[cfg(all(feature = "cli", not(target_os = "emscripten")))]

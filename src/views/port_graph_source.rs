@@ -3,7 +3,7 @@
 //! and the background batch loader need a `Send + Sync` source whose connection failures surface
 //! as errors instead of panics, so this wraps one serialized connection around a crawler.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use gen_core::HashId;
 use gen_graph::{GenGraph, GraphNode};
@@ -13,8 +13,11 @@ use gen_models::{
     port_crawl::{LocateError, PortCrawler},
 };
 use gen_tui::crawl::GraphSource;
+use parking_lot::ReentrantMutex;
 use petgraph::Direction;
 use thiserror::Error;
+
+use crate::views::graph_database::SharedGraphConnection;
 
 /// A database-backed adjacency source for a retained local graph.
 ///
@@ -25,7 +28,7 @@ use thiserror::Error;
 /// The database must remain on the same block-group revision while adjacency is retained.
 #[derive(Debug)]
 pub struct PortGraphSource {
-    connection: Arc<Mutex<GraphConnection>>,
+    connection: SharedGraphConnection,
     crawler: PortCrawler,
 }
 
@@ -35,9 +38,6 @@ pub enum PortGraphSourceError {
     /// A database query or graph construction step failed.
     #[error(transparent)]
     Edge(#[from] EdgeError),
-    /// A previous panic left the shared database session in an uncertain state.
-    #[error("the graph source connection lock is poisoned")]
-    ConnectionPoisoned,
 }
 
 impl Clone for PortGraphSource {
@@ -52,8 +52,21 @@ impl Clone for PortGraphSource {
 impl PortGraphSource {
     /// Take ownership of a connection and create an unexplored source for one block group.
     pub fn new(connection: GraphConnection, block_group_id: HashId, prune: bool) -> Self {
+        Self::with_shared_connection(
+            Arc::new(ReentrantMutex::new(connection)),
+            block_group_id,
+            prune,
+        )
+    }
+
+    /// Create an unexplored source that reads through a connection other consumers also use.
+    pub fn with_shared_connection(
+        connection: SharedGraphConnection,
+        block_group_id: HashId,
+        prune: bool,
+    ) -> Self {
         Self {
-            connection: Arc::new(Mutex::new(connection)),
+            connection,
             crawler: PortCrawler::new(block_group_id, prune),
         }
     }
@@ -67,9 +80,7 @@ impl PortGraphSource {
         node_id: HashId,
         coordinate: i64,
     ) -> Result<GraphNode, LocateError> {
-        let connection = self.connection.lock().map_err(|_| {
-            LocateError::Unavailable(PortGraphSourceError::ConnectionPoisoned.to_string())
-        })?;
+        let connection = self.connection.lock();
         self.crawler.locate(&connection, graph, node_id, coordinate)
     }
 }
@@ -86,10 +97,7 @@ impl GraphSource<GenGraph> for PortGraphSource {
         graph: &mut GenGraph,
         frontier: &[GraphNode],
     ) -> Result<(), Self::Error> {
-        let connection = self
-            .connection
-            .lock()
-            .map_err(|_| PortGraphSourceError::ConnectionPoisoned)?;
+        let connection = self.connection.lock();
         Ok(self.crawler.complete(&connection, graph, frontier)?)
     }
 }
@@ -107,14 +115,13 @@ mod tests {
         db::GraphConnection,
         edge::Edge,
         node::Node,
-        port_crawl::LocateError,
         sample::{NewSample, Sample},
         sequence::Sequence,
     };
     use gen_tui::crawl::GraphSource;
     use petgraph::Direction;
 
-    use super::{PortGraphSource, PortGraphSourceError};
+    use super::PortGraphSource;
     use crate::test_helpers::get_connection;
 
     /// One stored edge: `(source label, source coordinate, target label, target coordinate,
@@ -277,38 +284,6 @@ mod tests {
     }
 
     #[test]
-    fn test_port_graph_source_reports_poisoned_connection() {
-        let mut source = PortGraphSource::new(
-            get_connection(None).unwrap(),
-            HashId::convert_str("group"),
-            false,
-        );
-        let connection = Arc::clone(&source.connection);
-        assert!(
-            thread::spawn(move || {
-                let _guard = connection.lock().expect("should lock the connection");
-                panic!("simulate a panic while using the connection");
-            })
-            .join()
-            .is_err()
-        );
-        let mut graph = GenGraph::new();
-        let anchor = start_sentinel();
-        graph.add_node(anchor);
-        assert!(matches!(
-            source.expand_frontier(&mut graph, &[anchor]),
-            Err(PortGraphSourceError::ConnectionPoisoned)
-        ));
-        assert!(matches!(
-            source.locate(&mut graph, node_id_for("a"), 2),
-            Err(LocateError::Unavailable(_))
-        ));
-        assert!(source.is_frontier(anchor, Direction::Outgoing));
-        assert_eq!(graph.node_count(), 1);
-        assert_eq!(graph.edge_count(), 0);
-    }
-
-    #[test]
     fn test_port_graph_source_retains_immediate_adjacency() {
         let conn = get_connection(None).unwrap();
         let block_group_id = setup_block_group(
@@ -389,7 +364,6 @@ mod tests {
         source
             .connection
             .lock()
-            .unwrap()
             .execute_batch("ALTER TABLE edges RENAME TO unavailable_edges;")
             .unwrap();
         assert!(source.expand_frontier(&mut graph, &[anchor]).is_err());
@@ -399,7 +373,6 @@ mod tests {
         source
             .connection
             .lock()
-            .unwrap()
             .execute_batch("ALTER TABLE unavailable_edges RENAME TO edges;")
             .unwrap();
         source.expand_frontier(&mut graph, &[anchor]).unwrap();

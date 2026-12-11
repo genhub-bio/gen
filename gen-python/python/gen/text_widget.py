@@ -390,7 +390,10 @@ class TextGraphWidget:
         return self
 
     def show_track(self, name: str) -> Self:
-        """Load and display a DB-stored annotation group by name (see :attr:`tracks`)."""
+        """Load and display an annotation group or file by name (see :attr:`tracks`).
+
+        Annotation files are only shown once asked for here.
+        """
         self._controller.add_track_group(name)
         self._render()
         return self
@@ -403,7 +406,7 @@ class TextGraphWidget:
 
     @property
     def tracks(self) -> list:
-        """Every annotation-group name that can be passed to :meth:`show_track`."""
+        """Every annotation group and file name that can be passed to :meth:`show_track`."""
         return self._controller.track_names
 
     def hide_all_tracks(self) -> Self:

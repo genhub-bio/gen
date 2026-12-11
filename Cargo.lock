@@ -1682,6 +1682,7 @@ dependencies = [
  "more-asserts",
  "noodles",
  "once_cell",
+ "parking_lot",
  "petgraph 0.6.5",
  "png",
  "postcard",
@@ -1729,6 +1730,7 @@ dependencies = [
 name = "gen-browser-actions"
 version = "0.5.1"
 dependencies = [
+ "base64 0.22.1",
  "gen",
  "gen-core",
  "gen-models",

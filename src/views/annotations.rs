@@ -1,36 +1,44 @@
 //! Annotation track loading resolves local files first and materializes remote indexes and data
 //! only when the selected workflow requires them. A remote coordinate index is downloaded in full,
 //! cached under `.gen/cache/annotation-indexes`, and parsed before the annotation is queried. With
-//! an index and viewport, the annotation is read through OpenDAL range requests; if ranged access
+//! an index and a query, the annotation is read through OpenDAL range requests; if ranged access
 //! fails, the complete file is cached and the query is retried locally. Remote annotations without
 //! a usable index are cached in full before parsing. Cached compressed bytes remain compressed and
 //! are decoded only at the parser boundary, while downloads are streamed through checksum
 //! verification and atomically published for later reuse.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     error::Error,
     fs::{self, File},
     io::{self, BufRead, BufReader, Cursor, Read, Seek, Write},
     path::{Path as FsPath, PathBuf},
+    sync::{Arc, LazyLock},
 };
 
 use flate2::read::MultiGzDecoder;
 use gen_annotations::{
-    projection::{self as annotation_projection, AnnotationSegment},
+    projection::AnnotationSegment,
     translate::{bed::translate_bed, gff::translate_gff},
 };
-use gen_core::{HashId, Strand, Workspace, range::Range};
+use gen_core::{
+    AssetReadRequest, AssetReadSeek, HashId, Sha256Hash, Strand, Workspace, range::Range,
+};
 use gen_graph::{GraphEdge, GraphNode};
 use gen_models::{
-    accession::Accession,
+    accession::AccessionNode,
     annotations::{Annotation, AnnotationError},
     assets::{AssetUri, ChecksummedReader, LocalAssetUri},
     db::GraphConnection,
     file_types::FileTypes,
     reference_alias::ReferenceAlias,
 };
-use noodles::{bed, bgzf, core::Region, csi, gff, tabix};
+use noodles::{
+    bed, bgzf,
+    core::Region,
+    csi::{self, BinningIndex as _},
+    gff, tabix,
+};
 use petgraph::graphmap::DiGraphMap;
 use tempfile::NamedTempFile;
 
@@ -38,7 +46,62 @@ use crate::views::{
     annotation_files::{AnnotationAssetEntry, AnnotationFileEntry},
     annotation_groups::AnnotationGroupEntry,
     annotation_track::{AnnotationSpan, AnnotationTrack},
+    block_cache::{CachedBlockReader, RecentBytes},
 };
+
+/// The records of recently read index chunks, keyed by file, reference name, chunk width and
+/// chunk number.
+static CHUNKS: LazyLock<RecentBytes<(Sha256Hash, String, i64, i64)>> =
+    LazyLock::new(|| RecentBytes::new(64));
+
+/// Which part of an indexed annotation file to read, in positions along the block group's
+/// current path, the coordinates the file's records are written in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AnnotationQuery {
+    /// Every record overlapping this window.
+    Window(i64, i64),
+    /// The records of the index chunk holding `position` and of the chunk on each side. A
+    /// viewer can't size a window from what is on screen: compact nodes are laid out by the
+    /// annotations they carry, so those have to be read first.
+    Around { position: i64, path_length: i64 },
+}
+
+impl AnnotationQuery {
+    /// The position an [`Self::Around`] query is centered on.
+    pub fn position(&self) -> Option<i64> {
+        match *self {
+            Self::Window(..) => None,
+            Self::Around { position, .. } => Some(position),
+        }
+    }
+
+    /// Whether the answer to this query will serve a reader at `position`.
+    pub fn covers(&self, position: i64) -> bool {
+        match *self {
+            Self::Window(start, end) => start <= position && position <= end,
+            Self::Around {
+                position: requested,
+                ..
+            } => requested == position,
+        }
+    }
+}
+
+/// What to ask an indexed annotation file for.
+struct IndexedRead<'a> {
+    reference_name: &'a str,
+    file_type: FileTypes,
+    /// Identifies the file's content, so its chunks can be cached.
+    checksum: Option<Sha256Hash>,
+    query: AnnotationQuery,
+}
+
+/// The records an indexed read returned, as text, and the positions they serve: a reader that
+/// leaves `covered_positions` needs another read.
+struct IndexedRecords {
+    bytes: Vec<u8>,
+    covered_positions: (i64, i64),
+}
 
 pub struct AnnotationGroupTrackRequest<'a, W = Vec<GraphEdge>> {
     pub conn: &'a GraphConnection,
@@ -99,11 +162,13 @@ fn clip_segments_to_graph(
 /// whole record (organism, molecule type) rather than a region of it, so drawing it only buries
 /// the features under it. Every viewer loads group annotations through
 /// [`load_annotations_for_group`], so skipping them there also keeps them out of the `w`/`b`
-/// annotation stops.
+/// annotation stops. File tracks leave them out through [`drawn_spans`].
 fn is_hidden_feature(annotation: &Annotation) -> bool {
-    annotation
-        .feature_type()
-        .is_some_and(|feature_type| feature_type.eq_ignore_ascii_case("source"))
+    is_hidden_feature_type(annotation.feature_type())
+}
+
+fn is_hidden_feature_type(feature_type: Option<&str>) -> bool {
+    feature_type.is_some_and(|feature_type| feature_type.eq_ignore_ascii_case("source"))
 }
 
 pub fn load_annotations_for_group(
@@ -131,16 +196,26 @@ pub fn load_annotations_for_group(
     // a combinatorial library). Clip them onto every loaded slice of the viewed graph so an
     // annotation still covers every surviving fragment of its original range, on every
     // branch, with a gap wherever an edit spliced in unrelated sequence.
-    Ok(annotations
+    //
+    // The accessions' nodes come in one query: a genome carries thousands of annotations, and a
+    // query each is slow when the graph is read through the cloud. An accession with no nodes
+    // has nothing to draw, so it drops out below with the others.
+    let visible_annotations = annotations
         .into_iter()
         .filter(|annotation| !is_hidden_feature(annotation))
+        .collect::<Vec<_>>();
+    let accession_ids = visible_annotations
+        .iter()
+        .map(|annotation| annotation.accession_id)
+        .collect::<Vec<_>>();
+    let nodes_by_accession = AccessionNode::query_accessions_at(conn, &accession_ids, history_ref)?;
+    Ok(visible_annotations
+        .into_iter()
         .filter_map(|annotation| {
-            let select = Accession::select(conn).with_ref(history_ref);
-            let _ = select
-                .get_by_id(annotation.accession_id)
-                .expect("should load accession by id")?;
-            let accession_segments =
-                annotation_projection::annotation_segments(conn, &annotation, history_ref);
+            let accession_segments: Vec<AnnotationSegment> = nodes_by_accession
+                .get(&annotation.accession_id)
+                .map(|nodes| nodes.iter().map(AnnotationSegment::from).collect())
+                .unwrap_or_default();
             let clipped_segments = clip_segments_to_graph(&accession_segments, projection_graph);
             let full_segments = if clipped_segments.is_empty() {
                 accession_segments
@@ -185,18 +260,120 @@ fn gff_attribute_value_to_string(
     })
 }
 
-fn build_annotation_spans(
-    track_label: &str,
-    segments_by_name: HashMap<String, Vec<AnnotationSegment>>,
-) -> Vec<AnnotationSpan> {
-    segments_by_name
-        .into_iter()
-        .map(|(name, segments)| AnnotationSpan {
-            id: HashId::convert_str(&format!("{track_label}:{name}")),
-            name,
-            segments,
-        })
+/// One feature read from an annotation file.
+pub struct FileFeature {
+    /// The feature as it lies on the loaded nodes.
+    pub span: AnnotationSpan,
+    /// The GFF type column. BED records have none.
+    pub feature_type: Option<String>,
+    /// Every segment of the feature, on loaded nodes or not.
+    extent: BTreeSet<String>,
+}
+
+/// The features of a file, in the order they first appear.
+#[derive(Default)]
+struct FeatureGroups {
+    features: Vec<(String, FileFeature)>,
+    index_by_key: HashMap<String, usize>,
+}
+
+impl FeatureGroups {
+    /// Add `segment` to the feature identified by `key`. Translation writes one record per node
+    /// a feature crosses, all with the same key. `loaded` says whether its node is in the graph
+    /// being drawn.
+    fn add(
+        &mut self,
+        key: String,
+        name: String,
+        feature_type: Option<String>,
+        segment: AnnotationSegment,
+        loaded: bool,
+    ) {
+        let index = *self.index_by_key.entry(key.clone()).or_insert_with(|| {
+            let span = AnnotationSpan {
+                id: HashId::default(),
+                name,
+                segments: Vec::new(),
+            };
+            let feature = FileFeature {
+                span,
+                feature_type,
+                extent: BTreeSet::new(),
+            };
+            self.features.push((key, feature));
+            self.features.len() - 1
+        });
+        let feature = &mut self.features[index].1;
+        let new_segment = feature.extent.insert(format!(
+            "{} {}-{} {:?}",
+            segment.node_id, segment.range.start, segment.range.end, segment.strand
+        ));
+        if new_segment && loaded {
+            feature.span.segments.push(segment);
+        }
+    }
+
+    /// The features with something on the loaded nodes.
+    fn into_features(self, track_label: &str) -> Vec<FileFeature> {
+        self.features
+            .into_iter()
+            .filter(|(_, feature)| !feature.span.segments.is_empty())
+            .map(|(key, mut feature)| {
+                feature.span.id = HashId::convert_str(&format!("{track_label}:{key}"));
+                feature
+            })
+            .collect()
+    }
+}
+
+/// The spans a viewer draws for `features`: no `source` features, and one bar for features that
+/// share a name and cover exactly the same bases, such as a gene and its coding sequence. A
+/// feature that is longer, shorter or on the other strand keeps its own bar.
+fn drawn_spans(features: &[FileFeature]) -> Vec<AnnotationSpan> {
+    let mut drawn = HashSet::new();
+    features
+        .iter()
+        .filter(|feature| !is_hidden_feature_type(feature.feature_type.as_deref()))
+        .filter(|feature| drawn.insert((&feature.span.name, &feature.extent)))
+        .map(|feature| feature.span.clone())
         .collect()
+}
+
+/// Mark every record that nothing else tells apart with the coordinates it has in the file, so
+/// that after translation splits it by node its pieces can be put back together without joining
+/// them to another record of the same name. GFF records with an `ID` are left alone, since
+/// records sharing one are parts of one feature.
+fn tag_records(reader: impl BufRead, file_type: FileTypes) -> io::Result<Vec<u8>> {
+    let mut tagged = Vec::new();
+    for line in reader.lines() {
+        let line = line?;
+        let columns = line.split('\t').collect::<Vec<_>>();
+        let is_comment = line.starts_with('#');
+        match file_type {
+            FileTypes::Gff3
+                if !is_comment
+                    && columns.len() == 9
+                    && !columns[8].split(';').any(|field| field.starts_with("ID=")) =>
+            {
+                let attributes = match columns[8].trim_end_matches(';') {
+                    "." | "" => String::new(),
+                    attributes => format!("{attributes};"),
+                };
+                writeln!(
+                    tagged,
+                    "{}\t{attributes}gen_record={}-{}",
+                    columns[..8].join("\t"),
+                    columns[3],
+                    columns[4]
+                )?;
+            }
+            FileTypes::Bed if !is_comment && columns.len() >= 6 => {
+                writeln!(tagged, "{line}\t{}-{}", columns[1], columns[2])?;
+            }
+            _ => writeln!(tagged, "{line}")?,
+        }
+    }
+    Ok(tagged)
 }
 
 /// Parse a translated GFF3 file from a filesystem path.
@@ -235,7 +412,21 @@ pub fn parse_translated_gff<R: BufRead>(
     track_label: &str,
     references_by_alias: HashMap<String, String>,
 ) -> Vec<AnnotationSpan> {
-    let mut segments_by_name: HashMap<String, Vec<AnnotationSegment>> = HashMap::new();
+    drawn_spans(&parse_gff_features(
+        reader,
+        node_filter,
+        track_label,
+        references_by_alias,
+    ))
+}
+
+fn parse_gff_features<R: BufRead>(
+    reader: R,
+    node_filter: &HashSet<HashId>,
+    track_label: &str,
+    references_by_alias: HashMap<String, String>,
+) -> Vec<FileFeature> {
+    let mut features = FeatureGroups::default();
     let mut reader = gff::io::Reader::new(reader);
     for result in reader.record_bufs() {
         let record = match result {
@@ -251,9 +442,6 @@ pub fn parse_translated_gff<R: BufRead>(
             Ok(id) => id,
             Err(_) => continue,
         };
-        if !node_filter.contains(&node_id) {
-            continue;
-        }
         let start = record.start().get() as i64;
         let end = record.end().get() as i64;
         if end <= 0 {
@@ -266,24 +454,34 @@ pub fn parse_translated_gff<R: BufRead>(
             (end, start)
         };
         let attrs = record.attributes();
+        let id = gff_attribute_value_to_string(attrs, "ID");
         let name = gff_attribute_value_to_string(attrs, "Name")
-            .or_else(|| gff_attribute_value_to_string(attrs, "ID"))
+            .or_else(|| id.clone())
             .or_else(|| gff_attribute_value_to_string(attrs, "gene"))
             .or_else(|| gff_attribute_value_to_string(attrs, "db_xref"))
             .unwrap_or_else(|| record.ty().to_string());
-        segments_by_name
-            .entry(name)
-            .or_default()
-            .push(AnnotationSegment {
+        // Records sharing an ID and type are the parts of one discontinuous feature. Without an
+        // ID, each record is its own feature, told apart by its attributes and `tag_records`.
+        let key = match id {
+            Some(id) => format!("{id}\t{}", record.ty()),
+            None => format!("{}\t{:?}\t{attrs:?}", record.ty(), record.strand()),
+        };
+        features.add(
+            key,
+            name,
+            Some(record.ty().to_string()),
+            AnnotationSegment {
                 node_id,
                 range: Range {
                     start: seg_start,
                     end: seg_end,
                 },
                 strand: record.strand().into(),
-            });
+            },
+            node_filter.contains(&node_id),
+        );
     }
-    build_annotation_spans(track_label, segments_by_name)
+    features.into_features(track_label)
 }
 
 pub fn parse_translated_bed<R: BufRead>(
@@ -292,7 +490,21 @@ pub fn parse_translated_bed<R: BufRead>(
     track_label: &str,
     references_by_alias: HashMap<String, String>,
 ) -> Vec<AnnotationSpan> {
-    let mut segments_by_name: HashMap<String, Vec<AnnotationSegment>> = HashMap::new();
+    drawn_spans(&parse_bed_features(
+        reader,
+        node_filter,
+        track_label,
+        references_by_alias,
+    ))
+}
+
+fn parse_bed_features<R: BufRead>(
+    reader: R,
+    node_filter: &HashSet<HashId>,
+    track_label: &str,
+    references_by_alias: HashMap<String, String>,
+) -> Vec<FileFeature> {
+    let mut features = FeatureGroups::default();
     let mut bed_reader = bed::io::reader::Builder::<6>.build_from_reader(reader);
     let mut record = bed::Record::<6>::default();
     while let Ok(read) = bed_reader.read_record(&mut record) {
@@ -308,9 +520,6 @@ pub fn parse_translated_bed<R: BufRead>(
             Ok(id) => id,
             Err(_) => continue,
         };
-        if !node_filter.contains(&node_id) {
-            continue;
-        }
         let start = match record.feature_start() {
             Ok(pos) => pos.get() as i64,
             Err(_) => continue,
@@ -339,19 +548,27 @@ pub fn parse_translated_bed<R: BufRead>(
             Ok(Some(bed::feature::record::Strand::Reverse)) => Strand::Reverse,
             Ok(None) | Err(_) => Strand::Unknown,
         };
-        segments_by_name
-            .entry(name)
-            .or_default()
-            .push(AnnotationSegment {
+        let key = format!(
+            "{name}\t{strand:?}\t{:?}\t{:?}",
+            record.score().ok(),
+            record.other_fields().iter().collect::<Vec<_>>()
+        );
+        features.add(
+            key,
+            name,
+            None,
+            AnnotationSegment {
                 node_id,
                 range: Range {
                     start: seg_start,
                     end: seg_end,
                 },
                 strand,
-            });
+            },
+            node_filter.contains(&node_id),
+        );
     }
-    build_annotation_spans(track_label, segments_by_name)
+    features.into_features(track_label)
 }
 
 /// Finds an annotation or explicit index sidecar that should already exist in the workspace.
@@ -384,58 +601,52 @@ fn resolve_local_annotation_file_path(
 }
 
 /// Local paths for an annotation source and its coordinate and attribute indexes.
-#[cfg(all(feature = "cli", not(target_os = "emscripten")))]
-pub(super) struct AnnotationSearchPaths {
-    pub(super) source_path: PathBuf,
-    pub(super) coordinate_index_path: PathBuf,
-    pub(super) attribute_index_path: PathBuf,
+/// Returns a local path to an asset that has to be read whole, such as an index, fetching it
+/// into `cache_subdirectory` from the asset reader source or its remote URI when needed.
+pub(super) fn materialize_annotation_asset(
+    workspace: &Workspace,
+    asset: &AnnotationAssetEntry,
+    cache_subdirectory: &str,
+) -> Result<PathBuf, Box<dyn Error>> {
+    if !LocalAssetUri::is_local_path_or_file_uri(&asset.asset_uri) {
+        return cache_remote_annotation_asset(workspace, asset, cache_subdirectory);
+    }
+    if let Some(path) = resolve_local_annotation_file_path(workspace, asset) {
+        return Ok(path);
+    }
+    cache_asset_from_source(workspace, asset, cache_subdirectory)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("annotation index asset is unavailable: {}", asset.asset_uri),
+        )
+        .into()
+    })
 }
 
-/// Resolves the source and both recorded indexes needed for GAI-backed region search.
-///
-/// Remote assets are materialized only when a selected file actually needs to be searched.
-#[cfg(all(feature = "cli", not(target_os = "emscripten")))]
-pub(super) fn resolve_annotation_search_paths(
+/// The records of an indexed annotation file overlapping `start..end` of one reference, as
+/// text. Only the blocks holding them are read.
+pub(super) fn read_annotation_window(
     workspace: &Workspace,
-    entry: &AnnotationFileEntry,
-) -> Result<Option<AnnotationSearchPaths>, Box<dyn Error>> {
-    let (Some(coordinate_index), Some(attribute_index)) = (
-        entry.index_file_addition.as_ref(),
-        entry.attribute_index_file_addition.as_ref(),
-    ) else {
-        return Ok(None);
+    file_addition: &AnnotationAssetEntry,
+    index: AnnotationCoordinateIndex,
+    reference_name: &str,
+    (start, end): (i64, i64),
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let local_path = resolve_local_annotation_file_path(workspace, file_addition);
+    let read = IndexedRead {
+        reference_name,
+        file_type: file_addition.file_type,
+        checksum: file_addition.checksum,
+        query: AnnotationQuery::Window(start, end),
     };
-    if !matches!(
-        entry.file_addition.file_type,
-        FileTypes::Gff3 | FileTypes::Bed
-    ) {
-        return Ok(None);
-    }
-
-    let resolve_path = |asset: &AnnotationAssetEntry, cache_subdirectory: &str| {
-        if LocalAssetUri::is_local_path_or_file_uri(&asset.asset_uri) {
-            resolve_local_annotation_file_path(workspace, asset).ok_or_else(|| {
-                Box::new(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "annotation search asset is unavailable: {}",
-                        asset.asset_uri
-                    ),
-                )) as Box<dyn Error>
-            })
-        } else {
-            cache_remote_annotation_asset(workspace, asset, cache_subdirectory)
-        }
-    };
-
-    let source_path = resolve_path(&entry.file_addition, "annotation-search-sources")?;
-    let coordinate_index_path = resolve_path(coordinate_index, "annotation-search-indexes")?;
-    let attribute_index_path = resolve_path(attribute_index, "annotation-search-attributes")?;
-    Ok(Some(AnnotationSearchPaths {
-        source_path,
-        coordinate_index_path,
-        attribute_index_path,
-    }))
+    load_indexed_annotation_bytes(
+        workspace,
+        file_addition,
+        local_path.as_deref(),
+        index,
+        &read,
+    )
+    .map(|records| records.bytes)
 }
 
 /// Builds the stable filename used when a remote annotation or index is cached locally.
@@ -496,12 +707,24 @@ fn cache_remote_annotation_asset(
     if cache_path.exists() {
         return Ok(cache_path);
     }
+    let asset_uri = <dyn AssetUri>::from_uri(&file_addition.asset_uri);
+    cache_from_reader(asset_uri.reader(workspace)?, file_addition, &cache_path)
+}
+
+/// Copies `reader` into `cache_path`, checking the asset's recorded checksum while streaming.
+///
+/// Both remote downloads and reads through the workspace's asset reader source finish here, so a
+/// cached file is only ever published whole and verified, and a concurrent loader that loses the
+/// race reuses the winner's file.
+fn cache_from_reader<R: Read + 'static>(
+    reader: R,
+    file_addition: &AnnotationAssetEntry,
+    cache_path: &FsPath,
+) -> Result<PathBuf, Box<dyn Error>> {
     let cache_dir = cache_path
         .parent()
         .expect("should have cache parent directory");
-
-    let asset_uri = <dyn AssetUri>::from_uri(&file_addition.asset_uri);
-    let mut reader = ChecksummedReader::new(asset_uri.reader(workspace)?);
+    let mut reader = ChecksummedReader::new(reader);
     let checksum_handle = reader.checksum_handle();
     let mut cache_file = NamedTempFile::new_in(cache_dir)?;
     io::copy(&mut reader, &mut cache_file)?;
@@ -512,24 +735,103 @@ fn cache_remote_annotation_asset(
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "remote annotation asset checksum mismatch: {}",
+                "annotation asset checksum mismatch: {}",
                 file_addition.asset_uri
             ),
         )
         .into());
     }
 
-    match cache_file.persist_noclobber(&cache_path) {
-        Ok(_) => Ok(cache_path),
-        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(cache_path),
-        Err(error) => Err(error.error.into()),
+    // Emscripten's in-memory filesystem has no hard links, so the file is renamed into place.
+    // The content is checksum-verified, so a concurrent writer of the same path stores
+    // identical bytes.
+    if !cache_path.exists() {
+        cache_file
+            .persist(cache_path)
+            .map_err(|error| error.error)?;
+    }
+    Ok(cache_path.to_path_buf())
+}
+
+/// Opens an archived asset through the workspace's asset reader source, the way a browser
+/// graph reads repository files it has no local copy of. `None` when the workspace has no
+/// such source, so callers can report the asset as unavailable.
+fn open_from_asset_source(
+    workspace: &Workspace,
+    file_addition: &AnnotationAssetEntry,
+) -> Option<io::Result<Box<dyn AssetReadSeek>>> {
+    let source = workspace.asset_reader_source()?;
+    let Some(checksum) = file_addition.checksum else {
+        return Some(Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "annotation asset has no checksum for repository lookup",
+        )));
+    };
+    Some(source.open(&AssetReadRequest {
+        id: file_addition.id,
+        checksum,
+        uri: &file_addition.asset_uri,
+    }))
+}
+
+/// Materializes a repository-stored asset that is missing locally from the asset reader
+/// source, for files that must be read whole, such as a coordinate index. `None` when the
+/// workspace has no source.
+fn cache_asset_from_source(
+    workspace: &Workspace,
+    file_addition: &AnnotationAssetEntry,
+    cache_subdirectory: &str,
+) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    if workspace.asset_reader_source().is_none() {
+        return Ok(None);
+    }
+    let cache_path = remote_annotation_cache_path(workspace, file_addition, cache_subdirectory)?;
+    if cache_path.exists() {
+        return Ok(Some(cache_path));
+    }
+    match open_from_asset_source(workspace, file_addition) {
+        Some(opened) => Ok(Some(cache_from_reader(
+            opened?,
+            file_addition,
+            &cache_path,
+        )?)),
+        None => Ok(None),
     }
 }
 
 #[derive(Clone)]
-enum AnnotationCoordinateIndex {
+pub(super) enum AnnotationCoordinateIndex {
     Csi(csi::Index),
     Tabix(tabix::Index),
+}
+
+impl AnnotationCoordinateIndex {
+    /// The reference names the index covers, in the order that numbers them. An attribute
+    /// index refers to references by that number.
+    pub(super) fn reference_names(&self) -> Vec<String> {
+        let header = match self {
+            Self::Csi(index) => index.header(),
+            Self::Tabix(index) => index.header(),
+        };
+        header
+            .map(|header| {
+                header
+                    .reference_sequence_names()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// How many bases the index's smallest chunk spans.
+    pub(super) fn chunk_width(&self) -> i64 {
+        let min_shift = match self {
+            Self::Csi(index) => index.min_shift(),
+            Self::Tabix(index) => index.min_shift(),
+        };
+        1 << min_shift
+    }
 }
 
 /// Finds a conventional sibling CSI or TBI index for a local annotation.
@@ -577,19 +879,7 @@ fn load_annotation_index(
             .index_file_addition
             .as_ref()
             .expect("should have coordinate index file addition");
-        if LocalAssetUri::is_local_path_or_file_uri(&index_file_addition.asset_uri) {
-            resolve_local_annotation_file_path(workspace, index_file_addition).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "annotation index asset is unavailable: {}",
-                        index_file_addition.asset_uri
-                    ),
-                )
-            })?
-        } else {
-            cache_remote_annotation_asset(workspace, index_file_addition, "annotation-indexes")?
-        }
+        materialize_annotation_asset(workspace, index_file_addition, "annotation-indexes")?
     } else {
         let Some(annotation_path) = annotation_path else {
             return Ok(None);
@@ -603,7 +893,9 @@ fn load_annotation_index(
     Ok(Some(read_coordinate_index(&index_path)?))
 }
 
-fn read_coordinate_index(index_path: &FsPath) -> Result<AnnotationCoordinateIndex, Box<dyn Error>> {
+pub(super) fn read_coordinate_index(
+    index_path: &FsPath,
+) -> Result<AnnotationCoordinateIndex, Box<dyn Error>> {
     let mut reader = bgzf::io::Reader::new(File::open(index_path)?);
     let mut magic = [0; 4];
     reader.read_exact(&mut magic)?;
@@ -632,28 +924,130 @@ fn read_coordinate_index(index_path: &FsPath) -> Result<AnnotationCoordinateInde
 fn load_coordinate_region_bytes<R, I>(
     reader: R,
     index: I,
-    reference_name: &str,
-    window: (i64, i64),
-) -> Result<Vec<u8>, Box<dyn Error>>
+    read: &IndexedRead<'_>,
+) -> Result<IndexedRecords, Box<dyn Error>>
 where
     R: Read + Seek,
     I: csi::BinningIndex,
 {
-    let start = (window.0 + 1).max(1);
-    let end = window.1.max(start);
-    let region = format!("{reference_name}:{start}-{end}").parse::<Region>()?;
-
+    // A window can run past what the index can address, and the index rejects such a query
+    // rather than returning what it does cover.
+    let min_shift = index.min_shift();
+    let maximum = 1i64
+        .checked_shl(u32::from(min_shift) + 3 * u32::from(index.depth()))
+        .unwrap_or(i64::MAX);
     let mut reader = csi::io::IndexedReader::new(reader, index);
-    let query = reader.query(&region)?;
+    let mut query_window = |window: (i64, i64)| -> Result<Vec<u8>, Box<dyn Error>> {
+        let start = (window.0 + 1).max(1);
+        if start > maximum {
+            return Ok(Vec::new());
+        }
+        let end = window.1.max(start).min(maximum - 1);
+        let region = format!("{}:{start}-{end}", read.reference_name).parse::<Region>()?;
+        let mut bytes = Vec::new();
+        for result in reader.query(&region)? {
+            let record = result?;
+            bytes.extend_from_slice(record.as_ref().as_bytes());
+            bytes.push(b'\n');
+        }
+        Ok(bytes)
+    };
 
-    let mut bytes = Vec::new();
-    for result in query {
-        let record = result?;
-        bytes.extend_from_slice(record.as_ref().as_bytes());
-        bytes.push(b'\n');
+    let (position, path_length) = match read.query {
+        AnnotationQuery::Window(start, end) => {
+            return Ok(IndexedRecords {
+                bytes: query_window((start, end))?,
+                covered_positions: (start, end),
+            });
+        }
+        AnnotationQuery::Around {
+            position,
+            path_length,
+        } => (position.clamp(0, path_length.max(0)), path_length),
+    };
+
+    // The index divides the reference into chunks of this many bases, the smallest stretch it
+    // can look up.
+    let width = 1i64 << min_shift;
+    let mut chunk = |number: i64| -> Result<Arc<Vec<u8>>, Box<dyn Error>> {
+        let key = read
+            .checksum
+            .map(|checksum| (checksum, read.reference_name.to_string(), width, number));
+        if let Some(records) = key.as_ref().and_then(|key| CHUNKS.get(key)) {
+            return Ok(records);
+        }
+        let records = Arc::new(query_window((number * width, (number + 1) * width))?);
+        if let Some(key) = key {
+            CHUNKS.insert(key, Arc::clone(&records));
+        }
+        Ok(records)
+    };
+    let last = (path_length - 1).max(0) / width;
+    let current = position / width;
+    let current = current.min(last);
+    let starts_in = |records: &[u8], number: i64| {
+        record_starts(records, read.file_type)
+            .any(|start| (number * width..(number + 1) * width).contains(&start))
+    };
+
+    // One chunk on each side, and further across empty ones: a compact node folds a stretch
+    // without annotations into one cell, which the reader could only jump across.
+    let mut first = current;
+    while first > 0 {
+        first -= 1;
+        if starts_in(&chunk(first)?, first) {
+            break;
+        }
+    }
+    let mut end = current;
+    while end < last {
+        end += 1;
+        if starts_in(&chunk(end)?, end) {
+            break;
+        }
     }
 
-    Ok(bytes)
+    let mut bytes = Vec::new();
+    for number in first..=end {
+        let records = chunk(number)?;
+        for line in records.split_inclusive(|byte| *byte == b'\n') {
+            // A record reaching in from the chunk before was already taken from there.
+            let repeated = number > first
+                && record_starts(line, read.file_type).any(|start| start < number * width);
+            if !repeated {
+                bytes.extend_from_slice(line);
+            }
+        }
+    }
+    let low = if current == 0 {
+        i64::MIN
+    } else {
+        current * width
+    };
+    let high = if current == last {
+        i64::MAX
+    } else {
+        (current + 1) * width - 1
+    };
+    Ok(IndexedRecords {
+        bytes,
+        covered_positions: (low, high),
+    })
+}
+
+/// The 0-based start of every GFF or BED record in `bytes`.
+fn record_starts(bytes: &[u8], file_type: FileTypes) -> impl Iterator<Item = i64> + '_ {
+    // GFF counts from one in its fourth column, BED from zero in its second.
+    let (column, origin) = if file_type == FileTypes::Bed {
+        (1, 0)
+    } else {
+        (3, 1)
+    };
+    bytes.split(|byte| *byte == b'\n').filter_map(move |line| {
+        let field = line.split(|byte| *byte == b'\t').nth(column)?;
+        let start: i64 = str::from_utf8(field).ok()?.parse().ok()?;
+        Some(start - origin)
+    })
 }
 
 /// Chooses how to obtain annotation records once an index and query window are available.
@@ -666,25 +1060,22 @@ fn load_indexed_annotation_bytes(
     file_addition: &AnnotationAssetEntry,
     local_file_path: Option<&FsPath>,
     index: AnnotationCoordinateIndex,
-    reference_name: &str,
-    window: (i64, i64),
-) -> Result<Vec<u8>, Box<dyn Error>> {
+    read: &IndexedRead<'_>,
+) -> Result<IndexedRecords, Box<dyn Error>> {
     match index {
         AnnotationCoordinateIndex::Csi(index) => load_indexed_annotation_bytes_with_index(
             workspace,
             file_addition,
             local_file_path,
             index,
-            reference_name,
-            window,
+            read,
         ),
         AnnotationCoordinateIndex::Tabix(index) => load_indexed_annotation_bytes_with_index(
             workspace,
             file_addition,
             local_file_path,
             index,
-            reference_name,
-            window,
+            read,
         ),
     }
 }
@@ -694,27 +1085,26 @@ fn load_indexed_annotation_bytes_with_index<I>(
     file_addition: &AnnotationAssetEntry,
     local_file_path: Option<&FsPath>,
     index: I,
-    reference_name: &str,
-    window: (i64, i64),
-) -> Result<Vec<u8>, Box<dyn Error>>
+    read: &IndexedRead<'_>,
+) -> Result<IndexedRecords, Box<dyn Error>>
 where
     I: csi::BinningIndex + Clone,
 {
     if let Some(path) = local_file_path {
-        return load_coordinate_region_bytes(File::open(path)?, index, reference_name, window);
+        return load_coordinate_region_bytes(File::open(path)?, index, read);
     }
     if LocalAssetUri::is_local_path_or_file_uri(&file_addition.asset_uri) {
-        return Err("Annotation file not found in repo or assets".into());
+        return load_indexed_annotation_bytes_from_asset_source(
+            workspace,
+            file_addition,
+            index,
+            read,
+        );
     }
 
     let cache_path = remote_annotation_cache_path(workspace, file_addition, "annotations")?;
     if cache_path.exists() {
-        return load_coordinate_region_bytes(
-            File::open(cache_path)?,
-            index,
-            reference_name,
-            window,
-        );
+        return load_coordinate_region_bytes(File::open(cache_path)?, index, read);
     }
 
     // The indexed query itself is the range-support check. This tests the actual read behavior
@@ -723,17 +1113,37 @@ where
     let ranged_result = asset_uri
         .reader(workspace)
         .map_err(|error| Box::new(error) as Box<dyn Error>)
-        .and_then(|reader| {
-            load_coordinate_region_bytes(reader, index.clone(), reference_name, window)
-        });
+        .and_then(|reader| load_coordinate_region_bytes(reader, index.clone(), read));
     match ranged_result {
         Ok(bytes) => Ok(bytes),
         Err(_) => {
             let cache_path =
                 cache_remote_annotation_asset(workspace, file_addition, "annotations")?;
-            load_coordinate_region_bytes(File::open(cache_path)?, index, reference_name, window)
+            load_coordinate_region_bytes(File::open(cache_path)?, index, read)
         }
     }
+}
+
+/// Runs an indexed query against a repository-stored annotation the local store lacks, reading
+/// it through the workspace's asset reader source.
+///
+/// The source's reader is seekable and requires range support, so a browser transfers only
+/// the blocks the window needs.
+fn load_indexed_annotation_bytes_from_asset_source<I>(
+    workspace: &Workspace,
+    file_addition: &AnnotationAssetEntry,
+    index: I,
+    read: &IndexedRead<'_>,
+) -> Result<IndexedRecords, Box<dyn Error>>
+where
+    I: csi::BinningIndex,
+{
+    let reader = open_from_asset_source(workspace, file_addition)
+        .ok_or("Annotation file not found in repo or assets")??;
+    let checksum = file_addition
+        .checksum
+        .expect("should have the checksum the asset was opened by");
+    load_coordinate_region_bytes(CachedBlockReader::new(reader, checksum), index, read)
 }
 
 /// Adapts the selected annotation representation for translation and parsing.
@@ -760,9 +1170,14 @@ fn annotation_reader<'a>(
 }
 
 pub struct AnnotationFileTrackLoadResult {
+    /// What a viewer draws; see [`drawn_spans`].
     pub track: AnnotationTrack,
+    /// Every feature read, including those left out of `track`.
+    pub features: Vec<FileFeature>,
     pub index_available: bool,
-    pub loaded_window: Option<(i64, i64)>,
+    /// The path positions an indexed read serves; `None` when nothing was read through an
+    /// index.
+    pub covered_positions: Option<(i64, i64)>,
 }
 
 pub struct AnnotationFileTrackRequest<'a> {
@@ -783,7 +1198,7 @@ pub struct AnnotationFileTrackRequest<'a> {
     // current block group" answers applicability correctly without needing a sample_lineage walk
     // or relying on lineage having been explicitly registered.
     pub block_group_name: Option<&'a str>,
-    pub query_window: Option<(i64, i64)>,
+    pub query: Option<AnnotationQuery>,
     pub node_filter: &'a HashSet<HashId>,
     pub entry: &'a AnnotationFileEntry,
 }
@@ -803,53 +1218,68 @@ pub fn load_annotation_file_track(
     let index = load_annotation_index(request.workspace, request.entry, file_path.as_deref())?;
     let index_available = index.is_some();
 
-    if index_available && (request.block_group_name.is_none() || request.query_window.is_none()) {
+    if index_available && (request.block_group_name.is_none() || request.query.is_none()) {
         return Ok(AnnotationFileTrackLoadResult {
             track: AnnotationTrack::new(request.entry.display_name.clone(), Vec::new()),
+            features: Vec::new(),
             index_available,
-            loaded_window: None,
+            covered_positions: None,
         });
     }
 
-    let (indexed_source_bytes, loaded_window) = if let Some(index) = index {
-        let reference_name = request
-            .block_group_name
-            .expect("indexed annotation should have a reference name");
-        let window = request
-            .query_window
-            .expect("indexed annotation should have a query window");
-        let bytes = load_indexed_annotation_bytes(
+    let (indexed_source_bytes, covered_positions) = if let Some(index) = index {
+        let read = IndexedRead {
+            reference_name: request
+                .block_group_name
+                .expect("indexed annotation should have a reference name"),
+            file_type: request.entry.file_addition.file_type,
+            checksum: request.entry.file_addition.checksum,
+            query: request
+                .query
+                .expect("indexed annotation should have a query"),
+        };
+        let records = load_indexed_annotation_bytes(
             request.workspace,
             &request.entry.file_addition,
             file_path.as_deref(),
             index,
-            reference_name,
-            window,
+            &read,
         )?;
-        (Some(bytes), Some(window))
+        (Some(records.bytes), Some(records.covered_positions))
     } else {
         if file_path.is_none() {
             if LocalAssetUri::is_local_path_or_file_uri(&request.entry.file_addition.asset_uri) {
+                // Import indexes every local annotation and the reader source serves bounded
+                // ranges, so a record without an index has nothing to read it with.
+                let reason = if request.workspace.asset_reader_source().is_some() {
+                    "it has no coordinate index to read ranges with; add the file again"
+                } else {
+                    "it is not in the local asset store"
+                };
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     format!(
-                        "annotation asset is unavailable: {}",
+                        "annotation asset is unavailable: {} ({reason})",
                         request.entry.file_addition.asset_uri
                     ),
                 )
                 .into());
+            } else {
+                file_path = Some(cache_remote_annotation_asset(
+                    request.workspace,
+                    &request.entry.file_addition,
+                    "annotations",
+                )?);
             }
-            file_path = Some(cache_remote_annotation_asset(
-                request.workspace,
-                &request.entry.file_addition,
-                "annotations",
-            )?);
         }
         (None, None)
     };
 
     let mut buffer = Vec::new();
-    let reader = annotation_reader(file_path.as_deref(), indexed_source_bytes.as_deref())?;
+    let reader = Cursor::new(tag_records(
+        annotation_reader(file_path.as_deref(), indexed_source_bytes.as_deref())?,
+        request.entry.file_addition.file_type,
+    )?);
     match request.entry.file_addition.file_type {
         FileTypes::Gff3 => translate_gff(
             request.conn,
@@ -879,51 +1309,27 @@ pub fn load_annotation_file_track(
         vec![request.block_group_name.unwrap_or_default().to_string()],
         request.history_ref,
     )?;
-    let spans = match request.entry.file_addition.file_type {
-        FileTypes::Gff3 => {
-            if buffer.is_empty() {
-                let reader =
-                    annotation_reader(file_path.as_deref(), indexed_source_bytes.as_deref())?;
-                parse_translated_gff(
-                    reader,
-                    request.node_filter,
-                    &request.entry.display_name,
-                    references_by_alias,
-                )
-            } else {
-                parse_translated_gff(
-                    Cursor::new(buffer),
-                    request.node_filter,
-                    &request.entry.display_name,
-                    references_by_alias,
-                )
-            }
-        }
-        FileTypes::Bed => {
-            if buffer.is_empty() {
-                let reader =
-                    annotation_reader(file_path.as_deref(), indexed_source_bytes.as_deref())?;
-                parse_translated_bed(
-                    reader,
-                    request.node_filter,
-                    &request.entry.display_name,
-                    references_by_alias,
-                )
-            } else {
-                parse_translated_bed(
-                    Cursor::new(buffer),
-                    request.node_filter,
-                    &request.entry.display_name,
-                    references_by_alias,
-                )
-            }
-        }
-        _ => Vec::new(),
+    // A file whose references are already node ids has nothing to translate.
+    let records: Box<dyn BufRead> = if buffer.is_empty() {
+        annotation_reader(file_path.as_deref(), indexed_source_bytes.as_deref())?
+    } else {
+        Box::new(Cursor::new(buffer))
     };
+    let parse = match request.entry.file_addition.file_type {
+        FileTypes::Bed => parse_bed_features,
+        _ => parse_gff_features,
+    };
+    let features = parse(
+        records,
+        request.node_filter,
+        &request.entry.display_name,
+        references_by_alias,
+    );
     Ok(AnnotationFileTrackLoadResult {
-        track: AnnotationTrack::new(request.entry.display_name.clone(), spans),
+        track: AnnotationTrack::new(request.entry.display_name.clone(), drawn_spans(&features)),
+        features,
         index_available,
-        loaded_window,
+        covered_positions,
     })
 }
 
@@ -963,9 +1369,10 @@ mod tests {
 
     use super::{
         AnnotationCoordinateIndex, AnnotationFileTrackRequest, AnnotationGroupTrackRequest,
-        annotation_index_is_coordinate_index, coordinate_index_path, is_hidden_feature,
-        load_annotation_file_track, load_annotation_index, load_annotations_for_group,
-        load_indexed_annotation_bytes, parse_translated_bed, remote_annotation_cache_path,
+        AnnotationQuery, IndexedRead, annotation_index_is_coordinate_index, coordinate_index_path,
+        is_hidden_feature, load_annotation_file_track, load_annotation_index,
+        load_annotations_for_group, load_coordinate_region_bytes, load_indexed_annotation_bytes,
+        parse_translated_bed, parse_translated_gff, record_starts, remote_annotation_cache_path,
     };
     use crate::{
         graphs::combinatorial_library::parse_library,
@@ -1710,30 +2117,30 @@ mod tests {
             .expect("should find recorded coordinate index");
         assert!(matches!(index, AnnotationCoordinateIndex::Csi(_)));
 
-        let matching_bytes = load_indexed_annotation_bytes(
-            context.workspace(),
-            &entry.file_addition,
-            Some(&output_path),
-            index.clone(),
-            "chr1",
-            (599_999_999, 600_000_010),
-        )
-        .expect("should query the large coordinate through the CSI track loader");
+        let query = |index, window: (i64, i64)| {
+            load_indexed_annotation_bytes(
+                context.workspace(),
+                &entry.file_addition,
+                Some(&output_path),
+                index,
+                &IndexedRead {
+                    reference_name: "chr1",
+                    file_type: FileTypes::Gff3,
+                    checksum: None,
+                    query: AnnotationQuery::Window(window.0, window.1),
+                },
+            )
+        };
+        let matching = query(index.clone(), (599_999_999, 600_000_010))
+            .expect("should query the large coordinate through the CSI track loader");
         assert_eq!(
-            matching_bytes,
+            matching.bytes,
             b"chr1\tsource\tgene\t600000000\t600000010\t.\t+\t.\tName=GENE1\n"
         );
 
-        let nonoverlapping_bytes = load_indexed_annotation_bytes(
-            context.workspace(),
-            &entry.file_addition,
-            Some(&output_path),
-            index,
-            "chr1",
-            (0, 5),
-        )
-        .expect("should query an empty nonoverlapping window");
-        assert!(nonoverlapping_bytes.is_empty());
+        let nonoverlapping =
+            query(index, (0, 5)).expect("should query an empty nonoverlapping window");
+        assert!(nonoverlapping.bytes.is_empty());
     }
 
     #[test]
@@ -1767,7 +2174,7 @@ mod tests {
             collection_name: "collection",
             sample_name: "sample",
             block_group_name: None,
-            query_window: None,
+            query: None,
             node_filter: &node_filter,
             entry: &entry,
         };
@@ -1781,7 +2188,7 @@ mod tests {
         assert!(result.index_available);
         assert!(cached_result.index_available);
         assert!(result.track.annotations.is_empty());
-        assert_eq!(result.loaded_window, None);
+        assert_eq!(result.covered_positions, None);
         let cache_path = remote_annotation_cache_path(
             context.workspace(),
             &index_file_addition,
@@ -1819,7 +2226,7 @@ mod tests {
             collection_name: "collection",
             sample_name: "sample",
             block_group_name: None,
-            query_window: None,
+            query: None,
             node_filter: &node_filter,
             entry: &entry,
         };
@@ -1881,7 +2288,7 @@ mod tests {
             collection_name: "collection",
             sample_name: "sample",
             block_group_name: None,
-            query_window: None,
+            query: None,
             node_filter: &node_filter,
             entry: &entry,
         };
@@ -1925,13 +2332,18 @@ mod tests {
             AnnotationCoordinateIndex::Tabix(
                 tabix::fs::read(&index_path).expect("should read tabix index"),
             ),
-            "chr22",
-            (16_050_074, 16_050_120),
+            &IndexedRead {
+                reference_name: "chr22",
+                // The fixture's records put their position in the second column, as BED does.
+                file_type: FileTypes::Bed,
+                checksum: None,
+                query: AnnotationQuery::Window(16_050_074, 16_050_120),
+            },
         )
         .expect("should retry the indexed query from a cached file");
         server.join().expect("should finish HTTP server");
 
-        let records = String::from_utf8(bytes).expect("should return text records");
+        let records = String::from_utf8(bytes.bytes).expect("should return text records");
         assert!(records.contains("chr22\t16050075"));
         assert!(records.contains("chr22\t16050115"));
 
@@ -1950,11 +2362,16 @@ mod tests {
             AnnotationCoordinateIndex::Tabix(
                 tabix::fs::read(index_path).expect("should reread tabix index"),
             ),
-            "chr22",
-            (16_050_074, 16_050_120),
+            &IndexedRead {
+                reference_name: "chr22",
+                // The fixture's records put their position in the second column, as BED does.
+                file_type: FileTypes::Bed,
+                checksum: None,
+                query: AnnotationQuery::Window(16_050_074, 16_050_120),
+            },
         )
         .expect("should reuse the cached file");
-        assert!(!cached_bytes.is_empty());
+        assert!(!cached_bytes.bytes.is_empty());
     }
 
     fn setup_versioned_annotation_assets() -> (TestContext, tempfile::TempDir, String, String) {
@@ -2071,7 +2488,7 @@ mod tests {
             collection_name: "test",
             sample_name: Sample::DEFAULT_NAME,
             block_group_name: Some("m123"),
-            query_window: Some((0, 34)),
+            query: Some(AnnotationQuery::Window(0, 34)),
             node_filter: &node_filter,
             entry: &entry,
         })
@@ -2088,6 +2505,120 @@ mod tests {
                 .any(|annotation| annotation.name == "gene-a0001"),
             "retained annotation should contain gene-a0001"
         );
+    }
+
+    #[test]
+    fn test_annotation_query_window_past_the_index_range_is_clamped() {
+        let (context, _annotation_directory, _annotation_path, _index_path) =
+            setup_versioned_annotation_assets();
+        let conn = context.graph().conn();
+        let entry = load_annotation_file_entries(conn, None)
+            .into_iter()
+            .find(|entry| entry.name.as_deref() == Some("genes"))
+            .expect("should find committed annotation entry");
+        let node_filter = HashSet::new();
+        let result = load_annotation_file_track(&AnnotationFileTrackRequest {
+            conn,
+            history_ref: None,
+            workspace: context.workspace(),
+            collection_name: "test",
+            sample_name: Sample::DEFAULT_NAME,
+            block_group_name: Some("m123"),
+            query: Some(AnnotationQuery::Window(0, 1 << 40)),
+            node_filter: &node_filter,
+            entry: &entry,
+        });
+        assert!(
+            result.is_ok(),
+            "a window past the index's range should not fail: {:?}",
+            result.err()
+        );
+    }
+
+    /// An indexed BED of `features`, given as sorted `(start, end)` pairs. The index's chunks
+    /// are 16,384 bp wide.
+    fn indexed_bed(features: &[(usize, usize)]) -> (Vec<u8>, tabix::Index) {
+        let mut writer = bgzf::io::Writer::new(Vec::new());
+        let mut indexer = tabix::index::Indexer::default();
+        indexer.set_header(csi::binning_index::index::header::Builder::bed().build());
+        for &(start, end) in features {
+            let chunk_start = writer.virtual_position();
+            writeln!(writer, "chr1\t{start}\t{end}\tfeature").expect("should write the BED record");
+            indexer
+                .add_record(
+                    "chr1",
+                    Position::try_from(start + 1).expect("should create the start"),
+                    Position::try_from(end).expect("should create the end"),
+                    csi::binning_index::index::reference_sequence::bin::Chunk::new(
+                        chunk_start,
+                        writer.virtual_position(),
+                    ),
+                )
+                .expect("should index the BED record");
+        }
+        let bytes = writer.finish().expect("should finish the BED file");
+        (bytes, indexer.build())
+    }
+
+    fn read_around(features: &[(usize, usize)], position: i64) -> (Vec<i64>, (i64, i64)) {
+        let (bytes, index) = indexed_bed(features);
+        let read = IndexedRead {
+            reference_name: "chr1",
+            file_type: FileTypes::Bed,
+            checksum: None,
+            query: AnnotationQuery::Around {
+                position,
+                path_length: 1_000_000,
+            },
+        };
+        let records = load_coordinate_region_bytes(Cursor::new(bytes), index, &read)
+            .expect("should query the BED file");
+        (
+            record_starts(&records.bytes, FileTypes::Bed).collect(),
+            records.covered_positions,
+        )
+    }
+
+    fn evenly_spaced() -> Vec<(usize, usize)> {
+        (0..1_000)
+            .map(|feature| (feature * 1_000, feature * 1_000 + 10))
+            .collect()
+    }
+
+    #[test]
+    fn test_read_around_a_position_takes_its_index_chunk_and_both_neighbors() {
+        let (starts, covered) = read_around(&evenly_spaced(), 500_000);
+        // Position 500,000 is in chunk 30, so chunks 29 to 31 are read.
+        let expected: Vec<i64> = (476..525).map(|feature| feature * 1_000).collect();
+        assert_eq!(starts, expected);
+        assert_eq!(covered, (30 * 16_384, 31 * 16_384 - 1));
+    }
+
+    #[test]
+    fn test_read_around_the_ends_of_the_path_never_reloads_past_them() {
+        let (starts, (low, high)) = read_around(&evenly_spaced(), 0);
+        assert_eq!((starts[0], starts.last()), (0, Some(&32_000)));
+        assert_eq!(low, i64::MIN);
+        assert_eq!(high, 16_383);
+
+        let (starts, (low, high)) = read_around(&evenly_spaced(), 1_000_000);
+        assert_eq!(starts.last(), Some(&999_000));
+        assert_eq!(low, 61 * 16_384);
+        assert_eq!(high, i64::MAX);
+    }
+
+    #[test]
+    fn test_read_around_a_position_reaches_across_empty_chunks() {
+        let features = [(100, 200), (500_000, 500_100), (900_000, 900_100)];
+        let (starts, _) = read_around(&features, 500_000);
+        assert_eq!(starts, [100, 500_000, 900_000]);
+    }
+
+    #[test]
+    fn test_read_around_a_position_returns_a_record_spanning_chunks_once() {
+        let features = [(470_000, 530_000), (500_000, 500_100)];
+        let (starts, _) = read_around(&features, 500_000);
+        assert_eq!(starts, [470_000, 500_000]);
     }
 
     #[test]
@@ -2120,7 +2651,7 @@ mod tests {
             collection_name: "test",
             sample_name: Sample::DEFAULT_NAME,
             block_group_name: Some("m123"),
-            query_window: Some((0, 34)),
+            query: Some(AnnotationQuery::Window(0, 34)),
             node_filter: &node_filter,
             entry: &entry,
         })
@@ -2137,5 +2668,170 @@ mod tests {
                 .any(|annotation| annotation.name == "gene-a0001"),
             "retained annotation should contain gene-a0001"
         );
+    }
+
+    /// The features a file draws on a graph of one 240 bp sequence, as `(name, segments)`.
+    fn load_file_features(file_name: &str, records: &str) -> Vec<(String, Vec<(i64, i64)>)> {
+        let context = setup_gen_on_disk();
+        let directory = tempdir().expect("should create the input directory");
+        let fasta_path = directory.path().join("chr1.fa");
+        fs::write(&fasta_path, format!(">chr1\n{}\n", "ACGT".repeat(60)))
+            .expect("should write the FASTA");
+        import_fasta(
+            &context,
+            &fasta_path
+                .to_str()
+                .expect("should encode the path")
+                .to_string(),
+            "test",
+            Sample::DEFAULT_NAME,
+            None,
+            None,
+        )
+        .expect("should import the FASTA");
+        let annotation_path = directory.path().join(file_name);
+        fs::write(&annotation_path, records).expect("should write the annotations");
+        add_annotation_file(
+            &context,
+            annotation_path.to_str().expect("should encode the path"),
+            None,
+            None,
+            Some(file_name),
+            None,
+            AnnotationFileChecksumOverrides::default(),
+        )
+        .expect("should record the annotation file");
+        let conn = context.graph().conn();
+        let block_group = Sample::get_block_groups(conn, "test", Sample::DEFAULT_NAME, None)
+            .into_iter()
+            .next()
+            .expect("should import one block group");
+        let node_filter = BlockGroup::get_graph(conn, context.workspace(), &block_group.id, None)
+            .expect("should load the graph")
+            .nodes()
+            .map(|node| node.node_id)
+            .collect::<HashSet<_>>();
+        let entry = load_annotation_file_entries(conn, None)
+            .into_iter()
+            .next()
+            .expect("should list the file");
+        let loaded = load_annotation_file_track(&AnnotationFileTrackRequest {
+            conn,
+            history_ref: None,
+            workspace: context.workspace(),
+            collection_name: "test",
+            sample_name: Sample::DEFAULT_NAME,
+            block_group_name: Some(&block_group.name),
+            query: Some(AnnotationQuery::Window(0, 240)),
+            node_filter: &node_filter,
+            entry: &entry,
+        })
+        .expect("should load the file");
+        let mut features = loaded
+            .track
+            .annotations
+            .into_iter()
+            .map(|span| {
+                let segments = span
+                    .segments
+                    .iter()
+                    .map(|segment| (segment.range.start, segment.range.end))
+                    .collect();
+                (span.name, segments)
+            })
+            .collect::<Vec<_>>();
+        features.sort();
+        features
+    }
+
+    fn feature(name: &str, start: i64, end: i64) -> (String, Vec<(i64, i64)>) {
+        (name.to_string(), vec![(start, end)])
+    }
+
+    #[test]
+    fn test_gff_records_sharing_a_name_stay_separate_features() {
+        let features = load_file_features(
+            "genes.gff3",
+            concat!(
+                "##gff-version 3\n",
+                "chr1\tt\tgene\t20\t90\t.\t+\t.\tgene=outer\n",
+                "chr1\tt\tgene\t30\t60\t.\t+\t.\tgene=outer\n",
+                "chr1\tt\texon\t100\t120\t.\t+\t.\tName=spliced;ID=one\n",
+                "chr1\tt\texon\t140\t160\t.\t+\t.\tName=spliced;ID=one\n",
+                "chr1\tt\texon\t180\t200\t.\t+\t.\tName=spliced;ID=two\n",
+            ),
+        );
+
+        assert_eq!(
+            features,
+            vec![
+                feature("outer", 19, 90),
+                feature("outer", 29, 60),
+                ("spliced".to_string(), vec![(99, 120), (139, 160)]),
+                feature("spliced", 179, 200),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_bed_records_sharing_a_name_stay_separate_features() {
+        let features = load_file_features(
+            "genes.bed",
+            "chr1\t19\t90\touter\t0\t+\nchr1\t29\t60\touter\t0\t+\n",
+        );
+
+        assert_eq!(
+            features,
+            vec![feature("outer", 19, 90), feature("outer", 29, 60)]
+        );
+    }
+
+    #[test]
+    fn test_a_gene_and_its_coding_sequence_draw_one_bar() {
+        let features = load_file_features(
+            "genes.gff3",
+            concat!(
+                "##gff-version 3\n",
+                "chr1\tt\tsource\t1\t240\t.\t+\t.\torganism=test\n",
+                "chr1\tt\tgene\t20\t90\t.\t+\t.\tgene=thrL\n",
+                "chr1\tt\tCDS\t20\t90\t.\t+\t0\tgene=thrL;product=leader\n",
+                "chr1\tt\tgene\t100\t200\t.\t+\t.\tgene=thrA\n",
+                "chr1\tt\tCDS\t100\t150\t.\t+\t0\tgene=thrA\n",
+                "chr1\tt\tgene\t210\t230\t.\t+\t.\tgene=both\n",
+                "chr1\tt\tgene\t210\t230\t.\t-\t.\tgene=both\n",
+            ),
+        );
+
+        assert_eq!(
+            features,
+            vec![
+                feature("both", 209, 230),
+                feature("both", 209, 230),
+                feature("thrA", 99, 150),
+                feature("thrA", 99, 200),
+                feature("thrL", 19, 90),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_features_that_differ_on_an_unloaded_node_both_draw() {
+        let loaded_node = HashId::convert_str("loaded");
+        let unloaded_node = HashId::convert_str("unloaded");
+        let records = format!(
+            "{loaded_node}\tt\tgene\t1\t10\t.\t+\t.\tName=gene;ID=long\n\
+             {unloaded_node}\tt\tgene\t1\t5\t.\t+\t.\tName=gene;ID=long\n\
+             {loaded_node}\tt\tgene\t1\t10\t.\t+\t.\tName=gene;ID=short\n"
+        );
+
+        let spans = parse_translated_gff(
+            Cursor::new(records),
+            &HashSet::from([loaded_node]),
+            "genes",
+            HashMap::new(),
+        );
+
+        assert_eq!(spans.len(), 2);
+        assert!(spans.iter().all(|span| span.segments.len() == 1));
     }
 }

@@ -52,7 +52,7 @@ use pyo3::{
 use super::{
     annotation::PyAnnotation,
     block_group::PySequenceGraph,
-    graph_read::{LocusTarget, current_graph, locus_from_region},
+    graph_read::{current_graph, locus_from_region},
     graph_search::PyGraphLocus,
     locus::GraphLocusExt as _,
     position::{Position, adjacent_blocks, is_routing_block, require_blocks},
@@ -813,44 +813,26 @@ pub(crate) fn edit_sequence_graph(
     request: &EditRequest<'_>,
 ) -> PyResult<Option<GraphLocus>> {
     let context = sequence_graph.require_context(request.kind.verb())?;
-    let target = resolve_target(
-        context,
-        target,
-        &sequence_graph.collection_name,
-        &sequence_graph.sample_name,
-    )?;
-    if let Some(block_group_id) = target.block_group_id
-        && block_group_id != sequence_graph.id
-    {
-        return Err(PyValueError::new_err(format!(
-            "region resolves outside sequence graph '{}'",
-            sequence_graph.name
-        )));
-    }
-    apply_edit(context, &sequence_graph.id, &target.locus, request)
+    let target = target_locus(context, target, &sequence_graph.id)?;
+    apply_edit(context, &sequence_graph.id, &target, request)
 }
 
-fn resolve_target(
+fn target_locus(
     context: &DbContext,
     target: &Bound<'_, PyAny>,
-    collection_name: &str,
-    sample_name: &str,
-) -> PyResult<LocusTarget> {
-    let locus = if let Ok(annotation) = target.extract::<PyRef<PyAnnotation>>() {
-        annotation.graph_locus()
+    block_group_id: &HashId,
+) -> PyResult<GraphLocus> {
+    if let Ok(annotation) = target.extract::<PyRef<PyAnnotation>>() {
+        Ok(annotation.graph_locus())
     } else if let Ok(locus) = target.extract::<PyRef<PyGraphLocus>>() {
-        locus.graph_locus()
+        Ok(locus.graph_locus())
     } else if let Ok(region) = target.extract::<&str>() {
-        return locus_from_region(context, region, collection_name, sample_name);
+        locus_from_region(context, region, block_group_id, &[])
     } else {
-        return Err(PyTypeError::new_err(
+        Err(PyTypeError::new_err(
             "edit target must be a region string, Locus, or Annotation",
-        ));
-    };
-    Ok(LocusTarget {
-        locus,
-        block_group_id: None,
-    })
+        ))
+    }
 }
 
 fn apply_edit(

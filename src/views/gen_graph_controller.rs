@@ -9,7 +9,7 @@
 //! nothing.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     error::Error,
     sync::Arc,
 };
@@ -19,6 +19,7 @@ use gen_graph::{GenGraph, GraphNode};
 use gen_models::{block_group::BlockGroup, path::Path, port_crawl::LocateError};
 use gen_tui::{
     crawl::GraphSource,
+    geometry::Point,
     graph_view::{GraphView, GraphViewState},
     highlight_style::{LineStyle, PathStyle},
     key_event::{KeyCode, KeyEvent},
@@ -30,6 +31,7 @@ use gen_tui::{
     theme::current_theme,
 };
 use log::warn;
+use petgraph::Direction;
 use ratatui::{
     Frame,
     buffer::Buffer,
@@ -40,7 +42,7 @@ use ratatui::{
 
 use crate::views::{
     annotation_groups::{AnnotationGroupEntry, load_annotation_group_entries},
-    annotations::{AnnotationGroupTrackRequest, load_annotations_for_group},
+    annotations::{AnnotationGroupTrackRequest, AnnotationQuery, load_annotations_for_group},
     gen_graph_widget::{
         self, AlignedPath, AnnotationLabels, AnnotationStarts, NodeAnnotationLayer, OverlayInputs,
         SendSyncZoomLevels, TRUNCATED_ZOOM_LEVEL, align_zoom_levels,
@@ -445,7 +447,7 @@ impl GenGraphController {
     pub fn open_block_group(&mut self, block_group_id: &HashId) -> Result<(), Box<dyn Error>> {
         let history_ref = self.history_ref.as_deref();
         let block_group =
-            BlockGroup::get_by_id(self.database.connection()?, block_group_id, history_ref)?;
+            BlockGroup::get_by_id(&*self.database.connection()?, block_group_id, history_ref)?;
         let loaded = load_block_group_graph(
             &mut self.database,
             block_group_id,
@@ -469,15 +471,16 @@ impl GenGraphController {
         self.engine
             .set_order_hint(Arc::new(move |node| ordering_path.path_position(&node)));
         let conn = self.database.connection()?;
-        let current_path = BlockGroup::get_current_path(conn, block_group_id, history_ref)
+        let current_path = BlockGroup::get_current_path(&conn, block_group_id, history_ref)
             .ok()
-            .map(|path| PathMembership::load(conn, &path.id, history_ref));
+            .map(|path| PathMembership::load(&conn, &path.id, history_ref));
+        drop(conn);
         self.ordering_path.set(current_path.clone());
         self.aligned_path
             .set(current_path.filter(|_| self.align_current_path));
         self.dimming = GraphDimming::default();
         self.annotation_group_entries =
-            load_annotation_group_entries(self.database.connection()?, &block_group, history_ref);
+            load_annotation_group_entries(&*self.database.connection()?, &block_group, history_ref);
         self.block_group = Some(block_group);
         self.annotation_groups_batch = None;
         self.paths.clear();
@@ -506,6 +509,11 @@ impl GenGraphController {
     /// The open block group's annotation groups, whether or not they are switched on.
     pub fn annotation_group_entries(&self) -> &[AnnotationGroupEntry] {
         &self.annotation_group_entries
+    }
+
+    /// Whether annotation group `group_id` (an entry id) is switched on.
+    pub fn annotation_group_enabled(&self, group_id: &str) -> bool {
+        !self.disabled_annotation_groups.contains(group_id)
     }
 
     /// Switch annotation group `group_id` (an entry id) on or off. Switching it off removes
@@ -824,7 +832,7 @@ impl GenGraphController {
     pub fn add_path(&mut self, path: &Path) {
         match self.database.connection() {
             Ok(conn) => self.paths.push(PathMembership::load(
-                conn,
+                &conn,
                 &path.id,
                 self.history_ref.as_deref(),
             )),
@@ -870,8 +878,12 @@ impl GenGraphController {
                 .connection()
                 .map_err(|error| error.to_string())
                 .and_then(|conn| {
-                    BlockGroup::get_current_path(conn, &block_group.id, self.history_ref.as_deref())
-                        .map_err(|error| error.to_string())
+                    BlockGroup::get_current_path(
+                        &conn,
+                        &block_group.id,
+                        self.history_ref.as_deref(),
+                    )
+                    .map_err(|error| error.to_string())
                 });
             match current_path {
                 Ok(path) => self.add_path(&path),
@@ -1028,7 +1040,7 @@ impl GenGraphController {
                 continue;
             }
             let spans = match load_annotations_for_group(&AnnotationGroupTrackRequest {
-                conn,
+                conn: &conn,
                 history_ref: self.history_ref.as_deref(),
                 entry,
                 projection_graph: self.engine.graph(),
@@ -1093,30 +1105,7 @@ impl GenGraphController {
             height: full_area.height - scale_rows,
             ..full_area
         };
-        // Re-register overlay highlights and refill the node annotation flags only when the
-        // overlay set, the zoom level, the loaded graph, or how annotations are drawn changed
-        // since they were last registered.
-        let overlay_inputs = OverlayInputs::current(&self.engine, &self.view_state);
-        if self.overlays_dirty || self.applied_overlay_inputs != Some(overlay_inputs) {
-            reapply_overlays(
-                &self.engine,
-                &mut self.view_state,
-                &self.zoom_levels,
-                &mut self.overlays,
-                &mut self.annotation_colors,
-            );
-            self.annotation_starts = AnnotationStarts::new(&self.engine, &self.overlays);
-            update_node_annotations(&self.node_annotations, &self.engine, &self.overlays);
-            highlight_target_loci(
-                self.engine.graph(),
-                &mut self.view_state,
-                &self.zoom_levels,
-                &self.overlays,
-            );
-            self.overlays_dirty = false;
-            self.applied_overlay_inputs = Some(overlay_inputs);
-            self.labelled_overlay_inputs = None;
-        }
+        self.apply_overlays();
 
         let active_renderer = &self.zoom_levels[self.view_state.zoom_index].1;
         let view = GraphView::new(&mut self.engine, active_renderer).style(style);
@@ -1159,6 +1148,125 @@ impl GenGraphController {
                 self.scale_line_row(buffer, full_area, area),
             );
         }
+    }
+
+    /// Re-register overlay highlights and refill the node annotation flags, but only when the
+    /// overlay set, the zoom level, the loaded graph, or how annotations are drawn changed
+    /// since they were last registered.
+    fn apply_overlays(&mut self) {
+        let overlay_inputs = OverlayInputs::current(&self.engine, &self.view_state);
+        if !self.overlays_dirty && self.applied_overlay_inputs == Some(overlay_inputs) {
+            return;
+        }
+        reapply_overlays(
+            &self.engine,
+            &mut self.view_state,
+            &self.zoom_levels,
+            &mut self.overlays,
+            &mut self.annotation_colors,
+        );
+        self.annotation_starts = AnnotationStarts::new(&self.engine, &self.overlays);
+        update_node_annotations(&self.node_annotations, &self.engine, &self.overlays);
+        highlight_target_loci(
+            self.engine.graph(),
+            &mut self.view_state,
+            &self.zoom_levels,
+            &self.overlays,
+        );
+        self.overlays_dirty = false;
+        self.applied_overlay_inputs = Some(overlay_inputs);
+        self.labelled_overlay_inputs = None;
+    }
+
+    /// Change the overlays while keeping the cursor and camera on the sequence they were on.
+    /// Compact nodes are as wide as their annotations make them, so swapping in another stretch
+    /// of a track would otherwise slide the view somewhere else.
+    pub fn change_overlays_in_place<T>(
+        &mut self,
+        change: impl FnOnce(&mut Vec<GraphOverlay>) -> T,
+    ) -> T {
+        self.change_in_place(|controller| change(controller.overlays_mut()))
+    }
+
+    /// [`Self::change_overlays_in_place`] for a change that goes through the controller, such
+    /// as switching an annotation group.
+    pub fn change_in_place<T>(&mut self, change: impl FnOnce(&mut Self) -> T) -> T {
+        let offsets = self.capture_view_offsets();
+        let result = change(self);
+        self.apply_overlays();
+        self.restore_view_offsets(offsets);
+        result
+    }
+
+    /// What to read of an indexed annotation file for where the reader is: the records around
+    /// their position on the current path, or around its start before the first draw. `None`
+    /// without a current path, or when the graph has been dragged out of view, so that what is
+    /// loaded stays.
+    pub fn annotation_query(&self) -> Option<AnnotationQuery> {
+        let membership = self.ordering_path.membership()?;
+        let position = if self.view_state.frame.is_empty() {
+            0
+        } else {
+            let (node, offset) = self.viewed_offset()?;
+            self.path_position_near(node, offset)?
+        };
+        Some(AnnotationQuery::Around {
+            position,
+            path_length: membership.length(),
+        })
+    }
+
+    /// The node and node-local offset the reader is looking at: the cursor while it is on
+    /// screen, and otherwise (a drag leaves it behind) the middle of the view.
+    fn viewed_offset(&self) -> Option<(GraphNode, i64)> {
+        let area = self.view_state.last_area();
+        let (width, height) = (i64::from(area.width), i64::from(area.height));
+        let frame = &self.view_state.frame;
+        let on_screen_cursor = self.view_state.cursor.node.and_then(|node| {
+            let rect = frame.rect_of(node)?;
+            let column = self.cursor_column(&node);
+            let visible = (0..width).contains(&(rect.left() + column))
+                && rect.top() >= 0
+                && rect.bottom() < height;
+            visible.then_some((node, column))
+        });
+        let (node, column) = on_screen_cursor.or_else(|| {
+            let node = frame.closest(Point::new(width / 2, height / 2))?;
+            let rect = frame.rect_of(node)?;
+            let column = (width / 2 - rect.left()).clamp(0, rect.right() - rect.left());
+            Some((node, column))
+        })?;
+        Some((node, self.offset_at_column(&node, column)))
+    }
+
+    /// The current path position of `offset` in `node`, or for a node off the path, of the
+    /// point where the nearest walk through the graph joins it.
+    fn path_position_near(&self, node: GraphNode, offset: i64) -> Option<i64> {
+        if let Some(start) = self.ordering_path.path_position(&node) {
+            return Some(start + offset);
+        }
+        let graph = self.engine.graph();
+        let mut seen = HashSet::from([node]);
+        let mut queue = VecDeque::from([node]);
+        while let Some(current) = queue.pop_front() {
+            for direction in [Direction::Incoming, Direction::Outgoing] {
+                for neighbor in graph.neighbors_directed(current, direction) {
+                    if !seen.insert(neighbor) {
+                        continue;
+                    }
+                    if let Some(start) = self.ordering_path.path_position(&neighbor) {
+                        // The walk leaves a predecessor at its end and enters a successor at
+                        // its start.
+                        return Some(match direction {
+                            Direction::Incoming => start + neighbor.length(),
+                            Direction::Outgoing => start,
+                        });
+                    }
+                    queue.push_back(neighbor);
+                }
+            }
+        }
+        None
     }
 
     /// Draw the graph alone into `area`, without the cursor or annotation names.
@@ -1264,8 +1372,8 @@ pub(crate) fn teleport_through_wormhole<S: GraphSource<ProjectedGraph>>(
 
 #[cfg(test)]
 mod tests {
-    use gen_core::Workspace;
-    use gen_models::{db::get_connection, path::Path};
+    use gen_core::{HashId, Workspace};
+    use gen_models::{db::get_connection, path::Path, sequence::Sequence};
     use gen_tui::{
         LayoutMode, VerticalAnchor,
         highlight_style::LineStyle,
@@ -1281,12 +1389,16 @@ mod tests {
     };
 
     use super::{GenGraphController, GraphKeyOutcome, lowest_buffer_row};
-    use crate::views::{
-        gen_graph_widget::{FULL_ZOOM_LEVEL, TRUNCATED_ZOOM_LEVEL},
-        graph_database::GraphDatabase,
-        graph_overlay::has_path_overlay,
-        lazy_graph_source::tests::setup_labelled_chain_block_group,
-        path_scale::ScalePlacement,
+    use crate::{
+        test_helpers::{setup_block_group, setup_gen_on_disk},
+        views::{
+            annotations::AnnotationQuery,
+            gen_graph_widget::{FULL_ZOOM_LEVEL, TRUNCATED_ZOOM_LEVEL},
+            graph_database::GraphDatabase,
+            graph_overlay::has_path_overlay,
+            lazy_graph_source::tests::setup_labelled_chain_block_group,
+            path_scale::ScalePlacement,
+        },
     };
 
     fn draw(controller: &mut GenGraphController, terminal: &mut Terminal<TestBackend>) {
@@ -1297,6 +1409,46 @@ mod tests {
             })
             .expect("should draw the graph");
         controller.sync_active_world();
+    }
+
+    #[test]
+    fn test_annotation_query_follows_the_cursor_along_the_current_path() {
+        let context = setup_gen_on_disk();
+        let conn = context.graph().conn();
+        let (block_group_id, _) = setup_block_group(conn);
+        let mut controller = GenGraphController::for_block_group(
+            GraphDatabase::for_connection(conn, context.workspace())
+                .expect("should open the graph database"),
+            &block_group_id,
+            None,
+        )
+        .expect("should load the block group");
+        let mut terminal =
+            Terminal::new(TestBackend::new(60, 12)).expect("should create the terminal");
+        draw(&mut controller, &mut terminal);
+        let around = |position| {
+            Some(AnnotationQuery::Around {
+                position,
+                path_length: 40,
+            })
+        };
+        assert_eq!(controller.annotation_query(), around(0));
+
+        // The path runs through four 10 bp nodes, so base 5 of the last one is at 35 even
+        // though no node's own coordinates go past 10.
+        let last_node = HashId::convert_str(&format!(
+            "test-g-node.{}",
+            Sequence::new()
+                .sequence_type("DNA")
+                .sequence("AAAAAAAAAA")
+                .build()
+                .hash
+        ));
+        controller
+            .go_to_coordinate(last_node, 5, true)
+            .expect("should go to the last node");
+        draw(&mut controller, &mut terminal);
+        assert_eq!(controller.annotation_query(), around(35));
     }
 
     #[test]

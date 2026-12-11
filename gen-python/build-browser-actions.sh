@@ -45,7 +45,7 @@ declare -a rustflags=(
     -C 'link-arg=-sEXIT_RUNTIME=0'
     -C 'link-arg=-sALLOW_MEMORY_GROWTH=1'
     -C 'link-arg=-sENVIRONMENT=web,worker'
-    -C 'link-arg=-sEXPORTED_FUNCTIONS=["_main","_genhub_repository_command","_genhub_free_string","_malloc","_free"]'
+    -C 'link-arg=-sEXPORTED_FUNCTIONS=["_main","_genhub_repository_command","_genhub_viewer_command","_genhub_free_string","_malloc","_free"]'
     -C 'link-arg=-sEXPORTED_RUNTIME_METHODS=["UTF8ToString","stringToNewUTF8"]'
 )
 if [[ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]]; then

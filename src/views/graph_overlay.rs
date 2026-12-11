@@ -146,6 +146,15 @@ impl PathMembership {
         }
     }
 
+    /// The number of bases along the path.
+    pub fn length(&self) -> i64 {
+        self.node_ranges
+            .values()
+            .flatten()
+            .map(|range| range.sequence_end - range.sequence_start)
+            .sum()
+    }
+
     /// Whether the path has no edges at all.
     pub fn is_empty(&self) -> bool {
         self.edge_ids.is_empty()

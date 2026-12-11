@@ -664,10 +664,11 @@ class GraphWidget(anywidget.AnyWidget):
     # ── Track API ─────────────────────────────────────────────────────────
 
     def show_track(self, name: str) -> Self:
-        """Load and display a DB-stored annotation group by name.
+        """Load and display an annotation group or annotation file by name.
 
-        See :attr:`tracks` for the full list of group names available to
-        this widget's sequence graph.
+        Annotation groups stored in the database are shown when a graph is plotted.
+        Annotation files are not, because a file does not record which sample it was
+        written against; this switches one on. See :attr:`tracks` for the names.
         """
         if self._frozen:
             return self
@@ -685,11 +686,12 @@ class GraphWidget(anywidget.AnyWidget):
 
     @property
     def tracks(self) -> list:
-        """Every annotation-group name visible to this widget's sequence graph.
+        """Every annotation group and annotation file name this widget can show.
 
         This is the full menu of names that can be passed to
-        :meth:`show_track` — its own group plus any inherited from ancestor
-        samples — independent of which tracks are currently displayed.
+        :meth:`show_track` — the graph's own group, any inherited from ancestor
+        samples, and the repository's annotation files — independent of which
+        tracks are currently displayed.
         """
         return self._controller.track_names
 

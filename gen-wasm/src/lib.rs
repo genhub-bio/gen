@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(target_os = "emscripten")]
 use sha2::{Digest, Sha256};
 
+mod viewer;
+
 #[cfg(any(target_os = "emscripten", test))]
 const DEFAULT_BRANCH: &str = "main";
 #[cfg(target_os = "emscripten")]
@@ -109,6 +111,22 @@ pub unsafe extern "C" fn genhub_repository_command(request: *const c_char) -> *m
         Err(_) => ActionResponse::failure("Invalid repository action request"),
     };
     response_pointer(response)
+}
+
+/// Run one graph viewer command, the interactive counterpart of `genhub_repository_command`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn genhub_viewer_command(request: *const c_char) -> *mut c_char {
+    let response = if request.is_null() {
+        "{\"ok\":false,\"error\":\"Invalid graph viewer request\"}".to_string()
+    } else {
+        match unsafe { CStr::from_ptr(request) }.to_str() {
+            Ok(request) => viewer::run_viewer_request(request),
+            Err(_) => "{\"ok\":false,\"error\":\"Invalid graph viewer request\"}".to_string(),
+        }
+    };
+    CString::new(response)
+        .map(CString::into_raw)
+        .unwrap_or(ptr::null_mut())
 }
 
 #[unsafe(no_mangle)]
@@ -555,7 +573,11 @@ fn push_branch_with_published_assets(workspace: &Workspace, branch: &str) -> Res
 }
 
 #[cfg(target_os = "emscripten")]
-fn repository_url(server_url: &str, namespace: &str, slug: &str) -> Result<String, String> {
+pub(crate) fn repository_url(
+    server_url: &str,
+    namespace: &str,
+    slug: &str,
+) -> Result<String, String> {
     checked_path_segment(namespace)?;
     checked_path_segment(slug)?;
     let mut server_url =
@@ -587,7 +609,7 @@ fn checked_path_segment(value: &str) -> Result<(), String> {
 }
 
 #[cfg(any(target_os = "emscripten", test))]
-fn checked_branch(value: &str) -> Result<String, String> {
+pub(crate) fn checked_branch(value: &str) -> Result<String, String> {
     if value.trim().is_empty() || value.chars().any(char::is_control) {
         return Err("Branch name is invalid".to_string());
     }

@@ -1,0 +1,98 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>gen viewer test</title>
+<body style="background:#111;color:#ddd;font:14px monospace">
+<form id="search" style="margin-bottom:8px">
+  <input id="query" placeholder="region, e.g. chr1:100-200 or a gene" size="40">
+  <button>search</button> <span id="matches"></span>
+</form>
+<div id="tracks" style="margin-bottom:8px"></div>
+<div id="log"></div><img id="frame" style="image-rendering:pixelated;max-width:100%">
+<script type="module">
+const log = (m) => { document.getElementById("log").append(m + "\n"); };
+document.getElementById("log").style.whiteSpace = "pre";
+const worker = new Worker("./worker.mjs", { type: "module" });
+let next = 0; const pending = new Map();
+worker.onmessage = ({ data }) => {
+  if (data.type === "log") log(`${data.label}: ${data.ms} ms`);
+  else if (data.type === "result") pending.get(data.id)?.resolve(data.value);
+  else if (data.type === "error") (pending.get(data.id)?.reject ?? ((e) => log("ERROR " + e.message)))(new Error(data.message));
+  else if (data.type === "ready") window.__ready(true);
+};
+const call = (name, ...args) => new Promise((resolve, reject) => {
+  const id = ++next; pending.set(id, { resolve, reject });
+  worker.postMessage({ call: name, args, id });
+});
+const ready = new Promise((r) => (window.__ready = r));
+worker.postMessage({ type: "init", serverUrl: location.origin });
+window.viewer = { call };
+let viewerId;
+let lastQuery;
+const draw = async () => {
+  const png = await call("renderViewer", viewerId, { cols: 120, rows: 30, scale: 1, fullViewport: true });
+  document.getElementById("frame").src = URL.createObjectURL(new Blob([png], { type: "image/png" }));
+  return png.length;
+};
+const listTracks = async () => {
+  const { tracks } = await call("listViewerTracks", viewerId);
+  document.getElementById("tracks").replaceChildren(...tracks.map((track) => {
+    const label = document.createElement("label");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = track.enabled;
+    box.onchange = async () => {
+      try {
+        await call("setViewerTrack", viewerId, track.kind, track.id, box.checked);
+      } catch (error) {
+        box.checked = !box.checked;
+        log("ERROR " + error.message);
+      }
+      await draw();
+      // Search covers only the ticked tracks, so the listed matches are out of date.
+      if (lastQuery) await listMatches(lastQuery).catch(() => {});
+    };
+    label.append(box, ` ${track.name} (${track.kind}) `);
+    return label;
+  }));
+  return tracks;
+};
+window.listTracks = listTracks;
+window.run = async (open) => {
+  await ready;
+  const opened = await call("openViewer", open);
+  viewerId = opened.viewerId;
+  const bytes = await draw();
+  await listTracks();
+  return { opened, bytes };
+};
+const listMatches = async (query) => {
+  lastQuery = query;
+  const list = document.getElementById("matches");
+  let matches;
+  try {
+    ({ matches } = await call("searchViewer", viewerId, query));
+  } catch (error) {
+    list.replaceChildren(error.message);
+    throw error;
+  }
+  list.replaceChildren(...matches.map((match) => {
+    const button = document.createElement("button");
+    button.textContent = `${match.label}${match.onThisPage ? "" : ` [${match.blockGroup}]`}`;
+    button.onclick = async () => { await call("selectViewerMatch", viewerId, match.index); await draw(); };
+    return button;
+  }));
+  return matches;
+};
+window.search = async (query, index = 0) => {
+  const matches = await listMatches(query);
+  if (matches[index]) {
+    await call("selectViewerMatch", viewerId, matches[index].index);
+    await draw();
+  }
+  return matches;
+};
+document.getElementById("search").onsubmit = (event) => {
+  event.preventDefault();
+  window.search(document.getElementById("query").value).catch((e) => log("ERROR " + e.message));
+};
+</script>

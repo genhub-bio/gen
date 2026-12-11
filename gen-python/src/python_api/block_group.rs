@@ -20,7 +20,7 @@ use r#gen::{
     views::{
         annotation_files::load_annotation_file_entries,
         annotation_track::annotation_segments_from_graph_locus,
-        annotations::{AnnotationFileTrackRequest, load_annotation_file_track},
+        annotations::{AnnotationFileTrackRequest, AnnotationQuery, load_annotation_file_track},
     },
 };
 use gen_annotations::projection::annotation_segments;
@@ -138,7 +138,7 @@ pub struct PySequenceGraph {
 impl PySequenceGraph {
     /// Features of every annotation file in the repository that land on this graph.
     ///
-    /// Unlike the widget, which reads indexed files a viewport at a time, this reads each file
+    /// Unlike the widget, which reads indexed files around the reader's position, this reads each file
     /// across the whole graph so callers can filter by name. A file that can't be read is
     /// skipped so one missing file doesn't hide the database annotations.
     fn file_annotations(&self, context: &DbContext) -> PyResult<Vec<PyAnnotation>> {
@@ -150,20 +150,6 @@ impl PySequenceGraph {
             .filter(|node| !is_start_node(node.node_id) && !is_end_node(node.node_id))
             .map(|node| node.node_id)
             .collect();
-        let Some(start) = graph
-            .nodes()
-            .filter(|node| node_filter.contains(&node.node_id))
-            .map(|node| node.sequence_start)
-            .min()
-        else {
-            return Ok(Vec::new());
-        };
-        let end = graph
-            .nodes()
-            .filter(|node| node_filter.contains(&node.node_id))
-            .map(|node| node.sequence_end)
-            .max()
-            .unwrap_or(start);
         let mut annotations = Vec::new();
         for entry in load_annotation_file_entries(conn, None) {
             let Ok(loaded) = load_annotation_file_track(&AnnotationFileTrackRequest {
@@ -173,19 +159,16 @@ impl PySequenceGraph {
                 collection_name: &self.collection_name,
                 sample_name: &self.sample_name,
                 block_group_name: Some(&self.name),
-                query_window: Some((start, end)),
+                query: Some(AnnotationQuery::Window(0, i64::MAX)),
                 node_filter: &node_filter,
                 entry: &entry,
             }) else {
                 continue;
             };
-            annotations.extend(
-                loaded
-                    .track
-                    .annotations
-                    .iter()
-                    .map(|span| PyAnnotation::from_file_span(span, &entry.display_name, self)),
-            );
+            // Every feature, not only the ones a viewer draws, so callers can filter by type.
+            annotations.extend(loaded.features.iter().map(|feature| {
+                PyAnnotation::from_file_feature(feature, &entry.display_name, self)
+            }));
         }
         Ok(annotations)
     }
@@ -444,7 +427,7 @@ impl PySequenceGraph {
                 "locus needs 0 <= start < end, got start={start}, end={end}"
             )));
         }
-        self.region(&format!("{}:{start}-{end}", self.name))
+        self.region(&format!("{}:{start}-{end}", self.name), None)
     }
 
     /// Resolve a region string (e.g. ``"chr1:100-110"``) to a ``Locus`` in this sequence graph.
@@ -453,19 +436,31 @@ impl PySequenceGraph {
     /// performs no edit — it only looks up the coordinates, for inspection (``.sequence``) or as
     /// an argument to a widget's ``go_to()``. Raises ``ValueError`` if the region cannot be
     /// resolved in this sequence graph.
-    pub fn region(&self, region: &str) -> PyResult<PyGraphLocus> {
+    ///
+    /// Names are looked up in the database. To also find a name from an imported GFF3 or BED
+    /// file, list the file in ``annotation_files``, by the name it was imported under::
+    ///
+    ///     locus = graph.region("thrA", annotation_files=["genes"])
+    ///     graph.replace(locus, "ACGT")
+    ///
+    /// A file says which sequence its coordinates are on but not which sample, so listing it
+    /// asserts that it fits this sequence graph. The name must match exactly, and coordinates
+    /// after it (``"thrA:0-10"``) count from the start of the annotation.
+    #[pyo3(signature = (region, annotation_files=None))]
+    pub fn region(
+        &self,
+        region: &str,
+        annotation_files: Option<Vec<String>>,
+    ) -> PyResult<PyGraphLocus> {
         let context = self.require_context("region()")?;
-        let target = locus_from_region(context, region, &self.collection_name, &self.sample_name)?;
-        if let Some(block_group_id) = target.block_group_id
-            && block_group_id != self.id
-        {
-            return Err(PyValueError::new_err(format!(
-                "region resolves outside sequence graph '{}'",
-                self.name
-            )));
-        }
+        let locus = locus_from_region(
+            context,
+            region,
+            &self.id,
+            &annotation_files.unwrap_or_default(),
+        )?;
         Ok(
-            PyGraphLocus::with_context(target.locus, Some(context.clone()))
+            PyGraphLocus::with_context(locus, Some(context.clone()))
                 .attached_to(Some(self.clone())),
         )
     }
