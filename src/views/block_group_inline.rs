@@ -22,7 +22,7 @@ use ratatui::{
 };
 
 use crate::views::{
-    annotation_files::load_annotation_file_entries,
+    annotation_files::{AnnotationFileEntry, load_annotation_file_entries},
     annotations::{AnnotationFileTrackRequest, load_annotation_file_track},
     block_group::discard_pending_input,
     diff_graph::{DiffLegend, apply_diff_highlights, build_diff_graph_component, handle_diff_key},
@@ -386,14 +386,27 @@ pub struct PlotSize {
 }
 
 /// Write a PNG of a `BlockGroup`'s graph, with annotations, without needing a terminal.
+/// Of the repository's annotation files, only those named in `annotation_files` are drawn.
 pub fn write_block_group_png(
     conn: &GraphConnection,
     workspace: &Workspace,
     block_group_id: HashId,
     history_ref: Option<&str>,
+    annotation_files: &[String],
     size: PlotSize,
     output: &mut impl Write,
 ) -> io::Result<()> {
+    let mut entries = load_annotation_file_entries(conn, history_ref);
+    if let Some(unknown) = annotation_files
+        .iter()
+        .find(|name| !entries.iter().any(|entry| &entry.display_name == *name))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("there is no annotation file named '{unknown}'"),
+        ));
+    }
+    entries.retain(|entry| annotation_files.contains(&entry.display_name));
     // Same defaults as the Python plot: retired edit-site edges are left out of the graph.
     let database = GraphDatabase::for_connection(conn, workspace)
         .map_err(|error| io::Error::other(error.to_string()))?;
@@ -414,6 +427,7 @@ pub fn write_block_group_png(
         workspace,
         &block_group_id,
         history_ref,
+        &entries,
     );
     if redraw {
         Clear.render(area, &mut buffer);
@@ -446,15 +460,16 @@ fn draw_flags_under_nodes(controller: &mut GenGraphController, buffer: &mut Buff
     controller.render_settled(buffer, area, Style::default());
 }
 
-/// Show every annotation file recorded in the repository as an overlay track over the loaded
-/// graph, returning whether any file added annotations. A file that can't be read is skipped so
-/// it doesn't hide the others.
+/// Show the annotation files in `entries` as overlay tracks over the loaded graph, returning
+/// whether any file added annotations. A file that can't be read is skipped so it doesn't hide
+/// the others.
 fn show_annotation_files(
     controller: &mut GenGraphController,
     conn: &GraphConnection,
     workspace: &Workspace,
     block_group_id: &HashId,
     history_ref: Option<&str>,
+    entries: &[AnnotationFileEntry],
 ) -> bool {
     let Ok(block_group) = BlockGroup::get_by_id(conn, block_group_id, history_ref) else {
         return false;
@@ -462,7 +477,7 @@ fn show_annotation_files(
     let node_filter = controller.loaded_node_ids();
     let query = controller.annotation_query();
     let mut shown = false;
-    for entry in load_annotation_file_entries(conn, history_ref) {
+    for entry in entries {
         let Ok(loaded) = load_annotation_file_track(&AnnotationFileTrackRequest {
             conn,
             history_ref,
@@ -472,7 +487,7 @@ fn show_annotation_files(
             block_group_name: Some(&block_group.name),
             query,
             node_filter: &node_filter,
-            entry: &entry,
+            entry,
         }) else {
             continue;
         };
@@ -828,6 +843,7 @@ mod tests {
             &workspace,
             block_group_id,
             None,
+            &[],
             PlotSize {
                 columns: 40,
                 rows: 10,
@@ -861,6 +877,7 @@ mod tests {
                 &workspace,
                 block_group_id,
                 None,
+                &[],
                 PlotSize {
                     columns: 40,
                     rows: 10,

@@ -27,6 +27,7 @@ const ready = new Promise((r) => (window.__ready = r));
 worker.postMessage({ type: "init", serverUrl: location.origin });
 window.viewer = { call };
 let viewerId;
+let lastQuery;
 const draw = async () => {
   const png = await call("renderViewer", viewerId, { cols: 120, rows: 30, scale: 1, fullViewport: true });
   document.getElementById("frame").src = URL.createObjectURL(new Blob([png], { type: "image/png" }));
@@ -47,6 +48,8 @@ const listTracks = async () => {
         log("ERROR " + error.message);
       }
       await draw();
+      // Search covers only the ticked tracks, so the listed matches are out of date.
+      if (lastQuery) await listMatches(lastQuery).catch(() => {});
     };
     label.append(box, ` ${track.name} (${track.kind}) `);
     return label;
@@ -59,19 +62,29 @@ window.run = async (open) => {
   const opened = await call("openViewer", open);
   viewerId = opened.viewerId;
   const bytes = await draw();
-  // Files are loaded by the first draw, so list the tracks after it.
   await listTracks();
   return { opened, bytes };
 };
-window.search = async (query, index = 0) => {
-  const { matches } = await call("searchViewer", viewerId, query);
+const listMatches = async (query) => {
+  lastQuery = query;
   const list = document.getElementById("matches");
+  let matches;
+  try {
+    ({ matches } = await call("searchViewer", viewerId, query));
+  } catch (error) {
+    list.replaceChildren(error.message);
+    throw error;
+  }
   list.replaceChildren(...matches.map((match) => {
     const button = document.createElement("button");
     button.textContent = `${match.label}${match.onThisPage ? "" : ` [${match.blockGroup}]`}`;
     button.onclick = async () => { await call("selectViewerMatch", viewerId, match.index); await draw(); };
     return button;
   }));
+  return matches;
+};
+window.search = async (query, index = 0) => {
+  const matches = await listMatches(query);
   if (matches[index]) {
     await call("selectViewerMatch", viewerId, matches[index].index);
     await draw();

@@ -301,6 +301,7 @@ fn call_cli() -> Result<(), Box<dyn std::error::Error>> {
             full,
             height,
             png,
+            annotation_file,
             png_columns,
             png_rows,
             png_scale,
@@ -381,6 +382,7 @@ fn call_cli() -> Result<(), Box<dyn std::error::Error>> {
                     &workspace,
                     block_group.id,
                     history_ref.as_deref(),
+                    &annotation_file,
                     PlotSize {
                         columns: png_columns,
                         rows: png_rows,

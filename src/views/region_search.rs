@@ -80,6 +80,7 @@ impl RegionSearchContext {
             history_ref: self.history_ref.as_deref(),
             annotation_files: &self.annotation_files,
             active_annotation_files: &self.active_annotation_files,
+            hidden_annotation_groups: &[],
             index_cache,
         }
     }
@@ -251,6 +252,7 @@ impl RegionSearchFixture {
             history_ref: None,
             annotation_files: &self.annotation_files,
             active_annotation_files: &self.active_annotation_files,
+            hidden_annotation_groups: &[],
             index_cache: &self.index_cache,
         }
     }

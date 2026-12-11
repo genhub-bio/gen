@@ -134,15 +134,19 @@ class AnnotationFileTests(RepositoryTestCase):
         self.assertLessEqual({"motif", LABELLED_FEATURE}, names)
 
     @unittest.skipIf(GraphWidget is None, "requires gen[jupyter]")
-    def test_widget_lists_and_draws_file_tracks_without_being_asked(self):
+    def test_widget_draws_a_file_track_only_once_asked(self):
         widget = self.plot_widget()
 
         self.assertIn("genes", widget.tracks)
+        self.assertNotIn(DRAWN_FEATURE, frame_text(widget))
+
+        widget.show_track("genes")
         self.assertIn(DRAWN_FEATURE, frame_text(widget))
 
     @unittest.skipIf(GraphWidget is None, "requires gen[jupyter]")
     def test_hide_and_show_track_work_on_file_tracks(self):
         widget = self.plot_widget()
+        widget.show_track("genes")
 
         widget.hide_track("genes")
         self.assertNotIn(DRAWN_FEATURE, frame_text(widget))
@@ -153,6 +157,7 @@ class AnnotationFileTests(RepositoryTestCase):
     @unittest.skipIf(GraphWidget is None, "requires gen[jupyter]")
     def test_hide_all_tracks_keeps_file_tracks_hidden_across_renders(self):
         widget = self.plot_widget()
+        widget.show_track("genes")
 
         widget.hide_all_tracks()
 
@@ -195,12 +200,14 @@ class IndexedAnnotationFileTests(RepositoryTestCase):
     @unittest.skipIf(GraphWidget is None, "requires gen[jupyter]")
     def test_widget_loads_indexed_file_for_the_viewport(self):
         widget = GraphWidget(self.graph.plot().show_labels()._controller)
+        widget.show_track("genes")
 
         self.assertIn(DRAWN_FEATURE, frame_text(widget))
 
     @unittest.skipIf(GraphWidget is None, "requires gen[jupyter]")
     def test_hidden_indexed_track_is_not_reloaded_by_rendering(self):
         widget = GraphWidget(self.graph.plot().show_labels()._controller)
+        widget.show_track("genes")
 
         widget.hide_track("genes")
 

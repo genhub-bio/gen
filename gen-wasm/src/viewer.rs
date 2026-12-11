@@ -298,6 +298,8 @@ impl ViewerRegistry {
                 self.active_page(viewer_id)?
                     .set_track_enabled(kind, &id, enabled)
                     .map_err(|error| error.to_string())?;
+                // The last search covered a different set of tracks.
+                self.searches.remove(&viewer_id);
                 Ok(json!({}))
             }
             ViewerCommand::SearchViewer { viewer_id, query } => self.search(viewer_id, &query),
@@ -809,6 +811,39 @@ mod tests {
             );
             assert_eq!(render["ok"], true, "{render}");
         }
+    }
+
+    #[test]
+    fn test_search_covers_only_the_tracks_switched_on() {
+        let (_context, mut registry, viewer_id) = registry_with_annotation();
+        let search = r#"{"command":"searchViewer","viewerId":VIEWER,"query":"gene"}"#;
+        let select = r#"{"command":"selectViewerMatch","viewerId":VIEWER,"index":0}"#;
+        let listed = run(
+            &mut registry,
+            r#"{"command":"listViewerTracks","viewerId":VIEWER}"#,
+            viewer_id,
+        );
+        let set_group = |enabled: bool| {
+            format!(
+                r#"{{"command":"setViewerTrack","viewerId":VIEWER,"kind":"group","id":{},"enabled":{enabled}}}"#,
+                listed["result"]["tracks"][0]["id"]
+            )
+        };
+        let found = run(&mut registry, search, viewer_id);
+        assert_eq!(found["ok"], true, "{found}");
+
+        assert_eq!(run(&mut registry, &set_group(false), viewer_id)["ok"], true);
+        assert_eq!(
+            run(&mut registry, select, viewer_id)["ok"],
+            false,
+            "a match listed before the switch cannot be selected"
+        );
+        let hidden = run(&mut registry, search, viewer_id);
+        assert_eq!(hidden["ok"], false, "{hidden}");
+
+        assert_eq!(run(&mut registry, &set_group(true), viewer_id)["ok"], true);
+        let found_again = run(&mut registry, search, viewer_id);
+        assert_eq!(found_again["result"], found["result"]);
     }
 
     #[test]

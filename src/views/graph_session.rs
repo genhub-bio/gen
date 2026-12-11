@@ -42,7 +42,7 @@ use crate::views::{
     },
     path_scale::ScalePlacement,
     png_export::{MAX_SCALE, write_cropped_png, write_uncropped_png},
-    region_match::activate_region,
+    region_match::{activate_region, remove_search_overlay},
 };
 
 /// Why a session operation failed, split the way bindings report it: a bad argument is a
@@ -145,10 +145,9 @@ pub struct GraphPage {
     /// Set once Python has set up the annotation groups (with or without colors). Survives
     /// cloning so that cell-display clones do not set them up again.
     pub annotation_groups_loaded: bool,
+    /// The repository's annotation files. All start hidden: a file names its reference but not
+    /// the sample it was written against, so the reader has to switch it on.
     pub annotation_files: Vec<FileTrack>,
-    /// Set once the first draw has loaded every annotation file. Listing the files before that
-    /// draw leaves the loading to it.
-    annotation_files_initialized: bool,
     /// Annotation file indexes read by earlier searches.
     search_indexes: RegionSearchIndexCache,
 }
@@ -251,7 +250,6 @@ impl GraphPage {
             controller,
             annotation_groups_loaded: false,
             annotation_files: Vec::new(),
-            annotation_files_initialized: false,
             search_indexes: RegionSearchIndexCache::default(),
         })
     }
@@ -265,19 +263,9 @@ impl GraphPage {
     /// Draw the graph, its annotation flags into `graph_area`.
     pub fn render_into(&mut self, buf: &mut Buffer, graph_area: Rect) {
         self.draw_graph(buf, graph_area);
-        // Annotation files are read for the nodes already loaded, so the first load has to
-        // follow a first draw; a file loaded against an empty graph would find nothing.
-        let mut redraw = false;
-        if !self.annotation_files_initialized {
-            self.annotation_files_initialized = true;
-            let mut database = self.controller.database_mut().clone();
-            if let Ok(conn) = database.connection() {
-                self.show_all_annotation_files(&conn);
-            }
-            redraw = self.annotation_files.iter().any(|file| file.shown);
-        }
-        redraw |= self.refresh_annotation_files_for_viewport();
-        if redraw {
+        // Annotation files are read for the nodes already loaded, so a draw that loads more
+        // can leave the shown files to be read again.
+        if self.refresh_annotation_files_for_viewport() {
             Clear.render(graph_area, buf);
             self.draw_graph(buf, graph_area);
         }
@@ -402,7 +390,7 @@ impl GraphPage {
             .map_err(GraphSessionError::operation)
     }
 
-    /// Run `search` against this page's block group and shown annotation files.
+    /// Run `search` against this page's block group and shown annotation tracks.
     fn with_search_request<T>(
         &mut self,
         search: impl FnOnce(&RegionSearchRequest<'_>) -> Result<T, String>,
@@ -427,6 +415,13 @@ impl GraphPage {
             .filter(|file| file.shown)
             .map(|file| file.entry.file_addition.id)
             .collect::<HashSet<_>>();
+        let hidden_groups = self
+            .controller
+            .annotation_group_entries()
+            .iter()
+            .filter(|group| !self.controller.annotation_group_enabled(&group.id))
+            .cloned()
+            .collect::<Vec<_>>();
         let index_cache = RefCell::new(mem::take(&mut self.search_indexes));
         let result = search(&RegionSearchRequest {
             conn: &conn,
@@ -437,6 +432,7 @@ impl GraphPage {
             history_ref: None,
             annotation_files: &annotation_files,
             active_annotation_files: &shown_files,
+            hidden_annotation_groups: &hidden_groups,
             index_cache: &index_cache,
         });
         self.search_indexes = index_cache.into_inner();
@@ -705,11 +701,20 @@ impl GraphPage {
                         "That annotation group is not on this page",
                     ));
                 }
-                self.controller.set_annotation_group_enabled(id, enabled);
-                Ok(())
+                self.controller.change_in_place(|controller| {
+                    controller.set_annotation_group_enabled(id, enabled);
+                    // Loads a group just switched on now, so its width is part of this change.
+                    controller.sync_active_world();
+                });
             }
-            TrackKind::File => self.set_annotation_file_enabled(id, enabled),
+            TrackKind::File => self.set_annotation_file_enabled(id, enabled)?,
         }
+        // The highlighted match may have come from the track just switched off.
+        if !enabled {
+            self.controller
+                .change_overlays_in_place(remove_search_overlay);
+        }
+        Ok(())
     }
 
     fn set_annotation_file_enabled(
@@ -737,9 +742,11 @@ impl GraphPage {
         let file = &mut self.annotation_files[index];
         file.shown = false;
         let name = file.entry.display_name.clone();
-        self.controller.overlays_mut().retain(
-            |overlay| !matches!(&overlay.source, OverlaySource::Track(key) if *key == name),
-        );
+        self.controller.change_overlays_in_place(|overlays| {
+            overlays.retain(
+                |overlay| !matches!(&overlay.source, OverlaySource::Track(key) if *key == name),
+            );
+        });
         Ok(())
     }
 
@@ -852,16 +859,6 @@ impl GraphPage {
         true
     }
 
-    /// Show every annotation file, as database groups are all shown when a graph is plotted.
-    /// A file that can't be read is skipped so it doesn't hide the others.
-    pub fn show_all_annotation_files(&mut self, conn: &GraphConnection) {
-        self.sync_annotation_files(conn);
-        let query = self.controller.annotation_query();
-        for index in 0..self.annotation_files.len() {
-            self.load_annotation_file(conn, index, query);
-        }
-    }
-
     /// Show the file recorded under `name`, returning whether there is one.
     pub fn show_annotation_file(&mut self, conn: &GraphConnection, name: &str) -> bool {
         self.sync_annotation_files(conn);
@@ -876,24 +873,25 @@ impl GraphPage {
         self.load_annotation_file(conn, index, query)
     }
 
-    /// Reload shown, indexed files once the reader nears the end of the records loaded, or
-    /// moves to a batch whose nodes they weren't projected onto.
+    /// Reload shown files whose records weren't projected onto the active batch's nodes
+    /// (including ones switched on before the first draw), and indexed files once the reader
+    /// nears the end of the records loaded.
     pub fn refresh_annotation_files_for_viewport(&mut self) -> bool {
         let query = self.controller.annotation_query();
-        let Some(position) = query.and_then(|query| query.position()) else {
-            return false;
-        };
+        let position = query.and_then(|query| query.position());
         let batch = self.controller.engine().active_batch();
         let stale: Vec<usize> = self
             .annotation_files
             .iter()
             .enumerate()
-            .filter(|(_, file)| file.shown && file.index_available)
+            .filter(|(_, file)| file.shown)
             .filter(|(_, file)| {
                 file.batch != batch
-                    || file
-                        .covered_positions
-                        .is_none_or(|(low, high)| position < low || position > high)
+                    || file.index_available
+                        && position.is_some_and(|position| {
+                            file.covered_positions
+                                .is_none_or(|(low, high)| position < low || position > high)
+                        })
             })
             .map(|(index, _)| index)
             .collect();
@@ -1195,7 +1193,7 @@ mod tests {
         PATH_START_NODE_ID, Strand, Workspace,
     };
     use gen_models::{
-        annotations::{AnnotationFileChecksumOverrides, add_annotation_file},
+        annotations::{AnnotationFileChecksumOverrides, add_annotation, add_annotation_file},
         block_group_edge::{BlockGroupEdge, BlockGroupEdgeData},
         collection::Collection,
         edge::Edge,
@@ -1206,7 +1204,8 @@ mod tests {
 
     use super::{
         GraphPage, GraphSession, GraphSessionError, MAX_SCALE, OverlaySource, PlotOptions,
-        TrackKind, load_annotation_file_entries, validated_png_scale, workspace_for_connection,
+        TrackKind, TrackSummary, load_annotation_file_entries, validated_png_scale,
+        workspace_for_connection,
     };
     use crate::{
         test_helpers::{TestContext, create_bg, setup_block_group, setup_gen_on_disk},
@@ -1322,7 +1321,6 @@ mod tests {
             AnnotationFileChecksumOverrides::default(),
         )
         .expect("should record the annotation file");
-        // The first draw loads every file, as it does for a freshly opened viewer.
         session
             .render_png((60, 12), false, 1)
             .expect("should render the first frame");
@@ -1334,8 +1332,29 @@ mod tests {
             .find(|track| track.kind == TrackKind::File)
             .expect("should list the annotation file");
         assert_eq!(file.name, "features.bed");
-        assert!(file.enabled);
+        assert!(
+            !file.enabled,
+            "a file stays off until the reader asks for it"
+        );
         let id = file.id.clone();
+        let drawn = |page: &mut GraphPage| {
+            page.controller.overlays_mut().iter().any(
+                |overlay| matches!(&overlay.source, OverlaySource::Track(name) if name == "features.bed"),
+            )
+        };
+        assert!(!drawn(page));
+        assert!(
+            page.search_regions("eatur").is_err(),
+            "a hidden file is not searched"
+        );
+
+        page.set_track_enabled(TrackKind::File, &id, true)
+            .expect("should switch the file on");
+        assert!(drawn(page));
+        assert_eq!(
+            page.search_regions("eatur").expect("should search").len(),
+            1
+        );
 
         page.set_track_enabled(TrackKind::File, &id, false)
             .expect("should switch the file off");
@@ -1346,16 +1365,43 @@ mod tests {
                 .any(|track| track.id == id && track.enabled)
         };
         assert!(!shown(page));
-        assert!(
-            page.controller
-                .overlays_mut()
-                .iter()
-                .all(|overlay| !matches!(&overlay.source, OverlaySource::Track(name) if name == "features.bed"))
-        );
+        assert!(!drawn(page));
+        assert!(page.search_regions("eatur").is_err());
 
         page.set_track_enabled(TrackKind::File, &id, true)
             .expect("should switch the file back on");
         assert!(shown(page));
+    }
+
+    #[test]
+    fn test_annotation_file_switched_on_before_the_first_draw_is_drawn() {
+        let (context, mut session) = session_with_one_page();
+        let directory = tempfile::tempdir().expect("should create the annotation directory");
+        let bed_path = directory.path().join("features.bed");
+        std::fs::write(&bed_path, "chr1\t4\t10\tfeature\t0\t+\n")
+            .expect("should write the BED file");
+        add_annotation_file(
+            &context,
+            bed_path.to_str().expect("should encode the BED path"),
+            Some("bed"),
+            None,
+            Some("features.bed"),
+            None,
+            AnnotationFileChecksumOverrides::default(),
+        )
+        .expect("should record the annotation file");
+
+        let page = session.active().expect("should have an active page");
+        page.add_track_group("features.bed")
+            .expect("should switch the file on");
+        session
+            .render_png((60, 12), false, 1)
+            .expect("should render the first frame");
+
+        let page = session.active().expect("should have an active page");
+        assert!(page.controller.overlays_mut().iter().any(
+            |overlay| matches!(&overlay.source, OverlaySource::Track(name) if name == "features.bed")
+        ));
     }
 
     /// Serves archived assets by id, standing in for the browser's range reader.
@@ -1450,12 +1496,19 @@ mod tests {
                 .expect("should render the first frame");
             session
         };
+        let file_id = load_annotation_file_entries(conn, None)[0]
+            .file_addition
+            .id
+            .to_string();
 
         let mut without_source = open_page(context.workspace());
+        let page = without_source.active().expect("should have a page");
         assert!(
-            !file_track_enabled(without_source.active().expect("should have a page")),
+            page.set_track_enabled(TrackKind::File, &file_id, true)
+                .is_err(),
             "a file with no local copy and no reader source cannot be shown"
         );
+        assert!(!file_track_enabled(page));
 
         let workspace = context
             .workspace()
@@ -1463,6 +1516,8 @@ mod tests {
             .with_asset_reader_source(Arc::clone(&source) as Arc<dyn AssetReaderSource>);
         let mut with_source = open_page(&workspace);
         let page = with_source.active().expect("should have a page");
+        page.set_track_enabled(TrackKind::File, &file_id, true)
+            .expect("should read the file through the source");
         assert!(file_track_enabled(page));
         assert!(source.opened.load(Ordering::SeqCst) > 0);
         assert!(page.controller.overlays_mut().iter().any(
@@ -1598,13 +1653,15 @@ mod tests {
         let (block_group_id, node_id) = setup_long_chromosome(&context);
         let database = GraphDatabase::for_connection(context.graph().conn(), context.workspace())
             .expect("should open the graph database");
-        let page = GraphPage::new(
+        let mut page = GraphPage::new(
             "test".to_string(),
             database,
             block_group_id,
             PlotOptions::default(),
         )
         .expect("should open the block group");
+        page.add_track_group("features.bed")
+            .expect("should switch the file on");
         let mut session = GraphSession::single(page);
 
         render_text(&mut session);
@@ -1661,5 +1718,65 @@ mod tests {
         }
         let features = loaded_features(session.active().expect("should have a page"));
         assert_eq!(features.last(), Some(&999));
+    }
+
+    #[test]
+    fn test_switching_tracks_leaves_the_view_where_it_was() {
+        let context = setup_gen_on_disk();
+        let (block_group_id, node_id) = setup_long_chromosome(&context);
+        for index in 0..200 {
+            let start = index * 5_000;
+            add_annotation(
+                &context,
+                "test",
+                &format!("gene{index}"),
+                Some("genes"),
+                "test",
+                &format!("chr1:{start}-{}", start + 2_000),
+            )
+            .expect("should add the annotation");
+        }
+        let database = GraphDatabase::for_connection(context.graph().conn(), context.workspace())
+            .expect("should open the graph database");
+        let page = GraphPage::new(
+            "test".to_string(),
+            database,
+            block_group_id,
+            PlotOptions::default(),
+        )
+        .expect("should open the block group");
+        let mut session = GraphSession::single(page);
+        render_text(&mut session);
+        let page = session.active().expect("should have a page");
+        page.go_to_coordinate(node_id, 500_050, true)
+            .expect("should go to the middle");
+        render_text(&mut session);
+        let arrived = render_text(&mut session);
+        let tracks = session
+            .active()
+            .expect("should have a page")
+            .track_summaries()
+            .expect("should list the tracks");
+        let group = tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Group)
+            .expect("should list the group");
+        let file = tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::File)
+            .expect("should list the file");
+        let mut switch = |track: &TrackSummary, enabled: bool| {
+            session
+                .active()
+                .expect("should have a page")
+                .set_track_enabled(track.kind, &track.id, enabled)
+                .expect("should switch the track");
+            render_text(&mut session)
+        };
+
+        switch(group, false);
+        assert_eq!(switch(group, true), arrived);
+        switch(file, true);
+        assert_eq!(switch(file, false), arrived);
     }
 }

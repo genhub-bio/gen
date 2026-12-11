@@ -441,9 +441,9 @@ fn handle_annotation_toggle_requests<S: GraphSource<ProjectedGraph>>(
     }
 }
 
-/// Shared inputs for loading an annotation file's track, common to activating one file
-/// (on checkbox toggle) and auto-activating every available file on load. `node_filter` is the
-/// active crawled neighborhood at queue time, so the worker never materializes the full graph.
+/// Shared inputs for loading an annotation file's track, common to switching a file on and
+/// reading the active ones again. `node_filter` is the active crawled neighborhood at queue
+/// time, so the worker never materializes the full graph.
 struct AnnotationFileActivationContext<'a> {
     collection_name: &'a str,
     history_ref: Option<&'a str>,
@@ -465,34 +465,6 @@ fn annotation_file_load_spec(
         query: context.query,
         node_filter: context.node_filter.clone(),
         entry: entry.clone(),
-    }
-}
-
-/// Queue automatic file loading without holding up input or redraws.
-/// Files are activated fresh whenever the viewer opens, the collection or block group changes, or
-/// the file list changes, so every listed file is offered to the next activation pass.
-fn annotation_file_ids(entries: &[AnnotationFileEntry]) -> Vec<HashId> {
-    entries.iter().map(|entry| entry.file_addition.id).collect()
-}
-
-fn auto_activate_annotation_files_for_viewport(
-    context: &AnnotationFileActivationContext,
-    entries: &[AnnotationFileEntry],
-    explorer_state: &mut CollectionExplorerState,
-    annotation_file_index_available: &HashMap<HashId, bool>,
-    annotation_loads: &mut AnnotationLoadCoordinator,
-) {
-    for entry in entries {
-        let id = entry.file_addition.id;
-        let active = explorer_state.is_annotation_file_active(&id);
-        if !active {
-            explorer_state.active_annotation_files.insert(id);
-        }
-        if (!active || !annotation_file_index_available.contains_key(&id))
-            && !annotation_loads.has_current_work_for_file(id)
-        {
-            annotation_loads.queue_activation(annotation_file_load_spec(context, entry));
-        }
     }
 }
 
@@ -826,8 +798,6 @@ pub fn view_block_group<'a>(
         collection_name,
         history_ref,
     );
-
-    let mut pending_annotation_file_loads = annotation_file_ids(&explorer.data.annotation_files);
 
     // Create the graph controller and initial graph
     let bar = progress_bar.add(get_time_elapsed_bar());
@@ -1311,7 +1281,6 @@ pub fn view_block_group<'a>(
             explorer.force_reload(&mut explorer_state);
             explorer_state.list_state.select(Some(0));
             explorer_state.retain_annotation_files(&explorer.data.annotation_files);
-            pending_annotation_file_loads = annotation_file_ids(&explorer.data.annotation_files);
             explorer_state.retain_annotation_groups(&explorer.data.annotation_groups);
             annotation_file_index_available.clear();
             annotation_file_covered_positions.clear();
@@ -1381,8 +1350,8 @@ pub fn view_block_group<'a>(
                     annotation_loads.invalidate_view();
                     annotation_file_index_available.clear();
                     annotation_file_covered_positions.clear();
-                    pending_annotation_file_loads =
-                        annotation_file_ids(&explorer.data.annotation_files);
+                    // Makes the batch check below read the active files again.
+                    annotation_files_batch = None;
                 }
             }
             last_refresh = Instant::now();
@@ -1465,7 +1434,9 @@ pub fn view_block_group<'a>(
                 let id = entry.file_addition.id;
                 if explorer_state.is_annotation_file_active(&id) {
                     annotation_file_covered_positions.remove(&id);
-                    annotation_loads.queue_reload(annotation_file_load_spec(&context, entry));
+                    // An activation rather than a reload: a changed file list leaves the
+                    // coordinator with no activation to reload.
+                    annotation_loads.queue_activation(annotation_file_load_spec(&context, entry));
                 }
             }
         }
@@ -2068,44 +2039,6 @@ pub fn view_block_group<'a>(
         let changed_after_draw = post_draw_sync.changed;
         apply_group_reload(post_draw_sync, &mut explorer_state, &mut messages);
 
-        // Rendering claims the initial graph neighborhood. File projection needs those nodes,
-        // so load defaults only after that first draw (also after changing block groups).
-        if !is_loading
-            && controller.engine().active_world().is_some()
-            && let Some(block_group) = current_block_group.as_ref()
-        {
-            let pending_entries: Vec<AnnotationFileEntry> = explorer
-                .data
-                .annotation_files
-                .iter()
-                .filter(|entry| {
-                    let id = entry.file_addition.id;
-                    pending_annotation_file_loads.contains(&id)
-                })
-                .cloned()
-                .collect();
-            pending_annotation_file_loads.clear();
-            if !pending_entries.is_empty() {
-                let node_filter = active_neighborhood_node_ids(controller.engine());
-                let context = AnnotationFileActivationContext {
-                    collection_name: &current_collection_name,
-                    history_ref,
-                    block_group,
-                    node_filter: &node_filter,
-                    query: controller.annotation_query(),
-                };
-                auto_activate_annotation_files_for_viewport(
-                    &context,
-                    &pending_entries,
-                    &mut explorer_state,
-                    &annotation_file_index_available,
-                    &mut annotation_loads,
-                );
-                annotation_loads.dispatch_pending();
-                needs_redraw = true;
-            }
-        }
-
         // Update the graph controller if a new block group was selected.
         // This runs after terminal.draw() so the loading indicator is visible
         // for the full duration of the blocking DB work.
@@ -2131,7 +2064,6 @@ pub fn view_block_group<'a>(
             annotation_file_covered_positions.clear();
             explorer_state.active_annotation_groups.clear();
             explorer_state.active_annotation_files.clear();
-            pending_annotation_file_loads = annotation_file_ids(&explorer.data.annotation_files);
 
             is_loading = false;
             search_state.focused = false;

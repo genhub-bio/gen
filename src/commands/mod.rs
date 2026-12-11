@@ -155,6 +155,10 @@ pub enum Commands {
         /// Write the graph to a PNG file instead of opening a viewer. Needs a graph and sample (or --query and --base).
         #[arg(long, value_name = "PATH")]
         png: Option<PathBuf>,
+        /// Draw this annotation file on the PNG. Repeat for more than one; no files are drawn
+        /// otherwise
+        #[arg(long, value_name = "NAME", requires = "png", conflicts_with_all = ["query", "base"])]
+        annotation_file: Vec<String>,
         /// Width of the PNG plot in terminal columns (10 pixels each at scale 1)
         #[arg(long, default_value_t = 600, requires = "png")]
         png_columns: u16,

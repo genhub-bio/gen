@@ -67,11 +67,42 @@ with sync_playwright() as p:
                     f"track {track['name']!r} {'on' if enabled else 'off'}+render: "
                     f"{round((time.time() - started) * 1000)} ms, {size} bytes"
                 )
+            page.evaluate(
+                "([v, k, i, e]) => window.viewer.call('setViewerTrack', v, k, i, e)",
+                [viewer_id, track["kind"], track["id"], track["enabled"]],
+            )
         if query:
+
+            def switch(track, enabled):
+                page.evaluate(
+                    "([v, k, i, e]) => window.viewer.call('setViewerTrack', v, k, i, e)",
+                    [viewer_id, track["kind"], track["id"], enabled],
+                )
+
+            def found():
+                return page.evaluate(
+                    """async ([v, q]) => {
+                        try { return (await window.viewer.call('searchViewer', v, q)).matches.map((m) => m.label); }
+                        catch (error) { return error.message; }
+                    }""",
+                    [viewer_id, query],
+                )
+
+            for track in tracks:
+                switch(track, False)
+            print(f"search {query!r}, every track off: {found()}")
+            for track in tracks:
+                switch(track, True)
+                print(f"search {query!r}, only {track['name']!r} on: {found()}")
+                switch(track, False)
+            for track in tracks:
+                switch(track, True)
+            page.evaluate("() => window.listTracks()")
             started = time.time()
             matches = page.evaluate("(q) => window.search(q)", query)
             print(
-                f"search {query!r}: {round((time.time() - started) * 1000)} ms, {len(matches)} matches:",
+                f"search {query!r}, every track on: {round((time.time() - started) * 1000)} ms, "
+                f"{len(matches)} matches:",
                 [match["label"] for match in matches],
             )
             page.wait_for_timeout(300)
