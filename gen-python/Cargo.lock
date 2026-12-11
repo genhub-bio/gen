@@ -2495,8 +2495,9 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libdoltlite-sys"
-version = "0.38.26"
-source = "git+https://github.com/Chris7/rusqdoltlite.git?rev=b3a2427655d3f1a3469c4c7d04a4d114c96b79b9#b3a2427655d3f1a3469c4c7d04a4d114c96b79b9"
+version = "0.38.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a77c62c5aa5995a614ebda2488b0f12d89e0509086b304b5e8fe098aadeab82"
 dependencies = [
  "cc",
  "curl-sys",
@@ -4473,8 +4474,9 @@ dependencies = [
 
 [[package]]
 name = "rusqdoltlite"
-version = "0.41.3"
-source = "git+https://github.com/Chris7/rusqdoltlite.git?rev=b3a2427655d3f1a3469c4c7d04a4d114c96b79b9#b3a2427655d3f1a3469c4c7d04a4d114c96b79b9"
+version = "0.41.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de4513b1bc8956aa72386314923ae4c06d4e57b424c258e7cb49925117e947d4"
 dependencies = [
  "bitflags 2.11.1",
  "fallible-iterator",
