@@ -42,10 +42,9 @@ read from their signed asset URLs only when requested. The browser session
 cookie is used only for same-origin repository requests; edits stay local until
 the commit widget pushes a branch:
 
-Browser-cloud builds use `rusqdoltlite` 0.41.2 from the pinned `browser-cloud`
-Git revision in both Cargo manifests. An isolated build may override that
-revision with a `.cargo/config.toml` path patch to a local checkout of the same
-commit; keep local checkout paths out of committed files.
+Browser-cloud builds use the published crates.io release of
+`rusqdoltlite` 0.41.5, which resolves `libdoltlite-sys` to 0.38.28. The root
+and Python Cargo lockfiles pin both versions.
 
 ```python
 from gen.browser import NotebookSession
