@@ -8,7 +8,7 @@
 //! verification and atomically published for later reuse.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     error::Error,
     fs::{self, File},
     io::{self, BufRead, BufReader, Cursor, Read, Seek, Write},
@@ -162,11 +162,13 @@ fn clip_segments_to_graph(
 /// whole record (organism, molecule type) rather than a region of it, so drawing it only buries
 /// the features under it. Every viewer loads group annotations through
 /// [`load_annotations_for_group`], so skipping them there also keeps them out of the `w`/`b`
-/// annotation stops.
+/// annotation stops. File tracks leave them out through [`drawn_spans`].
 fn is_hidden_feature(annotation: &Annotation) -> bool {
-    annotation
-        .feature_type()
-        .is_some_and(|feature_type| feature_type.eq_ignore_ascii_case("source"))
+    is_hidden_feature_type(annotation.feature_type())
+}
+
+fn is_hidden_feature_type(feature_type: Option<&str>) -> bool {
+    feature_type.is_some_and(|feature_type| feature_type.eq_ignore_ascii_case("source"))
 }
 
 pub fn load_annotations_for_group(
@@ -258,18 +260,120 @@ fn gff_attribute_value_to_string(
     })
 }
 
-fn build_annotation_spans(
-    track_label: &str,
-    segments_by_name: HashMap<String, Vec<AnnotationSegment>>,
-) -> Vec<AnnotationSpan> {
-    segments_by_name
-        .into_iter()
-        .map(|(name, segments)| AnnotationSpan {
-            id: HashId::convert_str(&format!("{track_label}:{name}")),
-            name,
-            segments,
-        })
+/// One feature read from an annotation file.
+pub struct FileFeature {
+    /// The feature as it lies on the loaded nodes.
+    pub span: AnnotationSpan,
+    /// The GFF type column. BED records have none.
+    pub feature_type: Option<String>,
+    /// Every segment of the feature, on loaded nodes or not.
+    extent: BTreeSet<String>,
+}
+
+/// The features of a file, in the order they first appear.
+#[derive(Default)]
+struct FeatureGroups {
+    features: Vec<(String, FileFeature)>,
+    index_by_key: HashMap<String, usize>,
+}
+
+impl FeatureGroups {
+    /// Add `segment` to the feature identified by `key`. Translation writes one record per node
+    /// a feature crosses, all with the same key. `loaded` says whether its node is in the graph
+    /// being drawn.
+    fn add(
+        &mut self,
+        key: String,
+        name: String,
+        feature_type: Option<String>,
+        segment: AnnotationSegment,
+        loaded: bool,
+    ) {
+        let index = *self.index_by_key.entry(key.clone()).or_insert_with(|| {
+            let span = AnnotationSpan {
+                id: HashId::default(),
+                name,
+                segments: Vec::new(),
+            };
+            let feature = FileFeature {
+                span,
+                feature_type,
+                extent: BTreeSet::new(),
+            };
+            self.features.push((key, feature));
+            self.features.len() - 1
+        });
+        let feature = &mut self.features[index].1;
+        let new_segment = feature.extent.insert(format!(
+            "{} {}-{} {:?}",
+            segment.node_id, segment.range.start, segment.range.end, segment.strand
+        ));
+        if new_segment && loaded {
+            feature.span.segments.push(segment);
+        }
+    }
+
+    /// The features with something on the loaded nodes.
+    fn into_features(self, track_label: &str) -> Vec<FileFeature> {
+        self.features
+            .into_iter()
+            .filter(|(_, feature)| !feature.span.segments.is_empty())
+            .map(|(key, mut feature)| {
+                feature.span.id = HashId::convert_str(&format!("{track_label}:{key}"));
+                feature
+            })
+            .collect()
+    }
+}
+
+/// The spans a viewer draws for `features`: no `source` features, and one bar for features that
+/// share a name and cover exactly the same bases, such as a gene and its coding sequence. A
+/// feature that is longer, shorter or on the other strand keeps its own bar.
+fn drawn_spans(features: &[FileFeature]) -> Vec<AnnotationSpan> {
+    let mut drawn = HashSet::new();
+    features
+        .iter()
+        .filter(|feature| !is_hidden_feature_type(feature.feature_type.as_deref()))
+        .filter(|feature| drawn.insert((&feature.span.name, &feature.extent)))
+        .map(|feature| feature.span.clone())
         .collect()
+}
+
+/// Mark every record that nothing else tells apart with the coordinates it has in the file, so
+/// that after translation splits it by node its pieces can be put back together without joining
+/// them to another record of the same name. GFF records with an `ID` are left alone, since
+/// records sharing one are parts of one feature.
+fn tag_records(reader: impl BufRead, file_type: FileTypes) -> io::Result<Vec<u8>> {
+    let mut tagged = Vec::new();
+    for line in reader.lines() {
+        let line = line?;
+        let columns = line.split('\t').collect::<Vec<_>>();
+        let is_comment = line.starts_with('#');
+        match file_type {
+            FileTypes::Gff3
+                if !is_comment
+                    && columns.len() == 9
+                    && !columns[8].split(';').any(|field| field.starts_with("ID=")) =>
+            {
+                let attributes = match columns[8].trim_end_matches(';') {
+                    "." | "" => String::new(),
+                    attributes => format!("{attributes};"),
+                };
+                writeln!(
+                    tagged,
+                    "{}\t{attributes}gen_record={}-{}",
+                    columns[..8].join("\t"),
+                    columns[3],
+                    columns[4]
+                )?;
+            }
+            FileTypes::Bed if !is_comment && columns.len() >= 6 => {
+                writeln!(tagged, "{line}\t{}-{}", columns[1], columns[2])?;
+            }
+            _ => writeln!(tagged, "{line}")?,
+        }
+    }
+    Ok(tagged)
 }
 
 /// Parse a translated GFF3 file from a filesystem path.
@@ -308,7 +412,21 @@ pub fn parse_translated_gff<R: BufRead>(
     track_label: &str,
     references_by_alias: HashMap<String, String>,
 ) -> Vec<AnnotationSpan> {
-    let mut segments_by_name: HashMap<String, Vec<AnnotationSegment>> = HashMap::new();
+    drawn_spans(&parse_gff_features(
+        reader,
+        node_filter,
+        track_label,
+        references_by_alias,
+    ))
+}
+
+fn parse_gff_features<R: BufRead>(
+    reader: R,
+    node_filter: &HashSet<HashId>,
+    track_label: &str,
+    references_by_alias: HashMap<String, String>,
+) -> Vec<FileFeature> {
+    let mut features = FeatureGroups::default();
     let mut reader = gff::io::Reader::new(reader);
     for result in reader.record_bufs() {
         let record = match result {
@@ -324,9 +442,6 @@ pub fn parse_translated_gff<R: BufRead>(
             Ok(id) => id,
             Err(_) => continue,
         };
-        if !node_filter.contains(&node_id) {
-            continue;
-        }
         let start = record.start().get() as i64;
         let end = record.end().get() as i64;
         if end <= 0 {
@@ -339,24 +454,34 @@ pub fn parse_translated_gff<R: BufRead>(
             (end, start)
         };
         let attrs = record.attributes();
+        let id = gff_attribute_value_to_string(attrs, "ID");
         let name = gff_attribute_value_to_string(attrs, "Name")
-            .or_else(|| gff_attribute_value_to_string(attrs, "ID"))
+            .or_else(|| id.clone())
             .or_else(|| gff_attribute_value_to_string(attrs, "gene"))
             .or_else(|| gff_attribute_value_to_string(attrs, "db_xref"))
             .unwrap_or_else(|| record.ty().to_string());
-        segments_by_name
-            .entry(name)
-            .or_default()
-            .push(AnnotationSegment {
+        // Records sharing an ID and type are the parts of one discontinuous feature. Without an
+        // ID, each record is its own feature, told apart by its attributes and `tag_records`.
+        let key = match id {
+            Some(id) => format!("{id}\t{}", record.ty()),
+            None => format!("{}\t{:?}\t{attrs:?}", record.ty(), record.strand()),
+        };
+        features.add(
+            key,
+            name,
+            Some(record.ty().to_string()),
+            AnnotationSegment {
                 node_id,
                 range: Range {
                     start: seg_start,
                     end: seg_end,
                 },
                 strand: record.strand().into(),
-            });
+            },
+            node_filter.contains(&node_id),
+        );
     }
-    build_annotation_spans(track_label, segments_by_name)
+    features.into_features(track_label)
 }
 
 pub fn parse_translated_bed<R: BufRead>(
@@ -365,7 +490,21 @@ pub fn parse_translated_bed<R: BufRead>(
     track_label: &str,
     references_by_alias: HashMap<String, String>,
 ) -> Vec<AnnotationSpan> {
-    let mut segments_by_name: HashMap<String, Vec<AnnotationSegment>> = HashMap::new();
+    drawn_spans(&parse_bed_features(
+        reader,
+        node_filter,
+        track_label,
+        references_by_alias,
+    ))
+}
+
+fn parse_bed_features<R: BufRead>(
+    reader: R,
+    node_filter: &HashSet<HashId>,
+    track_label: &str,
+    references_by_alias: HashMap<String, String>,
+) -> Vec<FileFeature> {
+    let mut features = FeatureGroups::default();
     let mut bed_reader = bed::io::reader::Builder::<6>.build_from_reader(reader);
     let mut record = bed::Record::<6>::default();
     while let Ok(read) = bed_reader.read_record(&mut record) {
@@ -381,9 +520,6 @@ pub fn parse_translated_bed<R: BufRead>(
             Ok(id) => id,
             Err(_) => continue,
         };
-        if !node_filter.contains(&node_id) {
-            continue;
-        }
         let start = match record.feature_start() {
             Ok(pos) => pos.get() as i64,
             Err(_) => continue,
@@ -412,19 +548,27 @@ pub fn parse_translated_bed<R: BufRead>(
             Ok(Some(bed::feature::record::Strand::Reverse)) => Strand::Reverse,
             Ok(None) | Err(_) => Strand::Unknown,
         };
-        segments_by_name
-            .entry(name)
-            .or_default()
-            .push(AnnotationSegment {
+        let key = format!(
+            "{name}\t{strand:?}\t{:?}\t{:?}",
+            record.score().ok(),
+            record.other_fields().iter().collect::<Vec<_>>()
+        );
+        features.add(
+            key,
+            name,
+            None,
+            AnnotationSegment {
                 node_id,
                 range: Range {
                     start: seg_start,
                     end: seg_end,
                 },
                 strand,
-            });
+            },
+            node_filter.contains(&node_id),
+        );
     }
-    build_annotation_spans(track_label, segments_by_name)
+    features.into_features(track_label)
 }
 
 /// Finds an annotation or explicit index sidecar that should already exist in the workspace.
@@ -1026,7 +1170,10 @@ fn annotation_reader<'a>(
 }
 
 pub struct AnnotationFileTrackLoadResult {
+    /// What a viewer draws; see [`drawn_spans`].
     pub track: AnnotationTrack,
+    /// Every feature read, including those left out of `track`.
+    pub features: Vec<FileFeature>,
     pub index_available: bool,
     /// The path positions an indexed read serves; `None` when nothing was read through an
     /// index.
@@ -1074,6 +1221,7 @@ pub fn load_annotation_file_track(
     if index_available && (request.block_group_name.is_none() || request.query.is_none()) {
         return Ok(AnnotationFileTrackLoadResult {
             track: AnnotationTrack::new(request.entry.display_name.clone(), Vec::new()),
+            features: Vec::new(),
             index_available,
             covered_positions: None,
         });
@@ -1128,7 +1276,10 @@ pub fn load_annotation_file_track(
     };
 
     let mut buffer = Vec::new();
-    let reader = annotation_reader(file_path.as_deref(), indexed_source_bytes.as_deref())?;
+    let reader = Cursor::new(tag_records(
+        annotation_reader(file_path.as_deref(), indexed_source_bytes.as_deref())?,
+        request.entry.file_addition.file_type,
+    )?);
     match request.entry.file_addition.file_type {
         FileTypes::Gff3 => translate_gff(
             request.conn,
@@ -1158,49 +1309,25 @@ pub fn load_annotation_file_track(
         vec![request.block_group_name.unwrap_or_default().to_string()],
         request.history_ref,
     )?;
-    let spans = match request.entry.file_addition.file_type {
-        FileTypes::Gff3 => {
-            if buffer.is_empty() {
-                let reader =
-                    annotation_reader(file_path.as_deref(), indexed_source_bytes.as_deref())?;
-                parse_translated_gff(
-                    reader,
-                    request.node_filter,
-                    &request.entry.display_name,
-                    references_by_alias,
-                )
-            } else {
-                parse_translated_gff(
-                    Cursor::new(buffer),
-                    request.node_filter,
-                    &request.entry.display_name,
-                    references_by_alias,
-                )
-            }
-        }
-        FileTypes::Bed => {
-            if buffer.is_empty() {
-                let reader =
-                    annotation_reader(file_path.as_deref(), indexed_source_bytes.as_deref())?;
-                parse_translated_bed(
-                    reader,
-                    request.node_filter,
-                    &request.entry.display_name,
-                    references_by_alias,
-                )
-            } else {
-                parse_translated_bed(
-                    Cursor::new(buffer),
-                    request.node_filter,
-                    &request.entry.display_name,
-                    references_by_alias,
-                )
-            }
-        }
-        _ => Vec::new(),
+    // A file whose references are already node ids has nothing to translate.
+    let records: Box<dyn BufRead> = if buffer.is_empty() {
+        annotation_reader(file_path.as_deref(), indexed_source_bytes.as_deref())?
+    } else {
+        Box::new(Cursor::new(buffer))
     };
+    let parse = match request.entry.file_addition.file_type {
+        FileTypes::Bed => parse_bed_features,
+        _ => parse_gff_features,
+    };
+    let features = parse(
+        records,
+        request.node_filter,
+        &request.entry.display_name,
+        references_by_alias,
+    );
     Ok(AnnotationFileTrackLoadResult {
-        track: AnnotationTrack::new(request.entry.display_name.clone(), spans),
+        track: AnnotationTrack::new(request.entry.display_name.clone(), drawn_spans(&features)),
+        features,
         index_available,
         covered_positions,
     })
@@ -1245,7 +1372,7 @@ mod tests {
         AnnotationQuery, IndexedRead, annotation_index_is_coordinate_index, coordinate_index_path,
         is_hidden_feature, load_annotation_file_track, load_annotation_index,
         load_annotations_for_group, load_coordinate_region_bytes, load_indexed_annotation_bytes,
-        parse_translated_bed, record_starts, remote_annotation_cache_path,
+        parse_translated_bed, parse_translated_gff, record_starts, remote_annotation_cache_path,
     };
     use crate::{
         graphs::combinatorial_library::parse_library,
@@ -2541,5 +2668,170 @@ mod tests {
                 .any(|annotation| annotation.name == "gene-a0001"),
             "retained annotation should contain gene-a0001"
         );
+    }
+
+    /// The features a file draws on a graph of one 240 bp sequence, as `(name, segments)`.
+    fn load_file_features(file_name: &str, records: &str) -> Vec<(String, Vec<(i64, i64)>)> {
+        let context = setup_gen_on_disk();
+        let directory = tempdir().expect("should create the input directory");
+        let fasta_path = directory.path().join("chr1.fa");
+        fs::write(&fasta_path, format!(">chr1\n{}\n", "ACGT".repeat(60)))
+            .expect("should write the FASTA");
+        import_fasta(
+            &context,
+            &fasta_path
+                .to_str()
+                .expect("should encode the path")
+                .to_string(),
+            "test",
+            Sample::DEFAULT_NAME,
+            None,
+            None,
+        )
+        .expect("should import the FASTA");
+        let annotation_path = directory.path().join(file_name);
+        fs::write(&annotation_path, records).expect("should write the annotations");
+        add_annotation_file(
+            &context,
+            annotation_path.to_str().expect("should encode the path"),
+            None,
+            None,
+            Some(file_name),
+            None,
+            AnnotationFileChecksumOverrides::default(),
+        )
+        .expect("should record the annotation file");
+        let conn = context.graph().conn();
+        let block_group = Sample::get_block_groups(conn, "test", Sample::DEFAULT_NAME, None)
+            .into_iter()
+            .next()
+            .expect("should import one block group");
+        let node_filter = BlockGroup::get_graph(conn, context.workspace(), &block_group.id, None)
+            .expect("should load the graph")
+            .nodes()
+            .map(|node| node.node_id)
+            .collect::<HashSet<_>>();
+        let entry = load_annotation_file_entries(conn, None)
+            .into_iter()
+            .next()
+            .expect("should list the file");
+        let loaded = load_annotation_file_track(&AnnotationFileTrackRequest {
+            conn,
+            history_ref: None,
+            workspace: context.workspace(),
+            collection_name: "test",
+            sample_name: Sample::DEFAULT_NAME,
+            block_group_name: Some(&block_group.name),
+            query: Some(AnnotationQuery::Window(0, 240)),
+            node_filter: &node_filter,
+            entry: &entry,
+        })
+        .expect("should load the file");
+        let mut features = loaded
+            .track
+            .annotations
+            .into_iter()
+            .map(|span| {
+                let segments = span
+                    .segments
+                    .iter()
+                    .map(|segment| (segment.range.start, segment.range.end))
+                    .collect();
+                (span.name, segments)
+            })
+            .collect::<Vec<_>>();
+        features.sort();
+        features
+    }
+
+    fn feature(name: &str, start: i64, end: i64) -> (String, Vec<(i64, i64)>) {
+        (name.to_string(), vec![(start, end)])
+    }
+
+    #[test]
+    fn test_gff_records_sharing_a_name_stay_separate_features() {
+        let features = load_file_features(
+            "genes.gff3",
+            concat!(
+                "##gff-version 3\n",
+                "chr1\tt\tgene\t20\t90\t.\t+\t.\tgene=outer\n",
+                "chr1\tt\tgene\t30\t60\t.\t+\t.\tgene=outer\n",
+                "chr1\tt\texon\t100\t120\t.\t+\t.\tName=spliced;ID=one\n",
+                "chr1\tt\texon\t140\t160\t.\t+\t.\tName=spliced;ID=one\n",
+                "chr1\tt\texon\t180\t200\t.\t+\t.\tName=spliced;ID=two\n",
+            ),
+        );
+
+        assert_eq!(
+            features,
+            vec![
+                feature("outer", 19, 90),
+                feature("outer", 29, 60),
+                ("spliced".to_string(), vec![(99, 120), (139, 160)]),
+                feature("spliced", 179, 200),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_bed_records_sharing_a_name_stay_separate_features() {
+        let features = load_file_features(
+            "genes.bed",
+            "chr1\t19\t90\touter\t0\t+\nchr1\t29\t60\touter\t0\t+\n",
+        );
+
+        assert_eq!(
+            features,
+            vec![feature("outer", 19, 90), feature("outer", 29, 60)]
+        );
+    }
+
+    #[test]
+    fn test_a_gene_and_its_coding_sequence_draw_one_bar() {
+        let features = load_file_features(
+            "genes.gff3",
+            concat!(
+                "##gff-version 3\n",
+                "chr1\tt\tsource\t1\t240\t.\t+\t.\torganism=test\n",
+                "chr1\tt\tgene\t20\t90\t.\t+\t.\tgene=thrL\n",
+                "chr1\tt\tCDS\t20\t90\t.\t+\t0\tgene=thrL;product=leader\n",
+                "chr1\tt\tgene\t100\t200\t.\t+\t.\tgene=thrA\n",
+                "chr1\tt\tCDS\t100\t150\t.\t+\t0\tgene=thrA\n",
+                "chr1\tt\tgene\t210\t230\t.\t+\t.\tgene=both\n",
+                "chr1\tt\tgene\t210\t230\t.\t-\t.\tgene=both\n",
+            ),
+        );
+
+        assert_eq!(
+            features,
+            vec![
+                feature("both", 209, 230),
+                feature("both", 209, 230),
+                feature("thrA", 99, 150),
+                feature("thrA", 99, 200),
+                feature("thrL", 19, 90),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_features_that_differ_on_an_unloaded_node_both_draw() {
+        let loaded_node = HashId::convert_str("loaded");
+        let unloaded_node = HashId::convert_str("unloaded");
+        let records = format!(
+            "{loaded_node}\tt\tgene\t1\t10\t.\t+\t.\tName=gene;ID=long\n\
+             {unloaded_node}\tt\tgene\t1\t5\t.\t+\t.\tName=gene;ID=long\n\
+             {loaded_node}\tt\tgene\t1\t10\t.\t+\t.\tName=gene;ID=short\n"
+        );
+
+        let spans = parse_translated_gff(
+            Cursor::new(records),
+            &HashSet::from([loaded_node]),
+            "genes",
+            HashMap::new(),
+        );
+
+        assert_eq!(spans.len(), 2);
+        assert!(spans.iter().all(|span| span.segments.len() == 1));
     }
 }

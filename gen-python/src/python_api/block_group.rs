@@ -165,13 +165,10 @@ impl PySequenceGraph {
             }) else {
                 continue;
             };
-            annotations.extend(
-                loaded
-                    .track
-                    .annotations
-                    .iter()
-                    .map(|span| PyAnnotation::from_file_span(span, &entry.display_name, self)),
-            );
+            // Every feature, not only the ones a viewer draws, so callers can filter by type.
+            annotations.extend(loaded.features.iter().map(|feature| {
+                PyAnnotation::from_file_feature(feature, &entry.display_name, self)
+            }));
         }
         Ok(annotations)
     }
