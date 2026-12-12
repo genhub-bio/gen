@@ -118,11 +118,17 @@ jobs:
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.10
       - name: Install Dependencies
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends capnproto clang mold
-      - name: arm toolchain
         run: |
-          rustup target add aarch64-unknown-linux-gnu
-          sudo apt install gcc-aarch64-linux-gnu
+          # The release toolchain comes entirely from Ubuntu's signed archives.
+          apt_options=(
+            -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources
+            -o Dir::Etc::sourceparts=-
+          )
+          sudo apt-get update "${apt_options[@]}"
+          sudo apt-get install -y --no-install-recommends "${apt_options[@]}" \
+            capnproto clang mold gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: arm toolchain
+        run: rustup target add aarch64-unknown-linux-gnu
       - name: Build
         run: |
           RUSTFLAGS='-C target-feature=+crt-static -C link-arg=-fuse-ld=mold' cargo build --release --target x86_64-unknown-linux-gnu --exclude gen-python --workspace
