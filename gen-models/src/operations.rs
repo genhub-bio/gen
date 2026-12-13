@@ -878,6 +878,29 @@ pub struct RemoteOperationRecord {
 }
 
 impl RemoteOperationRecord {
+    /// Returns remote heads whose complete local-asset transfer has been recorded.
+    ///
+    /// A successful push verifies uploads, while a successful clone verifies downloads from the
+    /// remote. Pull records are excluded because older clients could checkpoint a local merge head
+    /// whose assets were never present remotely.
+    pub fn completed_asset_transfer_destinations(
+        conn: &ConfigConnection,
+        remote_name: &str,
+        branch_name: &str,
+    ) -> SQLResult<Vec<DoltHashId>> {
+        let mut statement = conn.prepare(
+            "SELECT to_commit FROM remote_operations \
+             WHERE remote_name = ?1 AND branch_name = ?2 \
+               AND operation IN ('clone', 'push') \
+               AND completed_at IS NOT NULL AND failed_at IS NULL \
+               AND to_commit IS NOT NULL \
+               AND assets_transfer_checkpoint = to_commit \
+             ORDER BY id",
+        )?;
+        let rows = statement.query_map(params![remote_name, branch_name], |row| row.get(0))?;
+        rows.collect()
+    }
+
     /// Resumes an incomplete operation or starts one from the supplied local commit.
     pub fn begin_or_resume(
         conn: &ConfigConnection,
@@ -1373,6 +1396,92 @@ mod tests {
             operations::{Remote, RemoteOperationKind, RemoteOperationRecord},
             test_helpers::setup_gen,
         };
+
+        #[test]
+        fn test_completed_asset_destinations_require_remote_transfer_evidence() {
+            let context = setup_gen();
+            let config = context.config().conn();
+            Remote::create(config, "origin", "https://example.com/repo")
+                .expect("should create remote");
+
+            let clone_head = DoltHashId([1_u8; 20]);
+            let mut clone = RemoteOperationRecord::begin_or_resume(
+                config,
+                "origin",
+                "main",
+                RemoteOperationKind::Clone,
+                None,
+            )
+            .expect("should begin clone operation");
+            clone
+                .set_destination(config, &clone_head)
+                .expect("should record clone destination");
+            clone
+                .advance_assets_transfer_checkpoint(config, &clone_head)
+                .expect("should record completed clone downloads");
+            clone
+                .complete(config)
+                .expect("should complete clone operation");
+
+            let push_head = DoltHashId([2_u8; 20]);
+            let mut push = RemoteOperationRecord::begin_or_resume(
+                config,
+                "origin",
+                "main",
+                RemoteOperationKind::Push,
+                None,
+            )
+            .expect("should begin push operation");
+            push.prepare_push_session(config, &push_head, true)
+                .expect("should prepare push session");
+            push.set_push_destination(config, &push_head, Uuid::from_u128(1), 1_900_000_000)
+                .expect("should record published push destination");
+            push.advance_assets_transfer_checkpoint(config, &push_head)
+                .expect("should record verified push uploads");
+            push.complete(config)
+                .expect("should complete push operation");
+
+            let pull_head = DoltHashId([3_u8; 20]);
+            let mut pull = RemoteOperationRecord::begin_or_resume(
+                config,
+                "origin",
+                "main",
+                RemoteOperationKind::Pull,
+                None,
+            )
+            .expect("should begin pull operation");
+            pull.set_destination(config, &pull_head)
+                .expect("should record pull destination");
+            pull.advance_assets_transfer_checkpoint(config, &pull_head)
+                .expect("should record completed pull downloads");
+            pull.complete(config)
+                .expect("should complete pull operation");
+
+            let incomplete_head = DoltHashId([4_u8; 20]);
+            let mut incomplete_push = RemoteOperationRecord::begin_or_resume(
+                config,
+                "origin",
+                "main",
+                RemoteOperationKind::Push,
+                None,
+            )
+            .expect("should begin incomplete push operation");
+            incomplete_push
+                .prepare_push_session(config, &incomplete_head, true)
+                .expect("should prepare incomplete push session");
+            incomplete_push
+                .set_push_destination(config, &incomplete_head, Uuid::from_u128(2), 1_900_000_000)
+                .expect("should record incomplete graph publication");
+
+            assert_eq!(
+                RemoteOperationRecord::completed_asset_transfer_destinations(
+                    config, "origin", "main"
+                )
+                .expect("should load remotely verified asset destinations"),
+                vec![clone_head, push_head],
+                "only completed clone downloads and verified push uploads establish remote coverage"
+            );
+        }
 
         #[test]
         fn test_remote_operation_resumes_until_completed() {

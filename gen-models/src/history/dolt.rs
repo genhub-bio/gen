@@ -783,6 +783,60 @@ pub fn is_ancestor(
     )
 }
 
+/// Finds the closest first-parent commit shared with any verified history head.
+///
+/// This lets remote asset transfer resume from known-complete history after a branch rewrite. The
+/// recursive set deduplicates overlapping histories before matching them against the destination.
+pub fn latest_shared_first_parent_ancestor(
+    conn: &GraphConnection,
+    descendant_hash: &DoltHashId,
+    verified_heads: &[DoltHashId],
+) -> SqlResult<Option<DoltHashId>> {
+    if verified_heads.is_empty() {
+        return Ok(None);
+    }
+    let verified_heads = Rc::new(
+        verified_heads
+            .iter()
+            .map(|commit_hash| Value::Text(commit_hash.to_string()))
+            .collect::<Vec<_>>(),
+    );
+    conn.query_row(
+        "WITH RECURSIVE \
+         verified_heads(commit_hash) AS ( \
+             SELECT value FROM rarray(?1) \
+         ), \
+         destination_history(commit_hash, depth) AS ( \
+             SELECT ?2, 0 \
+             UNION ALL \
+             SELECT parents.parent_hash, destination_history.depth + 1 \
+             FROM destination_history \
+             JOIN dolt_commit_ancestors AS parents \
+               ON parents.commit_hash = destination_history.commit_hash \
+              AND parents.parent_index = 0 \
+             WHERE parents.parent_hash IS NOT NULL \
+         ), \
+         verified_history(commit_hash) AS ( \
+             SELECT commit_hash FROM verified_heads \
+             UNION \
+             SELECT parents.parent_hash \
+             FROM verified_history \
+             JOIN dolt_commit_ancestors AS parents \
+               ON parents.commit_hash = verified_history.commit_hash \
+              AND parents.parent_index = 0 \
+             WHERE parents.parent_hash IS NOT NULL \
+         ) \
+         SELECT destination_history.commit_hash \
+         FROM destination_history \
+         JOIN verified_history USING (commit_hash) \
+         ORDER BY destination_history.depth \
+         LIMIT 1",
+        params![verified_heads, descendant_hash],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
 pub fn merge_base(
     conn: &GraphConnection,
     source_ref: &str,
@@ -1138,10 +1192,10 @@ mod tests {
         DoltHistoryStore, active_branch, add_remote, branch_exists, branch_hash, branch_rows,
         branches_exist, checkout, commit_all, commit_exists, commit_parents, commit_staged_all,
         conflict_rows, connect_branch, create_branch, delete_branch_force, diff_row_count,
-        get_branch, hash_of, is_ancestor, is_current_branch_dirty, log_entries,
-        log_entries_for_hashes, log_entries_for_revision, merge, merge_base, remote_rows,
-        remove_remote, reset_hard, search_branch_names, set_commit_author_email,
-        set_commit_author_name, status_rows,
+        get_branch, hash_of, is_ancestor, is_current_branch_dirty,
+        latest_shared_first_parent_ancestor, log_entries, log_entries_for_hashes,
+        log_entries_for_revision, merge, merge_base, remote_rows, remove_remote, reset_hard,
+        search_branch_names, set_commit_author_email, set_commit_author_name, status_rows,
     };
     use crate::{
         annotations::{AnnotationFileChecksumOverrides, add_annotation_file},
@@ -1393,6 +1447,69 @@ mod tests {
         assert_eq!(
             common_ancestor, base,
             "merge base should be common ancestor"
+        );
+    }
+
+    #[test]
+    fn test_latest_shared_first_parent_ancestor_excludes_merge_second_parent() {
+        let conn = get_connection(None).expect("should create graph database");
+
+        Collection::create(&conn, "verified-base").expect("should insert verified base row");
+        let verified_base =
+            commit_all(&conn, "verified base").expect("should commit verified base");
+        let main_branch = active_branch(&conn).expect("should resolve main branch");
+        create_branch(&conn, "verified-feature").expect("should create first verified branch");
+        create_branch(&conn, "verified-other").expect("should create second verified branch");
+
+        checkout(&conn, "verified-feature").expect("should checkout first verified branch");
+        Collection::create(&conn, "feature-row").expect("should insert first verified row");
+        let feature_head = commit_all(&conn, "feature").expect("should commit feature");
+
+        checkout(&conn, "verified-other").expect("should checkout second verified branch");
+        Collection::create(&conn, "other-row").expect("should insert second verified row");
+        let other_head = commit_all(&conn, "other").expect("should commit other branch");
+
+        checkout(&conn, &main_branch).expect("should checkout destination branch");
+        Collection::create(&conn, "destination-row").expect("should insert destination row");
+        let first_parent = commit_all(&conn, "destination first parent")
+            .expect("should commit destination first parent");
+        let destination = conn
+            .with_transaction(|| merge(&conn, "verified-feature"))
+            .expect("should merge verified feature into the destination");
+
+        assert_eq!(
+            merge_base(&conn, &destination.to_string(), &feature_head.to_string())
+                .expect("should resolve merge base through the second parent"),
+            feature_head
+        );
+        assert_eq!(
+            commit_parents(&conn, &destination)
+                .expect("should read destination parents")
+                .first(),
+            Some(&first_parent),
+            "the merged destination should use its main-side commit as first parent"
+        );
+        assert_eq!(
+            latest_shared_first_parent_ancestor(&conn, &destination, &[feature_head, other_head],)
+                .expect("should find coverage shared by verified first-parent histories"),
+            Some(verified_base),
+            "overlapping verified histories should find their shared base without following the second parent"
+        );
+        assert_eq!(
+            latest_shared_first_parent_ancestor(&conn, &destination, &[first_parent, other_head],)
+                .expect("should prefer the closest verified first-parent history"),
+            Some(first_parent),
+            "the first-parent proof is nearer even when another verified head diverges"
+        );
+        assert_eq!(
+            latest_shared_first_parent_ancestor(&conn, &destination, &[])
+                .expect("should handle no verified history"),
+            None
+        );
+        assert_eq!(
+            latest_shared_first_parent_ancestor(&conn, &destination, &[DoltHashId([9_u8; 20])],)
+                .expect("should handle an unknown verified history"),
+            None
         );
     }
 

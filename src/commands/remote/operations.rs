@@ -87,8 +87,8 @@ use gen_models::{
     db::{ConfigConnection, GraphConnection},
     errors::{QueryError, RemoteError as ModelRemoteError},
     history::dolt::{
-        active_branch, add_remote, branch_hash, checkout, clone_remote, fetch, hash_of, pull, push,
-        push_force, remote_rows, set_remote_url,
+        active_branch, add_remote, branch_hash, checkout, clone_remote, fetch, hash_of,
+        latest_shared_first_parent_ancestor, pull, push, push_force, remote_rows, set_remote_url,
     },
     operations::{
         Defaults, Remote, RemoteBranch, RemoteOperationKind as StoredRemoteOperationKind,
@@ -2770,16 +2770,21 @@ pub fn execute_push(
         };
         Some((operation, renewal, destination_hash))
     };
-    let assets_transfer_checkpoint =
-        if let Some((operation, _, destination_hash)) = push_context.as_ref() {
-            validated_asset_transfer_checkpoint(
-                &graph,
-                operation.assets_transfer_checkpoint.as_ref(),
-                destination_hash,
-            )?
-        } else {
-            previous_hash
-        };
+    let (destination_ref, assets_transfer_checkpoint) = if let Some((_, _, destination_hash)) =
+        push_context.as_ref()
+    {
+        let verified_destinations = RemoteOperationRecord::completed_asset_transfer_destinations(
+            &config,
+            &remote.name,
+            &branch,
+        )?;
+        (
+            Some(destination_hash.to_string()),
+            latest_shared_first_parent_ancestor(&graph, destination_hash, &verified_destinations)?,
+        )
+    } else {
+        (None, previous_hash)
+    };
     let push_authorization = push_context
         .as_ref()
         .map(|(_, renewal, _)| {
@@ -2805,7 +2810,7 @@ pub fn execute_push(
             AssetTransferRun {
                 target: AssetTransferTarget {
                     branch: &branch,
-                    history_ref: &branch,
+                    history_ref: destination_ref.as_deref().unwrap_or(&branch),
                     range: AssetTransferRange {
                         from_commit: assets_transfer_checkpoint.as_ref(),
                         previous_hash: previous_hash.as_ref(),
@@ -2916,21 +2921,6 @@ pub fn is_first_parent_ancestor(
     )
 }
 
-fn validated_asset_transfer_checkpoint(
-    graph: &GraphConnection,
-    checkpoint: Option<&DoltHashId>,
-    destination: &DoltHashId,
-) -> Result<Option<DoltHashId>, SqlError> {
-    // A hard reset or an older client's local merge can leave a checkpoint outside published
-    // first-parent history, so that asset range must be planned again from the beginning.
-    match checkpoint {
-        Some(checkpoint) if is_first_parent_ancestor(graph, checkpoint, destination)? => {
-            Ok(Some(*checkpoint))
-        }
-        Some(_) | None => Ok(None),
-    }
-}
-
 pub fn execute_pull(
     workspace: &Workspace,
     explicit_remote: Option<&str>,
@@ -2976,11 +2966,16 @@ pub fn execute_pull(
     let local_destination_hash = hash_of(&graph, &branch)?;
     let tracking_ref = format!("{}/{}", remote.name, branch);
     let published_destination_hash = hash_of(&graph, &tracking_ref)?;
-    let assets_transfer_checkpoint = validated_asset_transfer_checkpoint(
-        &graph,
-        operation.assets_transfer_checkpoint.as_ref(),
-        &published_destination_hash,
-    )?;
+    let assets_transfer_checkpoint = match operation.assets_transfer_checkpoint.as_ref() {
+        Some(checkpoint)
+            if is_first_parent_ancestor(&graph, checkpoint, &published_destination_hash)? =>
+        {
+            Some(*checkpoint)
+        }
+        // Prior versions checkpointed the local merged head, which may not exist in the
+        // published graph. Restart that asset range from the earliest published commit.
+        Some(_) | None => None,
+    };
     operation.set_destination(&config, &published_destination_hash)?;
     let previous_hash = operation.from_commit;
     transfer_assets(
@@ -7405,117 +7400,190 @@ mod tests {
     }
 
     #[test]
-    fn test_force_push_replans_assets_after_an_off_lineage_checkpoint() {
+    fn test_force_push_recovers_verified_assets_after_incomplete_publication() {
         let environment_lock = ENVIRONMENT_LOCK
             .lock()
             .expect("should lock process environment");
         let api_key = EnvironmentGuard::set("GENHUB_API_KEY", "push-test-key");
-        let b_contents = b"sibling B asset bytes\n";
+        let p_contents = b"verified P asset bytes\n";
+        let a_contents = b"verified A asset bytes\n";
+        let k_contents = b"missing shared K asset bytes\n";
+        let d_contents = b"discarded D asset bytes\n";
+        let b_contents = b"replacement B asset bytes\n";
         let (remote_url, server) = serve_capability_replies(vec![
-            MockGenHubReply::DirectS3PushCapability(TEST_TRANSFER_ID, true),
+            MockGenHubReply::DirectS3PushCapability(Uuid::from_u128(12), true),
+            MockGenHubReply::Http(
+                503,
+                json!({"code": 503, "message": "asset planner unavailable"}).to_string(),
+            ),
+            MockGenHubReply::DirectS3PushCapability(Uuid::from_u128(12), true),
             MockGenHubReply::Http(
                 503,
                 json!({"code": 503, "message": "asset planner unavailable"}).to_string(),
             ),
         ]);
-        let temp = tempdir().expect("should create force-push checkpoint directory");
-        let (workspace, config, base_hash) = create_http_push_fixture(temp.path(), &remote_url);
+        let temp = tempdir().expect("should create force-push recovery directory");
+        let (workspace, config, _) = create_http_push_fixture(temp.path(), &remote_url);
         let graph = get_connection(
             workspace
                 .graph_db_path()
-                .expect("should resolve force-push graph path"),
+                .expect("should resolve force-push recovery graph path"),
         )
-        .expect("should open force-push graph");
+        .expect("should open force-push recovery graph");
 
-        let a_contents = b"previously published A asset\n";
-        let asset_a = test_asset(a_contents, "asset-a.gfa", 1);
-        AssetRef::create(&graph, &asset_a).expect("should add asset A");
+        let asset_p = test_asset(p_contents, "asset-p.gfa", 1);
+        AssetRef::create(&graph, &asset_p).expect("should add verified P asset");
+        write_test_versioned_asset(&workspace, &asset_p, p_contents);
+        let p_hash = commit_all(&graph, "commit P").expect("should commit P");
+
+        let asset_a = test_asset(a_contents, "asset-a.gfa", 2);
+        AssetRef::create(&graph, &asset_a).expect("should add verified A asset");
         write_test_versioned_asset(&workspace, &asset_a, a_contents);
-        let a_hash = commit_all(&graph, "commit A").expect("should commit A");
+        let a_hash = commit_all(&graph, "commit A from P").expect("should commit A");
 
-        let mut published_push = seed_push_session(&config, "main", &a_hash, false);
-        published_push
+        let mut completed_push = seed_push_session(&config, "main", &a_hash, false);
+        completed_push
             .set_push_destination(
                 &config,
                 &a_hash,
-                TEST_TRANSFER_ID,
+                Uuid::from_u128(10),
                 Utc::now().timestamp() + 3600,
             )
             .expect("should record A graph publication");
-        published_push
+        completed_push
             .advance_assets_transfer_checkpoint(&config, &a_hash)
             .expect("should checkpoint A assets");
-        published_push
+        completed_push
             .complete(&config)
-            .expect("should complete A push history");
+            .expect("should complete verified A push history");
 
-        reset_hard(&graph, &base_hash.to_string()).expect("should hard reset to A's parent");
-        let asset_b = test_asset(b_contents, "asset-b.gfa", 2);
-        AssetRef::create(&graph, &asset_b).expect("should add sibling asset B");
-        fs::write(workspace.base_dir().join("asset-b.gfa"), b_contents)
-            .expect("should materialize sibling asset B");
+        reset_hard(&graph, &p_hash.to_string()).expect("should start the unfinished branch at P");
+        let asset_k = test_asset(k_contents, "asset-k.gfa", 3);
+        AssetRef::create(&graph, &asset_k).expect("should add missing shared K asset");
+        write_test_versioned_asset(&workspace, &asset_k, k_contents);
+        fs::write(workspace.base_dir().join("asset-k.gfa"), k_contents)
+            .expect("should materialize missing shared K asset");
+        let k_hash = commit_all(&graph, "commit K from P").expect("should commit K");
+
+        let asset_d = test_asset(d_contents, "asset-d.gfa", 4);
+        AssetRef::create(&graph, &asset_d).expect("should add discarded D asset");
+        write_test_versioned_asset(&workspace, &asset_d, d_contents);
+        let d_hash = commit_all(&graph, "commit D from K").expect("should commit D");
+
+        let mut pending_push = seed_push_session(&config, "main", &d_hash, true);
+        assert_eq!(
+            pending_push.assets_transfer_checkpoint,
+            Some(a_hash),
+            "the incomplete push should carry the previous verified A checkpoint"
+        );
+        pending_push
+            .set_push_destination(
+                &config,
+                &d_hash,
+                Uuid::from_u128(11),
+                Utc::now().timestamp() + 3600,
+            )
+            .expect("should record D graph publication without verified assets");
+
+        reset_hard(&graph, &k_hash.to_string()).expect("should force-push a sibling of D");
+        let asset_b = test_asset(b_contents, "asset-b.gfa", 5);
+        AssetRef::create(&graph, &asset_b).expect("should add replacement B asset");
         write_test_versioned_asset(&workspace, &asset_b, b_contents);
-        let b_hash = commit_all(&graph, "commit sibling B").expect("should commit sibling B");
+        fs::write(workspace.base_dir().join("asset-b.gfa"), b_contents)
+            .expect("should materialize replacement B asset");
+        let b_hash = commit_all(&graph, "commit replacement B from K").expect("should commit B");
         assert!(
-            !super::is_first_parent_ancestor(&graph, &a_hash, &b_hash)
-                .expect("should check A's ancestry relative to B"),
-            "sibling B should not contain A in first-parent history"
+            !super::is_first_parent_ancestor(&graph, &d_hash, &b_hash)
+                .expect("should check D's ancestry relative to B"),
+            "replacement B should not contain the incomplete D commit"
         );
         assert!(
-            super::is_first_parent_ancestor(&graph, &base_hash, &b_hash)
-                .expect("should check the shared base's ancestry"),
-            "the hard-reset base remains in B's first-parent history"
+            super::is_first_parent_ancestor(&graph, &k_hash, &b_hash)
+                .expect("should check K's ancestry relative to B"),
+            "replacement B should retain the unverified K commit"
         );
         drop(graph);
 
-        let mut resumed_push = seed_push_session(&config, "main", &b_hash, true);
-        assert_eq!(
-            resumed_push.assets_transfer_checkpoint,
-            Some(a_hash),
-            "older clients may retain A's completed push checkpoint"
-        );
-        resumed_push
+        pending_push
+            .prepare_push_session(&config, &b_hash, true)
+            .expect("should prepare force-push session for replacement B");
+        pending_push
             .set_push_destination(
                 &config,
                 &b_hash,
-                TEST_TRANSFER_ID,
+                Uuid::from_u128(12),
                 Utc::now().timestamp() + 3600,
             )
-            .expect("should seed B's already-published graph lease");
+            .expect("should record B graph publication before its asset transfer");
 
-        let result = execute_push(&workspace, None, None, true);
-        let requests = server.join().expect("GenHub server should finish");
+        let first_retry = execute_push(&workspace, None, None, true);
+        let first_retry_error = first_retry
+            .as_ref()
+            .err()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let pending_after_first_retry = reload_push_operation(&config, pending_push.id);
+        let second_retry = execute_push(&workspace, None, None, true);
+        let second_retry_error = second_retry
+            .as_ref()
+            .err()
+            .map(ToString::to_string)
+            .unwrap_or_default();
         drop(api_key);
         drop(environment_lock);
 
         assert!(
-            result.is_err(),
-            "the mock asset planner should stop the resumed push after inspecting its request"
+            first_retry_error.contains("HTTP 503")
+                && first_retry_error.contains("asset planner unavailable"),
+            "the first retry should fail at the mocked asset planner, got: {first_retry_error}"
         );
+        assert!(
+            second_retry_error.contains("HTTP 503")
+                && second_retry_error.contains("asset planner unavailable"),
+            "the second retry should fail at the mocked asset planner, got: {second_retry_error}"
+        );
+        let requests = server.join().expect("GenHub server should finish");
         assert_eq!(
             requests.len(),
-            2,
-            "push should request capability and asset plan"
+            4,
+            "both retries should request a capability and an asset plan"
         );
-        assert!(requests[0].starts_with("POST /api/repos/alice/example/remote-capability "));
-        assert!(requests[1].starts_with("POST /api/repos/alice/example/asset-transfers "));
-        let request_body = requests[1]
-            .split_once("\r\n\r\n")
-            .map(|(_, body)| body)
-            .expect("asset planning request should contain a JSON body");
-        let request: serde_json::Value =
-            serde_json::from_str(request_body).expect("asset planning request should be JSON");
+        assert_eq!(pending_after_first_retry.to_commit, Some(b_hash));
         assert_eq!(
-            request["upload_sizes"][asset_b.id.to_string()],
-            u64::try_from(b_contents.len()).expect("B asset length should fit in u64")
+            pending_after_first_retry.assets_transfer_checkpoint,
+            Some(a_hash)
         );
-        assert_eq!(request["from_commit"], serde_json::Value::Null);
-        assert_eq!(request["to_commit"], b_hash.to_string());
-        assert!(
-            request["upload_sizes"]
-                .get(asset_a.id.to_string())
-                .is_none()
-        );
+        assert!(pending_after_first_retry.completed_at.is_none());
+
+        for (index, asset_request) in [requests.get(1), requests.get(3)].into_iter().enumerate() {
+            let asset_request = asset_request.expect("should record asset request for each retry");
+            assert!(asset_request.starts_with("POST /api/repos/alice/example/asset-transfers "));
+            let request_body = asset_request
+                .split_once("\r\n\r\n")
+                .map(|(_, body)| body)
+                .expect("asset planning request should contain a JSON body");
+            let request: serde_json::Value =
+                serde_json::from_str(request_body).expect("asset planning request should be JSON");
+            assert_eq!(request["from_commit"], p_hash.to_string());
+            assert_eq!(request["to_commit"], b_hash.to_string());
+            assert_eq!(
+                request["upload_sizes"][asset_k.id.to_string()],
+                u64::try_from(k_contents.len()).expect("K asset length should fit in u64"),
+                "both retries must include the missing K asset"
+            );
+            assert_eq!(
+                request["upload_sizes"][asset_b.id.to_string()],
+                u64::try_from(b_contents.len()).expect("B asset length should fit in u64")
+            );
+            for completed_or_discarded in [&asset_p, &asset_a, &asset_d] {
+                assert!(
+                    request["upload_sizes"]
+                        .get(completed_or_discarded.id.to_string())
+                        .is_none(),
+                    "retry {index} should omit assets outside the pending verified range"
+                );
+            }
+        }
     }
 
     #[test]
