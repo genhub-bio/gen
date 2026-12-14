@@ -332,6 +332,7 @@ fn call_cli() -> Result<(), Box<dyn std::error::Error>> {
                         graph_conn,
                         &workspace,
                         &diff.graph,
+                        &DiffLegend::between(&query_name, &base_name),
                         PlotSize {
                             columns: png_columns,
                             rows: png_rows,

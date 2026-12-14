@@ -441,19 +441,29 @@ pub fn write_diff_graph_png(
     conn: &GraphConnection,
     workspace: &Workspace,
     diff_graph: &DiffGenGraph,
+    legend: &DiffLegend,
     size: PlotSize,
     output: &mut impl Write,
 ) -> io::Result<()> {
     let component = build_diff_graph_component(diff_graph, String::new());
-    let (mut engine, zoom_levels, mut view_state) =
-        create_gen_graph_engine(component.graph.clone(), (conn, workspace));
-    apply_diff_highlights(&mut view_state, &component);
+    let legend = legend.line(component.has_modified_marks());
+    let database = GraphDatabase::for_connection(conn, workspace)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let mut controller = GenGraphController::for_diff(database, component)
+        .with_layout_mode(gen_tui::LayoutMode::Curved);
+    controller.set_scale_placement(ScalePlacement::BelowContent);
     let area = Rect::new(0, 0, size.columns, size.rows);
     let mut buffer = Buffer::empty(area);
-    view_state.layout_mode = gen_tui::LayoutMode::Curved;
-    let view = GraphView::new(&mut engine, &zoom_levels[view_state.zoom_index].1);
-    StatefulWidget::render(view, area, &mut buffer, &mut view_state);
-    write_cropped_png(&buffer, &view_state.overlay_primitives, size.scale, output)
+    let mut graph_area = area;
+    if graph_area.height > 1 {
+        graph_area.height -= 1;
+    }
+    controller.render_settled(&mut buffer, graph_area, Style::default());
+    if area.height > 1 {
+        let row = controller.footer_row(&buffer, graph_area, graph_area.bottom());
+        buffer.set_line(area.x, row, &legend, area.width);
+    }
+    write_cropped_png(&buffer, controller.overlay_primitives(), size.scale, output)
 }
 
 fn draw_flags_under_nodes(controller: &mut GenGraphController, buffer: &mut Buffer, area: Rect) {
@@ -582,7 +592,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        test_helpers::setup_gen,
+        test_helpers::{setup_gen, setup_gen_on_disk},
         views::{
             gen_graph_widget::TRUNCATED_ZOOM_LEVEL,
             graph_overlay::has_path_overlay,
@@ -919,6 +929,34 @@ mod tests {
             }],
         );
         graph
+    }
+
+    #[test]
+    fn test_diff_png_keeps_the_comparison_legend_when_cropped() {
+        let context = setup_gen_on_disk();
+        let render = |query, base| {
+            let mut bytes = Vec::new();
+            write_diff_graph_png(
+                context.graph().conn(),
+                context.workspace(),
+                &added_chain_diff(),
+                &DiffLegend::between(query, base),
+                PlotSize {
+                    columns: 120,
+                    rows: 30,
+                    scale: 1,
+                },
+                &mut bytes,
+            )
+            .expect("should export a diff with its comparison key");
+            png_dimensions(&bytes)
+        };
+        let (short_width, _) = render("query", "base");
+        let (long_width, _) = render("descriptive-query-sample", "descriptive-base-sample");
+        assert!(
+            long_width > short_width,
+            "cropping must include the complete comparison labels below the graph"
+        );
     }
 
     fn run_diff_script(keys: Vec<KeyCode>) -> bool {

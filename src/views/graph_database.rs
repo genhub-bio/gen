@@ -47,11 +47,11 @@ pub(super) struct ViewerConnection {
     pub(super) sequence_revisions: Vec<String>,
     branch: Option<String>,
     workspace: Option<Workspace>,
-    /// Kept so the graph stays reachable after the repository that registered its VFS is dropped.
-    _graph_anchor: Option<GraphVfsAnchor>,
     /// Present for a graph on a cloud VFS: the one connection every copy of this context uses,
     /// opened by whichever consumer asks first.
     shared_connection: Option<Arc<Mutex<Option<SharedGraphConnection>>>>,
+    /// Dropped after the shared connection so the VFS has no live clients at destruction.
+    _graph_anchor: Option<GraphVfsAnchor>,
 }
 
 impl ViewerConnection {
@@ -256,15 +256,20 @@ pub(crate) fn load_block_group_graph(
 
 #[cfg(test)]
 mod tests {
+    use core::ffi::c_void;
     use std::{
         error::Error,
         path::{Path, PathBuf},
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex, Weak,
+            atomic::{AtomicBool, Ordering},
+        },
     };
 
     use gen_core::{HashId, Workspace};
-    use gen_models::db::GraphVfsAnchor;
-    use rusqlite::Connection;
+    use gen_models::db::{GraphConnection, GraphVfsAnchor};
+    use parking_lot::ReentrantMutex;
+    use rusqlite::{Connection, ffi};
     use tempfile::tempdir;
 
     use super::{GraphDatabase, ViewerConnection};
@@ -275,6 +280,71 @@ mod tests {
         connection.execute("CREATE TABLE viewer_marker(value TEXT NOT NULL)", [])?;
         connection.execute("INSERT INTO viewer_marker(value) VALUES (?1)", [marker])?;
         Ok(())
+    }
+
+    struct ConnectionCloseObserver {
+        anchor: Weak<Mutex<Connection>>,
+        closed_before_anchor: Arc<AtomicBool>,
+    }
+
+    impl Drop for ConnectionCloseObserver {
+        fn drop(&mut self) {
+            self.closed_before_anchor
+                .store(self.anchor.upgrade().is_some(), Ordering::SeqCst);
+        }
+    }
+
+    unsafe extern "C" fn observe_connection_close(observer: *mut c_void) {
+        // SQLite owns this box after registration and releases it when the connection closes.
+        drop(unsafe { Box::from_raw(observer.cast::<ConnectionCloseObserver>()) });
+    }
+
+    unsafe extern "C" fn unused_scalar(
+        _context: *mut ffi::sqlite3_context,
+        _count: core::ffi::c_int,
+        _values: *mut *mut ffi::sqlite3_value,
+    ) {
+    }
+
+    #[test]
+    fn test_shared_connection_closes_before_its_vfs_anchor() {
+        let anchor = Arc::new(Mutex::new(
+            Connection::open_in_memory().expect("should open the VFS anchor"),
+        ));
+        let closed_before_anchor = Arc::new(AtomicBool::new(false));
+        let connection = Connection::open_in_memory().expect("should open a graph connection");
+        let observer = Box::new(ConnectionCloseObserver {
+            anchor: Arc::downgrade(&anchor),
+            closed_before_anchor: Arc::clone(&closed_before_anchor),
+        });
+        // The function's destructor observes actual SQLite teardown, including its last Arc.
+        let result = unsafe {
+            ffi::sqlite3_create_function_v2(
+                connection.handle(),
+                c"observe_close".as_ptr(),
+                0,
+                ffi::SQLITE_UTF8,
+                Box::into_raw(observer).cast(),
+                Some(unused_scalar),
+                None,
+                None,
+                Some(observe_connection_close),
+            )
+        };
+        assert_eq!(result, ffi::SQLITE_OK);
+        let mut viewer = ViewerConnection::for_path(PathBuf::new());
+        viewer.shared_connection = Some(Arc::new(Mutex::new(Some(Arc::new(ReentrantMutex::new(
+            GraphConnection(connection),
+        ))))));
+        viewer._graph_anchor = Some(anchor);
+        let copy = viewer.clone();
+        drop(viewer);
+        assert!(!closed_before_anchor.load(Ordering::SeqCst));
+        drop(copy);
+        assert!(
+            closed_before_anchor.load(Ordering::SeqCst),
+            "the final graph connection must close while its VFS anchor is alive"
+        );
     }
 
     #[test]

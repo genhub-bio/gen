@@ -200,6 +200,9 @@ which sample it was written against:
 gen view <graph> --sample <sample> --png plot.png --annotation-file genes
 ```
 
+Sample comparison PNGs include a legend naming the query and base below the graph,
+using the same change colors and rendering as the Jupyter and browser viewers.
+
 `--png-columns` (default 600)
 and `--png-rows` (default 300) set the canvas size in terminal cells before
 trimming, so a larger value shows more of the graph. The default canvas is large enough to
