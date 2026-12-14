@@ -580,7 +580,7 @@ mod tests {
 
     // The child already contains all three junctions from the full path.
     // [AAAAAAAAAA] --> [TTTTTTTTTT] --> [CCCCCCCCCC] --> [GGGGGGGGGG]
-    //          10          20          30
+    //                  10           20            30
     // Chunk 10..30 includes only the T -> C junction at 20.
     #[test]
     fn test_derive_chunk_in_populated_child_keeps_only_interior_path_edges() {

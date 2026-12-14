@@ -4635,7 +4635,8 @@ mod tests {
     }
 
     // The new first edge skips the first two bases.
-    // [START:0] --> [AAAAAAAA] --> [TTTTTTTTTT] --> [CCCCCCCCCC] --> [GGGGGGGGGG] --> [END]
+    // Before  [START:0] --> [AAAAAAAAAA] --> [TTTTTTTTTT] --> [CCCCCCCCCC] --> [GGGGGGGGGG] --> [END]
+    // After   [START:0] ----> [AAAAAAAA] --> [TTTTTTTTTT] --> [CCCCCCCCCC] --> [GGGGGGGGGG] --> [END]
     #[test]
     fn test_new_path_with_prefix_deletion() {
         let conn = &get_connection(None).unwrap();
@@ -4663,7 +4664,8 @@ mod tests {
     }
 
     // The new last edge skips the final two bases.
-    // [START] --> [AAAAAAAAAA] --> [TTTTTTTTTT] --> [CCCCCCCCCC] --> [GGGGGGGG] --> [END:0]
+    // Before  [START] --> [AAAAAAAAAA] --> [TTTTTTTTTT] --> [CCCCCCCCCC] --> [GGGGGGGGGG] --> [END]
+    // After   [START] --> [AAAAAAAAAA] --> [TTTTTTTTTT] --> [CCCCCCCCCC] --> [GGGGGGGG]   --> [END:0]
     #[test]
     fn test_new_path_with_suffix_deletion() {
         let conn = &get_connection(None).unwrap();
@@ -4691,7 +4693,8 @@ mod tests {
     }
 
     // Deleting every block leaves only the edge between the markers.
-    // [START:0] --> [END:0]
+    // Before  [START] --> [AAAAAAAAAA] --> [TTTTTTTTTT] --> [CCCCCCCCCC] --> [GGGGGGGGGG] --> [END]
+    // After   [START:0] --> [END:0]
     #[test]
     fn test_new_path_with_full_deletion() {
         let conn = &get_connection(None).unwrap();
