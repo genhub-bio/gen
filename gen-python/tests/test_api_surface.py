@@ -318,8 +318,8 @@ class StitchTests(RepositoryTestCase):
         )
         self.assertEqual(self.sequences(stitched), ["CCTTGGGGAC"])
         path = self.root / "stitched.fa"
-        stitched.export_fasta(str(path))
-        self.assertIn("CCTTGGGGAC", path.read_text())
+        stitched.export_reference_fasta(str(path))
+        self.assertIn("CCCCGGGGAC", path.read_text())
 
     def test_stitching_rejects_bad_parts(self):
         with self.assertRaises(ValueError):
@@ -450,7 +450,7 @@ class SubgraphAndCoordinateTests(RepositoryTestCase):
         """The exported FASTA sequence, or None when the graph has no current path."""
         out = self.root / (graph.sample.name + ".fa")
         try:
-            graph.export_fasta(str(out))
+            graph.export_reference_fasta(str(out))
         except RuntimeError as error:
             self.assertIn("No current path", str(error))
             return None

@@ -38,7 +38,7 @@ class EditingTestCase(unittest.TestCase):
 
     def export_sequence(self, sequence_graph):
         path = self.root / "export.fa"
-        sequence_graph.export_fasta(str(path))
+        sequence_graph.export_reference_fasta(str(path))
         return read_fasta(path)
 
     def is_editable(self, sequence_graph, locus):
@@ -361,31 +361,47 @@ class SimpleGraphEditingTests(EditingTestCase):
 
         self.assertTrue(self.contains(child[0], "ATCTTTCGATCGATCGATCGCAGAGA"))
 
-    def test_export_fasta_reflects_insert_on_path(self):
+    def test_reference_export_is_fixed_after_insert_on_path(self):
         self.graph.insert("GG", after=self.reference_locus.slice(9, 10).start())
 
         self.assertEqual(
-            self.export_sequence(self.graph),
+            self.export_sequence(self.graph), self.reference_locus.sequence
+        )
+        self.assertEqual(
+            str(self.graph.all_sequences()[0]),
             "ATCGATCGATGGCGATCGATCGGGAACACACAGAGA",
         )
 
-    def test_export_fasta_reflects_replace_on_path(self):
+    def test_reference_export_is_fixed_after_replace_on_path(self):
         self.graph.replace("m123:3-5", "TT")
 
         self.assertEqual(
-            self.export_sequence(self.graph), "ATCTTTCGATCGATCGATCGGGAACACACAGAGA"
+            self.export_sequence(self.graph), self.reference_locus.sequence
+        )
+        self.assertEqual(
+            str(self.graph.all_sequences()[0]), "ATCTTTCGATCGATCGATCGGGAACACACAGAGA"
         )
 
-    def test_export_fasta_reflects_delete_on_path(self):
+    def test_reference_export_is_fixed_after_delete_on_path(self):
         self.graph.delete("m123:20-28")
 
-        self.assertEqual(self.export_sequence(self.graph), "ATCGATCGATCGATCGATCGCAGAGA")
+        self.assertEqual(
+            self.export_sequence(self.graph), self.reference_locus.sequence
+        )
+        self.assertEqual(
+            str(self.graph.all_sequences()[0]), "ATCGATCGATCGATCGATCGCAGAGA"
+        )
 
-    def test_export_fasta_reflects_chained_edits_in_order(self):
+    def test_reference_export_is_fixed_after_chained_edits_in_order(self):
         self.graph.replace("m123:3-5", "TT")
         self.graph.delete("m123:20-28")
 
-        self.assertEqual(self.export_sequence(self.graph), "ATCTTTCGATCGATCGATCGCAGAGA")
+        self.assertEqual(
+            self.export_sequence(self.graph), self.reference_locus.sequence
+        )
+        self.assertEqual(
+            str(self.graph.all_sequences()[0]), "ATCTTTCGATCGATCGATCGCAGAGA"
+        )
 
     def test_copy_rejects_existing_sample(self):
         self.sample.copy("child")
@@ -654,13 +670,15 @@ class PathUpdateTests(EditingTestCase):
     def sequences(self):
         return sorted({str(sequence) for sequence in self.graph.all_sequences()})
 
-    def test_edit_next_to_an_earlier_deletion_updates_the_path(self):
-        self.graph.delete("v:4-6")
+    def test_edit_next_to_a_deletion_uses_reference_coordinates(self):
+        with self.assertRaisesRegex(ValueError, "not present"):
+            self.graph.delete("v:4-6")
+        self.graph.delete("v:8-10")
 
         self.assertEqual(self.sequences(), ["AAAAGG"])
-        self.assertEqual(self.export_sequence(self.graph), "AAAAGG")
+        self.assertEqual(self.export_sequence(self.graph), "AAAACCCCGGGG")
 
-    def test_successful_edit_updates_the_path(self):
+    def test_successful_edit_preserves_the_path(self):
         graph = self.repository.import_sequence("AAAACCCCGGGG", name="w", sample="q")
         graph.replace("w:4-8", "TT")
 
@@ -668,7 +686,7 @@ class PathUpdateTests(EditingTestCase):
             sorted({str(sequence) for sequence in graph.all_sequences()}),
             ["AAAATTGGGG"],
         )
-        self.assertEqual(self.export_sequence(graph), "AAAATTGGGG")
+        self.assertEqual(self.export_sequence(graph), "AAAACCCCGGGG")
 
 
 if __name__ == "__main__":

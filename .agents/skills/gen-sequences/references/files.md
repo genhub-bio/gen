@@ -166,22 +166,27 @@ branch.
 ## Exports
 
 ```python
-graph.export_fasta(filename, all_sequences=False)
+graph.export_fasta(filename)
+graph.export_reference_fasta(filename)
+paths.export_fasta(filename)  # gen.PathSet
 graph.export_genbank(filename)
 graph.export_gfa(filename, node_max=None)
 ```
 
-All return `None`. Graph-level exports cover the **entire sample**, not just that graph.
-FASTA defaults to current named paths; `all_sequences=True` enumerates alternatives
-with `"{graph_name}.{index}"` headers (1-based). Use it to inspect stacked edits or
-libraries, mindful of the number of combinations. GenBank preserves annotations;
+Graph exports cover the whole sample in the collection. `graph.export_fasta(filename)`
+writes every distinct active sequence per graph under 1-based `{graph_name}.{index}` headers.
+This can be expensive for combinatorial libraries. `graph.export_reference_fasta(filename)`
+writes the stored coordinate paths, which can include retired wildtype sequence.
+`paths.export_fasta(filename)` writes only the selected names in insertion order, including
+separate records for different names with identical sequences. GenBank preserves annotations.
 GFA preserves graph structure and is the choice for handing the whole graph to another tool.
 For a single region as text, read `graph.region("name:0-100").sequence` instead of exporting.
 
 | Goal | Use |
 |---|---|
-| order a synthesized construct or send to a collaborator | `export_fasta` (current paths) or `export_genbank` (with features) |
-| list every library design | `export_fasta(all_sequences=True)` or `[str(s) for s in graph.all_sequences()]` |
+| export selected designs | `paths.export_fasta(filename)` |
+| export coordinate references | `graph.export_reference_fasta(filename)` |
+| export all active sequences | `graph.export_fasta(filename)` |
 | preserve the graph itself | `export_gfa` |
 | one region as a string | `graph.region(...).sequence` |
 
@@ -189,8 +194,7 @@ For a single region as text, read `graph.region("name:0-100").sequence` instead 
 
 - Reading a FASTA with Biopython, slicing strings, and writing a new FASTA to "edit" it. Import
   it, `sample.copy()`, edit with `replace`/`insert`/`delete`, and export at the end.
-- Exporting default FASTA after `stack=True` edits and concluding the edit is missing. Default
-  FASTA shows the original path; use `all_sequences=True`.
+- Passing the removed `all_sequences` flag. Choose the export method by the intended records.
 - Exporting a graph and expecting only that graph. The whole sample is written.
 - Importing the same FASTA twice. It fails; reuse the first `Sample`.
 - Passing a `Sample` object to a file import or update. Those take sample names as strings.

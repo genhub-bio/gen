@@ -79,7 +79,10 @@ graph.export_fasta("design.fa")                             # files.md (whole sa
   applies to every route through its coordinates. Inserting before the first or after the last
   base of a stacked edit's original sequence raises `ValueError`, since the alternative shares
   those points; insert inside it or at the alternative's ends.
-- Graph-level exports cover the **whole sample**, not only that graph.
+- Graph exports cover the whole sample in the collection. `graph.export_fasta(filename)`
+  enumerates all distinct active sequences per graph. For large libraries prefer
+  `paths.export_fasta(filename)` on a selected `gen.PathSet`. Use
+  `graph.export_reference_fasta(filename)` for the stored coordinate references.
 - Mutating calls record operations automatically in SQLite autocommit mode. Use
   `repo.transaction()` or `graph.transaction()` to group edits, imports or updates into one history
   entry on successful exit; nested transactions use SQLite savepoints, and exceptions or

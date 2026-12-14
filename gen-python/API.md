@@ -131,11 +131,60 @@ Python-style slice bounds are supported. Slice steps other than one and empty sl
 `locus.reverse_complement()` returns the same physical span read on the opposite strand. Loci can
 be compared and used as dictionary keys.
 
+### Select and save complete paths
+
+A `gen.PathSet` starts empty and keeps insertion order. Selecting, filtering and exporting
+paths leave repository history and the graph's reference unchanged. For example, on a
+graph with the following two complete DNA sequences you can select both by name.
+
+```python
+paths = gen.PathSet(graph)
+paths.add("design_a", sequence="ATGAAAGCTTAA")
+paths.add("design_b", sequence="ATGGAATTTTAA")
+node = paths["design_a"].nodes[0]
+subset = paths.filter(lambda path: node in path.nodes)
+subset.export_fasta("subset.fa")
+print(paths.sequences())
+```
+
+Use `gen.Path.reference(graph)` to read the current reference when one exists. Include
+it explicitly with `paths.add("wildtype", gen.Path.reference(graph))`. You can also use
+`gen.Path(graph, nodes=nodes)` or pass `nodes=` directly to `add`. Nodes exclude terminal
+markers. The ordered `edges` include both terminal connections. A sequence with no
+complete forward traversal raises `gen.PathNotFoundError`. Multiple matches raise
+`gen.AmbiguousPathError`. Supply nodes or explicit `edges=` to disambiguate.
+
+```python
+proteins = paths.translate(name="selected proteins")
+samples = paths.materialize()
+restored = gen.PathSet.from_samples(graph, samples)
+```
+
+Translation creates a full output graph in the repository and keeps the selected paths
+local. Forward translation reads from the first base through the first in-frame stop.
+Use `paths.translate_to(existing_protein_graph)` for read-only projection. When several
+protein routes spell the same sequence, projection chooses one deterministically by edge
+ID. Direct sequence lookup still requires a unique traversal. Equal output sequences
+keep the first name and record the original names in `result.provenance`.
+
+Materialization creates one new sample per name in a single operation. Each sample has
+one active traversal. The source reference remains the stored coordinate path. Reference-only
+edges and internal continuation markers use chromosome index `-2` and appear with
+`sample[0].plot(show_history=True)`. Shared edges stay active. Pass
+`paths.materialize(reference=some_path)` to specify another reference on the same graph.
+Translated selections carry the corresponding reference in the output alphabet when available.
+If no reference exists, each sample uses its selected traversal as its coordinate path.
+Existing sample names and
+traversals that cannot form a linear graph cause the operation to fail atomically.
+Reconstruction reads the single live route in each supplied sample, in order. The selection's
+name grouping and translation provenance remain local.
+
 ## 4. Edit sequence graphs
 
 Edits are methods on `SequenceGraph` and are recorded as repository operations. Each accepts an
-optional `message`; the default operation message describes the edit. `stack=True` preserves the
-existing route as an alternative and leaves the current path unchanged.
+optional `message`. Both edit modes preserve the stored reference and its coordinates.
+`stack=True` also keeps the old route active. After a non-stacked edit, use the returned
+locus to edit replacement bases. Reference intervals continue to refer to the original bases.
 
 ```python
 hit = graph.search("ATG")[0]
@@ -234,9 +283,16 @@ a requested branch. `repo.get_working_assets()` overlays current pending additio
 on the committed materialized view. `Asset` exposes a content `id`, original `name`, and stored
 `path`; `asset.save_as(destination, overwrite=False)` writes a named readable copy.
 
-Export methods are called on a `SequenceGraph`, but they export the sequence graphs in that graph's
-sample and collection. `graph.export_fasta(filename, all_sequences=False)` writes current paths by
-default; `all_sequences=True` writes every possible graph walk. `graph.export_gfa(filename,
+Graph exports cover every graph in the sample and collection. Choose the FASTA method
+by the records you want. The former `all_sequences` argument has been removed.
+
+| Method | Records |
+|---|---|
+| `graph.export_fasta(filename)` | Every distinct active sequence per graph, named `{graph}.{n}` from 1. Large libraries can be expensive to enumerate. |
+| `graph.export_reference_fasta(filename)` | Each graph's stored reference, even if its route has retired. |
+| `paths.export_fasta(filename)` | One record per named selection in a `PathSet`, in insertion order. |
+
+`graph.export_gfa(filename,
 node_max=None)` writes the sample's graph structure, optionally splitting long nodes.
 `graph.export_genbank(filename)` writes the sample's sequences and annotations. Repository-level
 export helpers also support selecting a sample and collection, but they are internal and not part

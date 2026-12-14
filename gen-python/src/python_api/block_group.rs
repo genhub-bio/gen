@@ -25,7 +25,7 @@ use r#gen::{
 };
 use gen_annotations::projection::annotation_segments;
 use gen_core::{Strand, is_end_node, is_start_node};
-use gen_graph::GraphNode;
+use gen_graph::{GenGraph, GraphNode};
 use gen_models::{
     accession::{Accession, AccessionSpan, NewAccession},
     annotations::{Annotation, AnnotationGroupSample},
@@ -33,6 +33,7 @@ use gen_models::{
     db::DbContext,
     locus::GraphLocus,
     operations::{OperationInfo, OperationSummary},
+    region::ResolvedGenRegion,
     sample::Sample,
 };
 use pyo3::{
@@ -48,7 +49,7 @@ use super::{
         EditKind, EditMode, EditRequest, InsertSite, edit_sequence_graph, insert_at_positions,
     },
     graph_node::PyGraphNode,
-    graph_read::{current_graph, locus_from_region, shortest_route},
+    graph_read::{current_graph, locus_from_region, locus_from_resolved, shortest_route},
     graph_search::PyGraphLocus,
     hash_id::PyHashId,
     jupyter_widget::{PlotOptions, PyGraphController, WidgetOptions, build_widget},
@@ -107,8 +108,8 @@ where
 ///
 /// A sequence graph stores sequence in nodes joined by edges. Every route from the start of the
 /// graph to its end spells one possible sequence, so a single graph can hold a reference together
-/// with its variants, edits and design alternatives. The graph's current path is one such route,
-/// and region strings such as ``"chr1:100-200"`` and integer coordinates count along it.
+/// with its variants, edits and design alternatives. Python edits preserve the stored reference even when
+/// its route retires. Region strings such as ``"chr1:100-200"`` and integer coordinates count along it.
 ///
 /// Get a sequence graph from a `Repository` import, such as `Repository.import_fasta` or
 /// `Repository.import_sequence`, from a `Sample`, or with `Repository.get_sequence_graphs`. Every
@@ -520,6 +521,20 @@ impl PySequenceGraph {
                 "locus needs 0 <= start < end, got start={start}, end={end}"
             )));
         }
+        // GFA imports may have no graph name to put in a region string.
+        if self.name.is_empty() {
+            let context = self.require_context("locus()")?;
+            let conn = context.graph().conn();
+            let path = BlockGroup::get_current_path(conn, &self.id, None)
+                .map_err(block_group_err_to_pyerr)?;
+            let resolved = ResolvedGenRegion::from_path(conn, &path, start, end)
+                .map_err(block_group_err_to_pyerr)?;
+            let target = locus_from_resolved(context, &format!("{start}-{end}"), &resolved)?;
+            return Ok(
+                PyGraphLocus::with_context(target.locus, Some(context.clone()))
+                    .attached_to(Some(self.clone())),
+            );
+        }
         self.region(&format!("{}:{start}-{end}", self.name))
     }
 
@@ -687,41 +702,14 @@ impl PySequenceGraph {
         let conn = context.graph().conn();
         let graph = BlockGroup::get_graph(conn, context.workspace(), &self.id, None)
             .map_err(block_group_err_to_pyerr)?;
-        let dict = PyDict::new(py);
-        let nodes: Vec<PyGraphNode> = graph
-            .nodes()
-            .map(|node| {
-                PyGraphNode::new(node.node_id, node.sequence_start, node.sequence_end)
-                    .with_context(self.context.clone())
-            })
-            .collect();
-        dict.set_item("nodes", nodes)?;
-        let edges = PyDict::new(py);
-        for (src, dst, edge_weights) in graph.all_edges() {
-            let weights: PyResult<Vec<_>> = edge_weights
-                .iter()
-                .map(|w| {
-                    let d = PyDict::new(py);
-                    d.set_item("edge_id", w.edge_id)?;
-                    d.set_item("source_strand", w.source_strand.to_string())?;
-                    d.set_item("target_strand", w.target_strand.to_string())?;
-                    d.set_item("chromosome_index", w.chromosome_index)?;
-                    d.set_item("phased", w.phased)?;
-                    Ok(d)
-                })
-                .collect();
-            edges.set_item(
-                (
-                    PyGraphNode::new(src.node_id, src.sequence_start, src.sequence_end)
-                        .with_context(self.context.clone()),
-                    PyGraphNode::new(dst.node_id, dst.sequence_start, dst.sequence_end)
-                        .with_context(self.context.clone()),
-                ),
-                weights?,
-            )?;
-        }
-        dict.set_item("edges", edges)?;
-        Ok(dict.into_pyobject(py)?.into_any().unbind())
+        self.graph_dict(py, &graph)
+    }
+
+    // Retired ports can split active blocks, so drop history before projecting nodes.
+    #[gen_stub(skip)]
+    fn _active_graph_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let graph = current_graph(self.require_context("path lookup")?, &self.id)?;
+        self.graph_dict(py, &graph)
     }
 
     /// The graph as a `rustworkx.PyDiGraph`.
@@ -768,7 +756,7 @@ impl PySequenceGraph {
                     .iter()
                     .map(|w| {
                         let d = PyDict::new(py);
-                        d.set_item("edge_id", w.edge_id)?;
+                        d.set_item("edge_id", PyHashId::new(w.edge_id))?;
                         d.set_item("source_strand", w.source_strand.to_string())?;
                         d.set_item("target_strand", w.target_strand.to_string())?;
                         d.set_item("chromosome_index", w.chromosome_index)?;
@@ -830,7 +818,7 @@ impl PySequenceGraph {
                     .iter()
                     .map(|w| {
                         let d = PyDict::new(py);
-                        d.set_item("edge_id", w.edge_id)?;
+                        d.set_item("edge_id", PyHashId::new(w.edge_id))?;
                         d.set_item("source_strand", w.source_strand.to_string())?;
                         d.set_item("target_strand", w.target_strand.to_string())?;
                         d.set_item("chromosome_index", w.chromosome_index)?;
@@ -859,28 +847,25 @@ impl PySequenceGraph {
 #[gen_stub_pymethods]
 #[pymethods]
 impl PySequenceGraph {
-    /// Write the sequence graphs of this graph's sample to a FASTA file.
+    /// Write every distinct active sequence to FASTA for each graph in this sample and collection.
     ///
-    /// Every sequence graph in the same sample and collection is written, not only this one.
+    /// Records are named ``{graph name}.{n}`` starting at 1. This enumerates the full
+    /// search space. Use `export_reference_fasta` for the stored coordinate paths.
+    fn export_fasta(&self, filename: String) -> PyResult<()> {
+        let context = self.require_context("export_fasta()")?;
+        export_all_sequences_fasta(
+            context,
+            &self.collection_name,
+            Some(&self.sample_name),
+            &PathBuf::from(filename),
+        )
+    }
+
+    /// Write the stored reference of each graph in this sample and collection to FASTA.
     ///
-    /// Parameters
-    /// ----------
-    /// filename : str
-    ///     Path of the FASTA file to write.
-    /// all_sequences : bool, default False
-    ///     Write every sequence the graphs can spell, as in `all_sequences`, named ``"{graph
-    ///     name}.{n}"`` from 1. By default only the current path of each graph is written.
-    #[pyo3(signature = (filename, all_sequences=false))]
-    fn export_fasta(&self, filename: String, all_sequences: bool) -> PyResult<()> {
-        let ctx = self.require_context("export_fasta()")?;
-        if all_sequences {
-            return export_all_sequences_fasta(
-                ctx,
-                &self.collection_name,
-                Some(&self.sample_name),
-                &PathBuf::from(&filename),
-            );
-        }
+    /// The reference keeps its original coordinates even after edits retire its route.
+    fn export_reference_fasta(&self, filename: String) -> PyResult<()> {
+        let ctx = self.require_context("export_reference_fasta()")?;
         let conn = ctx.graph().conn();
         export_fasta(
             conn,
@@ -1217,6 +1202,44 @@ impl PySequenceGraph {
 }
 
 impl PySequenceGraph {
+    fn graph_dict(&self, py: Python<'_>, graph: &GenGraph) -> PyResult<Py<PyAny>> {
+        let dict = PyDict::new(py);
+        let nodes: Vec<PyGraphNode> = graph
+            .nodes()
+            .map(|node| {
+                PyGraphNode::new(node.node_id, node.sequence_start, node.sequence_end)
+                    .with_context(self.context.clone())
+            })
+            .collect();
+        dict.set_item("nodes", nodes)?;
+        let edges = PyDict::new(py);
+        for (src, dst, edge_weights) in graph.all_edges() {
+            let weights: PyResult<Vec<_>> = edge_weights
+                .iter()
+                .map(|w| {
+                    let d = PyDict::new(py);
+                    d.set_item("edge_id", PyHashId::new(w.edge_id))?;
+                    d.set_item("source_strand", w.source_strand.to_string())?;
+                    d.set_item("target_strand", w.target_strand.to_string())?;
+                    d.set_item("chromosome_index", w.chromosome_index)?;
+                    d.set_item("phased", w.phased)?;
+                    Ok(d)
+                })
+                .collect();
+            edges.set_item(
+                (
+                    PyGraphNode::new(src.node_id, src.sequence_start, src.sequence_end)
+                        .with_context(self.context.clone()),
+                    PyGraphNode::new(dst.node_id, dst.sequence_start, dst.sequence_end)
+                        .with_context(self.context.clone()),
+                ),
+                weights?,
+            )?;
+        }
+        dict.set_item("edges", edges)?;
+        Ok(dict.into_pyobject(py)?.into_any().unbind())
+    }
+
     /// `subgraph()` for integer path coordinates.
     fn subgraph_by_coordinates(
         &self,
@@ -1485,8 +1508,7 @@ impl PySequenceGraph {
     /// message : str, optional
     ///     Message for the recorded operation. Defaults to a description of the edit.
     /// stack : bool, default False
-    ///     Keep the old sequence as an alternative route, so the graph holds both versions and the
-    ///     current path keeps the old one. By default the new sequence supersedes the old.
+    ///     Keep the old sequence as an alternative route. Both modes preserve reference coordinates.
     ///
     /// Returns
     /// -------
@@ -1545,8 +1567,7 @@ impl PySequenceGraph {
     /// message : str, optional
     ///     Message for the recorded operation. Defaults to a description of the edit.
     /// stack : bool, default False
-    ///     Keep the deleted sequence as an alternative route next to the deletion, and leave the
-    ///     current path unchanged.
+    ///     Keep the deleted sequence as an alternative route. Both modes preserve reference coordinates.
     ///
     /// Raises
     /// ------
@@ -1612,8 +1633,7 @@ impl PySequenceGraph {
     /// message : str, optional
     ///     Message for the recorded operation. Defaults to a description of the edit.
     /// stack : bool, default False
-    ///     Keep the existing connection as an alternative route that skips the insertion, and
-    ///     leave the current path unchanged.
+    ///     Keep the existing connection as an alternative route. Both modes preserve reference coordinates.
     ///
     /// Returns
     /// -------

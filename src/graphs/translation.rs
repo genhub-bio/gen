@@ -135,7 +135,8 @@ impl CodonTable {
         })
     }
 
-    fn translate_codon(&self, codon: &[u8]) -> u8 {
+    /// Translate one codon using the graph translator's ambiguity rules.
+    pub fn translate_codon(&self, codon: &[u8]) -> u8 {
         if codon.len() < 3 {
             return b'X';
         }

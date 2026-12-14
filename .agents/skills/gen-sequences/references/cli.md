@@ -12,7 +12,7 @@ coordinates by hand. Both operate on the same `.gen` workspace.
 | `gen init`, `gen clone` | `gen.Repository(path)`, `gen.clone()` |
 | `gen import ...` | `repo.import_fasta/genbank/gfa/sequence/library*` |
 | `gen update ...` | `repo.update_with_*`, `graph.replace/insert/delete` |
-| `gen export ...` | `graph.export_fasta/genbank/gfa` |
+| `gen export ...` | `graph.export_reference_fasta`, `graph.export_fasta`, `graph.export_genbank`, `graph.export_gfa` |
 | `gen derive subgraph` / `chunks` | `graph.subgraph()` / `graph.chunks()` |
 | `gen make-stitch` | `repo.stitch()` |
 | `gen add-annotation` / `add-annotation-file` | `graph.add_annotation()` / `repo.import_annotations()` |

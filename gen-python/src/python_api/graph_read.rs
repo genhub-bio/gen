@@ -12,7 +12,7 @@ use gen_models::{
     block_group_edge::BlockGroupEdge,
     db::DbContext,
     locus::GraphLocus,
-    region::{Region, ResolvedRegionKind, resolve},
+    region::{Region, ResolvedGenRegion, ResolvedRegionKind, resolve},
 };
 use petgraph::Direction::Outgoing;
 use pyo3::{
@@ -40,6 +40,15 @@ pub(crate) fn locus_from_region(
         .map_err(|err| PyValueError::new_err(format!("invalid region '{region}': {err}")))?;
     let resolved = resolve(&parsed, conn, collection_name, sample_name)
         .map_err(|err| PyValueError::new_err(format!("cannot resolve region '{region}': {err}")))?;
+    locus_from_resolved(context, region, &resolved)
+}
+
+pub(crate) fn locus_from_resolved(
+    context: &DbContext,
+    region: &str,
+    resolved: &ResolvedGenRegion,
+) -> PyResult<LocusTarget> {
+    let conn = context.graph().conn();
     // A block-group region's own tree spans every route through the graph, so once
     // edits add bubbles one coordinate maps to several blocks. Its current path gives
     // the single linear reading the coordinates were written against.

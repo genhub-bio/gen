@@ -31,6 +31,7 @@ from .gen import (
     SuperPosition,
     clone,
 )
+from .paths import AmbiguousPathError, Path, PathNotFoundError, PathSet
 
 # Only a live Jupyter kernel can display the browser canvas. Route terminals,
 # scripts, and AI REPLs to the text widget even when the optional dependencies
@@ -49,6 +50,10 @@ else:
 
 # Widgets are only ever returned by plot(), so they are not part of the public namespace.
 __all__ = [
+    "AmbiguousPathError",
+    "Path",
+    "PathNotFoundError",
+    "PathSet",
     "Annotation",
     "Asset",
     "Branch",

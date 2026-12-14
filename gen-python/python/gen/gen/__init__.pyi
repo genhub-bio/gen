@@ -2048,8 +2048,8 @@ class SequenceGraph:
 
     A sequence graph stores sequence in nodes joined by edges. Every route from the start of the
     graph to its end spells one possible sequence, so a single graph can hold a reference together
-    with its variants, edits and design alternatives. The graph's current path is one such route,
-    and region strings such as ``"chr1:100-200"`` and integer coordinates count along it.
+    with its variants, edits and design alternatives. Python edits preserve the stored reference even when
+    its route retires. Region strings such as ``"chr1:100-200"`` and integer coordinates count along it.
 
     Get a sequence graph from a `Repository` import, such as `Repository.import_fasta` or
     `Repository.import_sequence`, from a `Sample`, or with `Repository.get_sequence_graphs`. Every
@@ -2422,21 +2422,18 @@ class SequenceGraph:
         >>> networkx.is_directed_acyclic_graph(nx_graph)
         True
         """
-    def export_fasta(
-        self, filename: builtins.str, all_sequences: builtins.bool = False
-    ) -> None:
+    def export_fasta(self, filename: builtins.str) -> None:
         r"""
-        Write the sequence graphs of this graph's sample to a FASTA file.
+        Write every distinct active sequence to FASTA for each graph in this sample and collection.
 
-        Every sequence graph in the same sample and collection is written, not only this one.
+        Records are named ``{graph name}.{n}`` starting at 1. This enumerates the full
+        search space. Use `export_reference_fasta` for the stored coordinate paths.
+        """
+    def export_reference_fasta(self, filename: builtins.str) -> None:
+        r"""
+        Write the stored reference of each graph in this sample and collection to FASTA.
 
-        Parameters
-        ----------
-        filename : str
-            Path of the FASTA file to write.
-        all_sequences : bool, default False
-            Write every sequence the graphs can spell, as in `all_sequences`, named ``"{graph
-            name}.{n}"`` from 1. By default only the current path of each graph is written.
+        The reference keeps its original coordinates even after edits retire its route.
         """
     def export_gfa(
         self, filename: builtins.str, node_max: typing.Optional[builtins.int] = None
@@ -2638,8 +2635,7 @@ class SequenceGraph:
         message : str, optional
             Message for the recorded operation. Defaults to a description of the edit.
         stack : bool, default False
-            Keep the old sequence as an alternative route, so the graph holds both versions and the
-            current path keeps the old one. By default the new sequence supersedes the old.
+            Keep the old sequence as an alternative route. Both modes preserve reference coordinates.
 
         Returns
         -------
@@ -2682,8 +2678,7 @@ class SequenceGraph:
         message : str, optional
             Message for the recorded operation. Defaults to a description of the edit.
         stack : bool, default False
-            Keep the deleted sequence as an alternative route next to the deletion, and leave the
-            current path unchanged.
+            Keep the deleted sequence as an alternative route. Both modes preserve reference coordinates.
 
         Raises
         ------
@@ -2743,8 +2738,7 @@ class SequenceGraph:
         message : str, optional
             Message for the recorded operation. Defaults to a description of the edit.
         stack : bool, default False
-            Keep the existing connection as an alternative route that skips the insertion, and
-            leave the current path unchanged.
+            Keep the existing connection as an alternative route. Both modes preserve reference coordinates.
 
         Returns
         -------

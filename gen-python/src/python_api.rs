@@ -9,6 +9,7 @@ pub mod graph_search;
 pub mod hash_id;
 pub mod jupyter_widget;
 pub mod locus;
+mod paths;
 pub mod position;
 pub mod repository;
 pub mod sample;

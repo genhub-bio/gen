@@ -84,12 +84,18 @@ direction. Targets must remain present in the edited graph; canonical locus iden
 node splitting but does not make deleted bases valid targets. Re-query current sequence when
 necessary.
 
-`stack=True` retains original routes and adds the edit as an alternative. It leaves the
-current named path unchanged. Default edits supersede targeted routes and update affected
-current paths. Use all-path reads/exports to inspect stacked alternatives; default FASTA
-alone will still show the original path. Use `stack=True` when the user wants to compare
-variants or pool options in one graph, and the default when they want the edit to become the
-sequence.
+Both edit modes keep the stored coordinate path fixed. Default edits supersede the
+targeted routes. `stack=True` keeps those routes active alongside the edit.
+`graph.export_fasta(filename)` includes all active alternatives.
+`graph.export_reference_fasta(filename)` follows the reference even after the route retires.
+
+## Select paths
+
+Create `paths = gen.PathSet(graph)` and call `paths.add(name, sequence=sequence)` for each
+complete traversal. Ambiguous sequences require explicit `nodes=` or `edges=`. Use
+`paths.filter(predicate)` to narrow the selection and `paths.export_fasta(filename)` to
+export it. The reference is included only if selected. `paths.materialize()` creates one
+sample per name, keeping the reference for coordinates and history when available.
 
 ## Loci and positions
 

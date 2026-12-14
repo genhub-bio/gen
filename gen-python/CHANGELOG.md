@@ -94,7 +94,7 @@ Changes since the latest release, `v0.3.1`.
 - `SequenceGraph.add_annotation` persists an annotation from Python.
 - `Repository.add_reference_alias` declares equivalent sequence names (RefSeq, GenBank, Ensembl, UCSC and so on) so VCF and annotation files in another naming scheme still match.
 - `SequenceGraph.all_sequences()` lists every path sequence as `Sequence` objects.
-- `SequenceGraph.export_fasta(filename, all_sequences=True)` writes every path.
+- `SequenceGraph.export_fasta(filename)` writes all distinct active sequences per graph. Use `export_reference_fasta(filename)` for the previous default. The `all_sequences` argument was removed. `PathSet.export_fasta(filename)` writes the selected named paths.
 - `Sample.add_metadata(metadata)` stores string, signed 64-bit integer, finite float, and boolean
   values on a sample; `Sample.metadata` returns a fresh dictionary with the stored values. Updates
   are recorded in operation history and follow branch checkout and reset.

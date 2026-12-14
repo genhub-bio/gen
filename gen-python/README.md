@@ -200,7 +200,10 @@ unreferenced cache files after a rollback; graph rows and asset metadata are rol
 `SequenceGraph.replace(target, sequence)` and `delete(target)` edit the sequence
 a target covers. Targets accept region strings, search-result `Locus` objects,
 and `Annotation` objects. Replacement and deletion remove the target from the
-active path; later edits using those removed positions raise `ValueError`.
+active graph by default. Later edits using removed positions raise `ValueError`.
+Python edits keep the stored reference fixed. Region strings and `graph.locus()` keep
+their original coordinates through insertions and deletions. Use the returned locus for
+follow-up edits to inserted bases. With `stack=True`, both routes stay active.
 
 Insertions are addressed by a `Position`, such as `locus.start()` or
 `locus.end()`, the first and last position of a locus in reading order.
@@ -380,11 +383,11 @@ full, with the file's name as their `track`.
 
 ## Enumerating sequences
 
-Exporting a graph to FASTA yields one linear sequence by default: the path that
-currently serves as its coordinate reference. Use `all_sequences=True` when
-exporting, or use `SequenceGraph.all_sequences()`, to get every distinct sequence
-the graph's paths spell. Both build the full list, so a graph with a very large
-number of paths takes time and memory.
+`graph.export_fasta(filename)` writes every distinct active sequence for each graph
+in the sample and collection. Like `graph.all_sequences()`, enumeration can be
+expensive for a large library. Use `graph.export_reference_fasta(filename)` for the
+stored references, which can retain wildtype sequence after an edit.
+`paths.export_fasta(filename)` writes just the named paths in a `gen.PathSet`.
 
 ## Architecture
 

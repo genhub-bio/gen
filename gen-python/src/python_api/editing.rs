@@ -20,8 +20,8 @@
 //! the original sequence continuous, is written as retired, and the stored connections an
 //! insertion sits on are removed. A stacked edit keeps the markers live and gives its edges the
 //! index pruning never competes on, so both routes remain. A new sequence is stored as a node keyed
-//! by the ports it sits between and what it reads. The current path is spliced when the edit lies
-//! on it.
+//! by the ports it sits between and what it reads. Edits leave the stored coordinate path intact,
+//! including when they retire a connection used by the reference.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -31,15 +31,14 @@ use gen_core::{
 };
 use gen_graph::{GenGraph, GraphNode, GraphNodeSlice};
 use gen_models::{
-    block_group::{BlockGroup, BlockGroupError},
+    block_group::BlockGroup,
     block_group_edge::{AugmentedEdge, BlockGroupEdge, BlockGroupEdgeData},
     db::{DbContext, GraphConnection},
     edge::{Edge, EdgeData},
-    errors::{OperationError, QueryError},
+    errors::OperationError,
     locus::GraphLocus,
     node::Node,
     operations::{OperationInfo, OperationSummary},
-    path::Path,
     sequence::{Sequence, reverse_complement},
 };
 use petgraph::Direction::{self, Incoming, Outgoing};
@@ -198,28 +197,9 @@ pub(crate) fn insert_at_positions(
             refuse_splits_other_routes_share(&stored, &connections.pairs, &graph, named_left)?;
             let plan = insertion_plan(&graph, &stored, &connections.pairs, stack);
 
-            // Capture the path before writing the edited routes.
-            let path_before = if stack {
-                None
-            } else {
-                current_path(conn, &block_group.id)?
-            };
             let stored_text = stored_sequence(sequence, is_reverse);
             let (node_id, length) = inserted_node(conn, &plan.lefts, &plan.rights, &stored_text)?;
             write_edit(conn, &block_group.id, &plan, Some((node_id, length)))?;
-            if let Some(path) = path_before {
-                splice_path(
-                    conn,
-                    &path,
-                    &PathEdit {
-                        lefts: &plan.lefts,
-                        rights: &plan.rights,
-                        allele: Some((node_id, length)),
-                        removed: None,
-                    },
-                )?;
-            }
-
             let locus = inserted_locus(node_id, length, is_reverse);
             let summary = edit_summary(message, || {
                 format!(
@@ -790,8 +770,7 @@ pub(crate) struct EditRequest<'a> {
 /// The switch every editing method takes to choose how an edit is routed.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct EditMode {
-    /// Add the edit as an alternative next to the target instead of superseding it. The
-    /// current path is left unchanged.
+    /// Keep the original route active alongside the edit. Both modes preserve the reference.
     pub stack: bool,
 }
 
@@ -870,13 +849,6 @@ fn apply_edit(
             let graph = current_graph(context, &source.id)?;
             let span = locate_span(&graph, &canonical)?;
 
-            // Capture the path before writing the edited routes.
-            let path_before = if request.mode.stack {
-                None
-            } else {
-                current_path(conn, &source.id)?
-            };
-
             let stored = stored_sequence(request.sequence, span.is_reverse);
             let existing = BlockGroupEdge::edges_for_block_group(conn, &source.id, None);
             let lone = if request.mode.stack {
@@ -917,7 +889,6 @@ fn apply_edit(
             if !request.mode.stack {
                 plan.cut_ports = plan.split_ports.clone();
             }
-            let mut removed = None;
             if let Some(lone) = &lone {
                 plan.entry_rows = vec![lone.entry_rows.clone()];
                 plan.exit_rows = vec![lone.exit_rows.clone()];
@@ -932,23 +903,8 @@ fn apply_edit(
                     BTreeSet::new()
                 };
                 plan.cut_ports = plan.split_ports.clone();
-                removed = Some((lone.entry_edge, lone.exit_edge));
             }
             write_edit(conn, &source.id, &plan, allele)?;
-
-            // Update the materialized path only when the edit lies on its route.
-            if let Some(path) = path_before {
-                splice_path(
-                    conn,
-                    &path,
-                    &PathEdit {
-                        lefts: &plan.lefts,
-                        rights: &plan.rights,
-                        allele,
-                        removed,
-                    },
-                )?;
-            }
 
             let inserted =
                 allele.map(|(node_id, length)| inserted_locus(node_id, length, span.is_reverse));
@@ -1308,155 +1264,6 @@ fn lone_insertion(stored: &[AugmentedEdge], span: &EditSpan) -> Option<LoneInser
         entry_rows: rows(&entries),
         exit_rows: rows(&exits),
     })
-}
-
-/// The sequence graph's current path, if it has one.
-fn current_path(conn: &GraphConnection, block_group_id: &HashId) -> PyResult<Option<Path>> {
-    match BlockGroup::get_current_path(conn, block_group_id, None) {
-        Ok(path) => Ok(Some(path)),
-        Err(BlockGroupError::QueryError(QueryError::ResultsNotFound(_))) => Ok(None),
-        Err(error) => Err(block_group_err_to_pyerr(error)),
-    }
-}
-
-/// An edit to splice into a path: the anchors it runs from and to, and the node it reads, or
-/// nothing for a deletion.
-struct PathEdit<'a> {
-    lefts: &'a [Anchor],
-    rights: &'a [Anchor],
-    allele: Option<(HashId, i64)>,
-    /// The entering and leaving edges of a node the edit takes out, which the path drops where it
-    /// reads that node.
-    removed: Option<(HashId, HashId)>,
-}
-
-/// A stretch of a path inside one node, from the coordinate its entering edge arrives at to the
-/// coordinate its leaving edge departs from. A routing block gives an empty stretch.
-struct Stretch {
-    node_id: HashId,
-    enter: i64,
-    exit: i64,
-}
-
-/// Writes the path an edit leaves behind next to the current one, if the path runs through the
-/// edit's anchors.
-///
-/// The path is a list of edges, so the edit replaces the edges between its anchors with its own.
-/// Several anchors on one side can lie on the path, as when a deletion skips the arm the path
-/// reads and an insertion after it steps to both the arm and the position after it, so the pair
-/// closest together along the path is the one the edit replaces there. Only the path's own edges
-/// are read, so the edit need not lie on a single linear route of the graph.
-fn splice_path(conn: &GraphConnection, path: &Path, edit: &PathEdit<'_>) -> PyResult<()> {
-    let edges = Path::edges_for_path(conn, &path.id, None);
-    if edges.is_empty() {
-        return Ok(());
-    }
-    if let Some((entry, exit)) = edit.removed {
-        let Some(index) = edges
-            .windows(2)
-            .position(|pair| pair[0].id == entry && pair[1].id == exit)
-        else {
-            return Ok(());
-        };
-        let replacement =
-            new_allele_edges(&edit.lefts[0].port(), &edit.rights[0].port(), edit.allele);
-        return create_path(
-            conn,
-            path,
-            edges[..index]
-                .iter()
-                .map(|edge| edge.id)
-                .chain(replacement)
-                .chain(edges[index + 2..].iter().map(|edge| edge.id))
-                .collect(),
-        );
-    }
-    let stretches = (0..=edges.len())
-        .map(|index| {
-            let entering = index.checked_sub(1).map(|previous| &edges[previous]);
-            let leaving = edges.get(index);
-            Stretch {
-                node_id: entering.map_or(edges[0].source_node_id, |edge| edge.target_node_id),
-                enter: entering.map_or(0, |edge| edge.target_coordinate),
-                exit: leaving.map_or(0, |edge| edge.source_coordinate),
-            }
-        })
-        .collect::<Vec<_>>();
-    let holds = |stretch: &Stretch, anchor: &Anchor| {
-        stretch.node_id == anchor.block.node_id
-            && stretch.enter <= anchor.coordinate
-            && anchor.coordinate <= stretch.exit
-    };
-    let mut candidates = vec![];
-    for left in edit.lefts {
-        for (left_index, left_stretch) in stretches.iter().enumerate() {
-            if !holds(left_stretch, left) {
-                continue;
-            }
-            for right in edit.rights {
-                for (right_index, right_stretch) in stretches.iter().enumerate() {
-                    if holds(right_stretch, right)
-                        && (left_index < right_index
-                            || (left_index == right_index && left.coordinate <= right.coordinate))
-                    {
-                        candidates.push((
-                            (right_index - left_index, right.coordinate - left.coordinate),
-                            left_index,
-                            right_index,
-                            left.port(),
-                            right.port(),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    let Some((_, left_index, right_index, left, right)) =
-        candidates.into_iter().min_by_key(|candidate| candidate.0)
-    else {
-        return Ok(());
-    };
-
-    let replacement = new_allele_edges(&left, &right, edit.allele);
-    create_path(
-        conn,
-        path,
-        edges[..left_index]
-            .iter()
-            .map(|edge| edge.id)
-            .chain(replacement)
-            .chain(edges[right_index..].iter().map(|edge| edge.id))
-            .collect(),
-    )
-}
-
-/// The ids of the edges an edit writes between two ports: the pair around a new node, or the one
-/// that skips a deletion. At one port an insertion is never empty, so a deletion there writes
-/// nothing for the path.
-fn new_allele_edges(left: &Port, right: &Port, allele: Option<(HashId, i64)>) -> Vec<HashId> {
-    match allele {
-        None if left == right => vec![],
-        None => vec![left.edge_to(*right).id_hash()],
-        Some((node_id, length)) => {
-            let start = Port {
-                node_id,
-                coordinate: 0,
-            };
-            let end = Port {
-                node_id,
-                coordinate: length,
-            };
-            vec![left.edge_to(start).id_hash(), end.edge_to(*right).id_hash()]
-        }
-    }
-}
-
-/// Writes `edge_ids` as an immutable path derived from its parent.
-fn create_path(conn: &GraphConnection, path: &Path, edge_ids: Vec<HashId>) -> PyResult<()> {
-    let name = Path::generate_path_name(&path.name, &edge_ids);
-    Path::create(conn, &name, &path.block_group_id, &edge_ids)
-        .map_err(|error| block_group_err_to_pyerr(error.into()))?;
-    Ok(())
 }
 
 fn edit_summary(message: Option<&str>, generated: impl FnOnce() -> String) -> OperationSummary {
@@ -2016,8 +1823,8 @@ assert len(repo.get_operations()) == count + 2
 graph.insert('C', before=inserted.start())
 assert len(repo.get_operations()) == count + 3
 "#,
-                // 'edits:9-12' resolves against the path after the first delete.
-                "AAAGGGTTTCGACCCGGGTTT",
+                // 'edits:9-12' still addresses the imported coordinates after the deletion.
+                "AAAGGGCGAAAACCCGGGTTT",
             );
         }
 
@@ -2580,13 +2387,13 @@ assert len(repo.get_operations()) == count
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["AAATTGGCCC"]));
-            assert_eq!(fixture.path_sequence(), "AAATTGGCCC");
+            assert_eq!(fixture.path_sequence(), "AAACCC");
 
             fixture
                 .edit(second, EditKind::Replace, "CA")
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             assert_eq!(fixture.sequences(), strings(&["AAACAGGCCC"]));
-            assert_eq!(fixture.path_sequence(), "AAACAGGCCC");
+            assert_eq!(fixture.path_sequence(), "AAACCC");
         }
 
         #[test]
@@ -2601,7 +2408,7 @@ assert len(repo.get_operations()) == count
                 .unwrap_or_else(|error| panic!("{}", error_message(error)))
                 .expect("should return the replacement");
             assert_eq!(fixture.sequences(), strings(&["AAATTCCC"]));
-            assert_eq!(fixture.path_sequence(), "AAATTCCC");
+            assert_eq!(fixture.path_sequence(), "AAACCC");
 
             fixture
                 .edit(replacement, EditKind::Delete, "")
@@ -2635,7 +2442,7 @@ assert len(repo.get_operations()) == count
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["AAAGCTCCC"]));
-            assert_eq!(fixture.path_sequence(), "AAAGCTCCC");
+            assert_eq!(fixture.path_sequence(), "AAACCC");
         }
 
         #[test]
@@ -2650,7 +2457,7 @@ assert len(repo.get_operations()) == count
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["AATTCC"]));
-            assert_eq!(fixture.path_sequence(), "AATTCC");
+            assert_eq!(fixture.path_sequence(), "AAACCC");
         }
 
         #[test]
@@ -2751,7 +2558,7 @@ assert len(repo.get_operations()) == count
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["ABCDXYIJKL"]));
-            assert_eq!(fixture.path_sequence(), "ABCDXYIJKL");
+            assert_eq!(fixture.path_sequence(), "ABCDEFGHIJKL");
         }
 
         /// A stacked alternative is a node of its own, so the base in front of its start is
@@ -2909,15 +2716,14 @@ assert len(repo.get_operations()) == count
         }
     }
 
-    /// How edits treat the sequence graph's current path: they write a new one only when the edit
-    /// lies on it and is not stacked, and the graph reads the same whichever route the path takes.
+    /// Both edit modes keep the imported coordinate frame.
     mod current_path {
         use gen_core::Strand;
         use gen_graph::{GraphNode, GraphNodeSlice};
         use gen_models::{block_group::BlockGroup, locus::GraphLocus, path::Path};
 
         use super::{Fixture, bubble, error_message, strings};
-        use crate::python_api::editing::{EditKind, InsertSite, create_path};
+        use crate::python_api::editing::{EditKind, InsertSite};
 
         fn path_count(fixture: &Fixture) -> usize {
             Path::query_for_collection_and_sample(
@@ -2950,7 +2756,7 @@ assert len(repo.get_operations()) == count
         }
 
         #[test]
-        fn test_each_edit_on_the_current_path_writes_one_path() {
+        fn test_insert_and_delete_keep_the_reference() {
             let fixture = bubble();
             let before = path_count(&fixture);
 
@@ -2961,54 +2767,18 @@ assert len(repo.get_operations()) == count
                     false,
                 )
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
-            assert_eq!(path_count(&fixture), before + 1);
-            assert_eq!(fixture.path_sequence(), "ABCDEFGHXYMNOP");
+            assert_eq!(path_count(&fixture), before);
+            assert_eq!(fixture.path_sequence(), "ABCDEFGHMNOP");
 
             fixture
                 .edit(inserted, EditKind::Delete, "")
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
-            assert_eq!(path_count(&fixture), before + 2);
+            assert_eq!(path_count(&fixture), before);
             assert_eq!(fixture.path_sequence(), "ABCDEFGHMNOP");
         }
 
         #[test]
-        fn test_repeated_python_path_creation_reuses_the_same_name() {
-            let fixture = bubble();
-            let conn = fixture.context.graph().conn();
-            let parent_path = BlockGroup::get_current_path(conn, &fixture.graph.id, None)
-                .expect("should load the imported path");
-            let edge_ids = Path::edge_ids_for_path(conn, &parent_path.id, None);
-            let generated_name = Path::generate_path_name(&parent_path.name, &edge_ids);
-            let before = path_count(&fixture);
-
-            create_path(conn, &parent_path, edge_ids.clone())
-                .unwrap_or_else(|error| panic!("{}", error));
-            let generated_path = Path::select(conn)
-                .block_group_id(parent_path.block_group_id)
-                .name(generated_name.clone())
-                .load()
-                .expect("should load the first generated path")
-                .into_iter()
-                .next()
-                .expect("should find the first generated path");
-            let stored_created_on = generated_path.created_on;
-            assert_eq!(path_count(&fixture), before + 1);
-
-            create_path(conn, &parent_path, edge_ids).unwrap_or_else(|error| panic!("{}", error));
-            let generated_paths = Path::select(conn)
-                .block_group_id(parent_path.block_group_id)
-                .name(generated_name)
-                .load()
-                .expect("should load the repeated generated path");
-
-            assert_eq!(generated_paths.len(), 1);
-            assert_eq!(generated_paths[0].id, generated_path.id);
-            assert_eq!(generated_paths[0].created_on, stored_created_on);
-            assert_eq!(path_count(&fixture), before + 1);
-        }
-
-        #[test]
-        fn test_replacing_with_a_previous_sequence_updates_the_current_path() {
+        fn test_repeated_replacement_preserves_the_reference() {
             let fixture = bubble();
             let conn = fixture.context.graph().conn();
             let target = GraphLocus {
@@ -3028,7 +2798,7 @@ assert len(repo.get_operations()) == count
                 .unwrap_or_else(|error| panic!("{}", error_message(error)))
                 .expect("should return the first replacement locus");
             let first_path = BlockGroup::get_current_path(conn, &fixture.graph.id, None)
-                .expect("should select the first WXYZ path");
+                .expect("should load the reference after replacement");
             let first_edge_ids = Path::edge_ids_for_path(conn, &first_path.id, None);
 
             let intermediate_replacement = fixture
@@ -3039,20 +2809,18 @@ assert len(repo.get_operations()) == count
                 .expect("should select the intermediate EFGH path");
             assert_eq!(fixture.path_sequence(), "ABCDEFGHMNOP");
 
-            // Exercise A -> B -> A (WXYZ -> EFGH -> WXYZ). Reusing the first A path would keep its
-            // old created_on and leave B current; hashing the parent distinguishes the final A path.
             let _final_replacement = fixture
                 .edit(intermediate_replacement, EditKind::Replace, "WXYZ")
                 .unwrap_or_else(|error| panic!("{}", error_message(error)))
                 .expect("should return the final replacement locus");
             let final_path = BlockGroup::get_current_path(conn, &fixture.graph.id, None)
-                .expect("should select the final WXYZ path");
+                .expect("should load the reference after repeated edits");
             let final_edge_ids = Path::edge_ids_for_path(conn, &final_path.id, None);
 
             assert_eq!(first_edge_ids, final_edge_ids);
-            assert_ne!(first_path.id, final_path.id);
-            assert_ne!(intermediate_path.id, final_path.id);
-            assert_eq!(fixture.path_sequence(), "ABCDWXYZMNOP");
+            assert_eq!(first_path.id, final_path.id);
+            assert_eq!(intermediate_path.id, final_path.id);
+            assert_eq!(fixture.path_sequence(), "ABCDEFGHMNOP");
         }
 
         #[test]
@@ -3095,7 +2863,7 @@ assert len(repo.get_operations()) == count
 
             let conn = fixture.context.graph().conn();
             let paths = Path::query_for_collection_and_sample(conn, "collection", "sample");
-            assert!(paths.len() > 1, "each edit on the path leaves its own path");
+            assert_eq!(paths.len(), 1);
             for path in paths {
                 let edge_ids = Path::edge_ids_for_path(conn, &path.id, None);
                 Path::validate_edges(conn, &edge_ids, &fixture.graph.id)
@@ -3104,7 +2872,7 @@ assert len(repo.get_operations()) == count
         }
 
         #[test]
-        fn test_the_current_path_is_always_one_of_the_graph_sequences() {
+        fn test_reference_can_leave_the_live_graph() {
             let fixture = bubble();
             let positions = [
                 fixture.position("ABCD", 1),
@@ -3116,8 +2884,8 @@ assert len(repo.get_operations()) == count
                     .insert(InsertSite::After(&[position]), &format!("X{round}"), false)
                     .unwrap_or_else(|error| panic!("{}", error_message(error)));
                 assert!(
-                    fixture.sequences().contains(&fixture.path_sequence()),
-                    "the path must stay a route of the graph after round {round}"
+                    !fixture.sequences().contains(&fixture.path_sequence()),
+                    "reference must remain retired after round {round}"
                 );
             }
         }
@@ -3262,7 +3030,7 @@ assert len(repo.get_operations()) == count
                 fixture.sequences(),
                 strings(&["ABCDXYEFGHMNOP", "ABCDXYIJKLMNOP"])
             );
-            assert_eq!(fixture.path_sequence(), "ABCDXYEFGHMNOP");
+            assert_eq!(fixture.path_sequence(), "ABCDEFGHMNOP");
         }
 
         #[test]
@@ -3288,8 +3056,8 @@ assert len(repo.get_operations()) == count
             let expected = strings(&["ABCDEFGHXYMNOP", "ABCDIJKLXYMNOP"]);
             assert_eq!(before.sequences(), expected);
             assert_eq!(after.sequences(), expected);
-            assert_eq!(before.path_sequence(), "ABCDEFGHXYMNOP");
-            assert_eq!(after.path_sequence(), "ABCDEFGHXYMNOP");
+            assert_eq!(before.path_sequence(), "ABCDEFGHMNOP");
+            assert_eq!(after.path_sequence(), "ABCDEFGHMNOP");
         }
 
         #[test]
@@ -3308,7 +3076,7 @@ assert len(repo.get_operations()) == count
                 fixture.sequences(),
                 strings(&["ABXYCDEFGHMNOP", "ABXYCDIJKLMNOP"])
             );
-            assert_eq!(fixture.path_sequence(), "ABXYCDEFGHMNOP");
+            assert_eq!(fixture.path_sequence(), "ABCDEFGHMNOP");
         }
 
         /// `ABCD` reads into `MNOP` directly as well as through `EFGH`, as after a deletion.
@@ -3337,7 +3105,7 @@ assert len(repo.get_operations()) == count
                 fixture.sequences(),
                 strings(&["ABCDXYEFGHMNOP", "ABCDXYMNOP"])
             );
-            assert_eq!(fixture.path_sequence(), "ABCDXYEFGHMNOP");
+            assert_eq!(fixture.path_sequence(), "ABCDEFGHMNOP");
         }
 
         #[test]
@@ -3391,7 +3159,7 @@ assert len(repo.get_operations()) == count
                 HashSet::from([INDETERMINATE_CHROMOSOME_INDEX])
             );
             assert_eq!(fixture.sequences(), strings(&["ABCDXYEFGH"]));
-            assert_eq!(fixture.path_sequence(), "ABCDXYEFGH");
+            assert_eq!(fixture.path_sequence(), "ABCDEFGH");
         }
 
         /// One inserted node shared by parts that never meet lets each part's start read into the
@@ -3412,7 +3180,7 @@ assert len(repo.get_operations()) == count
                 fixture.sequences(),
                 strings(&["ABCDXYEFGH", "ABCDXYMNOP", "IJKLXYEFGH", "IJKLXYMNOP"])
             );
-            assert_eq!(fixture.path_sequence(), "ABCDXYEFGH");
+            assert_eq!(fixture.path_sequence(), "ABCDEFGH");
         }
 
         #[test]
@@ -3431,7 +3199,7 @@ assert len(repo.get_operations()) == count
                 fixture.sequences(),
                 strings(&["ABCDXYEFGHMNOP", "ABCDIJKLMNOP"])
             );
-            assert_eq!(fixture.path_sequence(), "ABCDXYEFGHMNOP");
+            assert_eq!(fixture.path_sequence(), "ABCDEFGHMNOP");
         }
 
         #[test]
@@ -3624,7 +3392,7 @@ assert len(repo.get_operations()) == count
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["XYABCDEFGHWZ"]));
-            assert_eq!(fixture.path_sequence(), "XYABCDEFGHWZ");
+            assert_eq!(fixture.path_sequence(), "ABCDEFGH");
         }
 
         #[test]
@@ -3647,7 +3415,7 @@ assert len(repo.get_operations()) == count
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["ABCDWZXYEFGH"]));
-            assert_eq!(fixture.path_sequence(), "ABCDWZXYEFGH");
+            assert_eq!(fixture.path_sequence(), "ABCDEFGH");
         }
 
         #[test]
@@ -3672,7 +3440,7 @@ assert len(repo.get_operations()) == count
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["ABCDXYWZEFGH"]));
-            assert_eq!(fixture.path_sequence(), "ABCDXYWZEFGH");
+            assert_eq!(fixture.path_sequence(), "ABCDEFGH");
         }
 
         #[test]
@@ -3872,7 +3640,7 @@ assert len(repo.get_operations()) == count
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["ABCDXYIJKL"]));
-            assert_eq!(fixture.path_sequence(), "ABCDXYIJKL");
+            assert_eq!(fixture.path_sequence(), "ABCDEFGHIJKL");
             let graph = current_graph(&fixture.context, &fixture.graph.id)
                 .expect("should read the edited graph");
             let inserted_block = graph
@@ -3908,7 +3676,7 @@ assert len(repo.get_operations()) == count
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["GTAAAGTC"]));
-            assert_eq!(fixture.path_sequence(), "GTAAAGTC");
+            assert_eq!(fixture.path_sequence(), "AAAC");
             // The reverse strand reads G (the last position), AC, TTT, AC.
             assert_eq!(reverse_complement(b"GTAAAGTC"), b"GACTTTAC");
             assert_eq!(inserted.slices[0].strand, Strand::Reverse);
