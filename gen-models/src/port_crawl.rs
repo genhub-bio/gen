@@ -4,6 +4,7 @@
 //! against their adjacent sequence slices and any generated junction, matching the eager graph
 //! builder without loading every edge of a long backing node.
 
+use core::cmp::Reverse;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
@@ -20,6 +21,7 @@ use thiserror::Error;
 
 use crate::{
     accession::AccessionError,
+    block_group::Departure,
     block_group_edge::AugmentedEdge,
     db::GraphConnection,
     edge::{Edge, EdgeError, GroupBlock},
@@ -896,8 +898,12 @@ impl PortCrawler {
     /// The links of `connections_of` that pruning keeps. Like `BlockGroup::prune_graph`, which
     /// walks graph nodes, siblings compete per source block and chromosome index, not per port:
     /// a same-coordinate edge into a junction and the edge leaving that junction share a port
-    /// but leave different blocks, so neither supersedes the other. Reverse pruning needs the
-    /// source port's outgoing siblings; forward crawling already cached them.
+    /// but leave different blocks, so neither supersedes the other. Among siblings tied for the
+    /// newest `created_on`, `Departure::precedence` orders them by whether the source block is a
+    /// sequence block or the junction after it, and every sibling with the greatest precedence
+    /// survives. Edges arriving at the source port tell which siblings are insertions returning
+    /// to it. Reverse pruning needs the source port's outgoing siblings; forward crawling
+    /// already cached them.
     fn surviving_connections(
         &mut self,
         conn: &GraphConnection,
@@ -916,28 +922,48 @@ impl PortCrawler {
         {
             return Ok(connections);
         }
-        let siblings = self.load_group(
-            conn,
-            Port::endpoint(&augmented_edge.edge, Direction::Outgoing),
-            Direction::Outgoing,
-        )?;
-        let mut newest_by_source: HashMap<GraphNode, (i64, HashId)> = HashMap::new();
+        let port = Port::endpoint(&augmented_edge.edge, Direction::Outgoing);
+        let siblings = self.load_group(conn, port, Direction::Outgoing)?;
+        let arriving = self.load_group(conn, port, Direction::Incoming)?;
+        let sequence_ends_at_port = self
+            .port_blocks(conn, port)?
+            .iter()
+            .any(|block| block.sequence_start < block.sequence_end);
+        let precedence = |sibling: &AugmentedEdge, source: &GraphNode| {
+            let edge = &sibling.edge;
+            let departure = if edge.is_same_coordinate_edge() {
+                Departure::Reference
+            } else if edge.target_node_id != edge.source_node_id
+                && arriving
+                    .iter()
+                    .any(|returning| returning.edge.source_node_id == edge.target_node_id)
+            {
+                Departure::Insertion
+            } else {
+                Departure::Variant
+            };
+            let from_junction =
+                sequence_ends_at_port && source.sequence_start == source.sequence_end;
+            departure.precedence(sibling.created_on, from_junction)
+        };
+        let mut best_by_source: HashMap<GraphNode, (i64, Reverse<u8>)> = HashMap::new();
         for sibling in siblings
             .iter()
             .filter(|sibling| sibling.chromosome_index == chromosome_index)
         {
-            let rank = (sibling.created_on, sibling.edge.id);
             for (source, _) in self.connections_of(conn, sibling)? {
-                newest_by_source
+                let rank = precedence(sibling, &source);
+                best_by_source
                     .entry(source)
-                    .and_modify(|newest| *newest = (*newest).max(rank))
+                    .and_modify(|best| *best = (*best).max(rank))
                     .or_insert(rank);
             }
         }
-        let own_rank = (augmented_edge.created_on, augmented_edge.edge.id);
         Ok(connections
             .into_iter()
-            .filter(|(source, _)| newest_by_source.get(source) == Some(&own_rank))
+            .filter(|(source, _)| {
+                best_by_source.get(source) == Some(&precedence(augmented_edge, source))
+            })
             .collect())
     }
 }
@@ -2027,6 +2053,43 @@ mod tests {
             Err(LocateError::NotFound)
         ));
         assert_eq!(graph.node_count(), 0);
+    }
+
+    #[test]
+    fn test_pruned_crawl_applies_a_tied_insertion_before_the_substitution_after_it() {
+        let conn = get_connection(None).unwrap();
+        let nodes = [("ref", ADJACENT_EDIT_BASE), ("GG", "GG"), ("T", "T")];
+        let block_group_id = setup_block_group(
+            &conn,
+            &nodes,
+            &[
+                ("start", 0, "ref", 0, 0),
+                ("ref", 16, "end", 0, 0),
+                ("ref", 7, "GG", 0, 0),
+                ("GG", 2, "ref", 7, 0),
+                ("ref", 7, "T", 0, 0),
+                ("T", 1, "ref", 8, 0),
+            ],
+        );
+        // The fixture stamps its edges one by one; these two edits come from one update.
+        conn.execute("UPDATE block_group_edges SET created_on = 0", ())
+            .unwrap();
+        let sequences: HashMap<HashId, &str> = nodes
+            .iter()
+            .map(|(label, sequence)| (node_id_for(label), *sequence))
+            .collect();
+        let mut eager =
+            BlockGroup::get_graph(&conn, test_workspace(), &block_group_id, None).unwrap();
+        BlockGroup::prune_graph(&mut eager);
+        let mut crawler = PortCrawler::new(block_group_id, true);
+        let mut lazy = GenGraph::new();
+        lazy.add_node(start_sentinel());
+
+        crawl_to_exhaustion(&conn, &mut crawler, &mut lazy);
+
+        let expected = BTreeSet::from(["ATCGATCGGTATCGATCG".to_string()]);
+        assert_eq!(spellings(&lazy, &sequences), expected);
+        assert_eq!(spellings(&eager, &sequences), expected);
     }
 
     #[test]
