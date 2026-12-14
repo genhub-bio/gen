@@ -847,6 +847,37 @@ impl PySequenceGraph {
             Ok(nx_digraph.into_pyobject(py)?.into_any().unbind())
         }
     }
+
+    /// Compare this graph with the same graph in another sample of its collection.
+    /// The insertion accent (+) marks elements unique to this sample. The deletion
+    /// accent (-) marks those unique to
+    /// ``base_sample``. Disconnected regions appear on separate pages.
+    /// Pass ``interactive=False`` to return a PNG of the first page.
+    #[pyo3(signature = (base_sample, *, rows=None, cols=None, interactive=true, scale=2))]
+    fn plot_diff(
+        &self,
+        py: Python<'_>,
+        base_sample: &str,
+        rows: Option<u32>,
+        cols: Option<u32>,
+        interactive: bool,
+        scale: usize,
+    ) -> PyResult<Py<PyAny>> {
+        let controller = PyGraphController::for_diff(self, base_sample)?;
+        build_widget(
+            py,
+            Py::new(py, controller)?,
+            WidgetOptions {
+                rows,
+                cols,
+                interactive,
+                scale,
+                colors: None,
+                go_to: None,
+            },
+            std::slice::from_ref(self),
+        )
+    }
 }
 
 #[gen_stub_pymethods]

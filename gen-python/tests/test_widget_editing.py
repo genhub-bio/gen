@@ -13,6 +13,37 @@ class WidgetEditingTests(RepositoryTestCase):
         [self.locus] = self.graph.search("GGAACACA", sequence_kind="exact")
         self.widget = self.graph.plot()
 
+    def test_repository_plot_diff(self):
+        self.repository.create_branch("baseline")
+        self.graph.replace(self.locus, "TTTT", stack=False)
+        operation = self.repository.get_operations(limit=1)[0]
+        widget = self.repository.plot_diff(operation)
+        self.assertIn("added", repr(widget))
+        self.repository.checkout("baseline")
+        historical = self.repository.plot_diff(operation, cols=140)
+        self.assertNotIn("?", repr(historical))
+        image = self.repository.plot_diff(operation, "baseline", interactive=False)
+        self.assertTrue(image.data.startswith(b"\x89PNG"))
+
+    def test_plot_diff_keeps_sample_colors_after_zoom_and_exports_png(self):
+        self.sample.copy("base")
+        self.graph.replace(self.locus, "TTTT", stack=False)
+        widget = self.graph.plot_diff("base", rows=18, cols=100)
+        for _ in range(2):
+            cells = widget.frame["cells"]
+            self.assertIn(
+                "onlyinbase", "".join(cell["text"] for cell in cells).replace(" ", "")
+            )
+            colors = {cell.get("fg") for cell in cells if cell["y"] < 17}
+            accents = {
+                cell["fg"] for cell in cells if cell["y"] == 17 and cell["text"] in "+-"
+            }
+            self.assertEqual(len(accents), 2)
+            self.assertTrue(accents <= colors, colors)
+            widget.zoom_in()
+        image = self.graph.plot_diff("base", interactive=False, scale=1)
+        self.assertTrue(image.data.startswith(b"\x89PNG"))
+
     def test_go_to_accepts_a_superposition(self):
         alternative = self.graph.replace(self.locus, "TTTT", stack=True)
         arm_ends = gen.SuperPosition(self.locus.end(), alternative.end())

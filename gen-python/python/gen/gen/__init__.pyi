@@ -976,6 +976,21 @@ class Repository:
         >>> graph.delete("demo:4-8")
         >>> repo.reset(before)  # the deletion is gone
         """
+    def plot_diff(
+        self,
+        query: str | HashId | Operation,
+        base: str | HashId | Operation | None = None,
+        *,
+        rows: typing.Optional[builtins.int] = None,
+        cols: typing.Optional[builtins.int] = None,
+        interactive: builtins.bool = True,
+        scale: builtins.int = 2,
+    ) -> typing.Any:
+        r"""
+        Plot changes introduced by a committed operation relative to its first parent.
+        Pass a base ref to show the changes since the merge base of the two revisions.
+        Page through changed graphs or use ``interactive=False`` for the first page as a PNG.
+        """
     def import_annotations(
         self,
         filename: builtins.str,
@@ -2530,6 +2545,22 @@ class SequenceGraph:
         >>> nx_graph = graph.to_networkx()
         >>> networkx.is_directed_acyclic_graph(nx_graph)
         True
+        """
+    def plot_diff(
+        self,
+        base_sample: builtins.str,
+        *,
+        rows: typing.Optional[builtins.int] = None,
+        cols: typing.Optional[builtins.int] = None,
+        interactive: builtins.bool = True,
+        scale: builtins.int = 2,
+    ) -> typing.Any:
+        r"""
+        Compare this graph with the same graph in another sample of its collection.
+        The insertion accent (+) marks elements unique to this sample. The deletion
+        accent (-) marks those unique to
+        ``base_sample``. Disconnected regions appear on separate pages.
+        Pass ``interactive=False`` to return a PNG of the first page.
         """
     def export_fasta(
         self, filename: builtins.str, all_sequences: builtins.bool = False

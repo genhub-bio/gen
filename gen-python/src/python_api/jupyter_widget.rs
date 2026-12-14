@@ -3,6 +3,7 @@ use std::collections::HashMap;
 pub(crate) use r#gen::views::graph_session::PlotOptions;
 use r#gen::views::{
     annotation_track::{AnnotationSpan, annotation_span_from_graph_locus},
+    diff_graph::block_group_label,
     graph_database::GraphDatabase,
     graph_session::{GraphPage, GraphSession, GraphSessionError, PageRef, validated_png_scale},
 };
@@ -10,6 +11,7 @@ use gen_annotations::projection::AnnotationSegment;
 #[cfg(test)]
 use gen_core::Workspace;
 use gen_core::{HashId, range::Range};
+use gen_models::db::DbContext;
 #[cfg(test)]
 use gen_models::db::GraphConnection;
 use gen_tui::theme::current_theme;
@@ -332,6 +334,10 @@ fn database_for_sequence_graph(sg: &PySequenceGraph) -> PyResult<GraphDatabase> 
             "plot() requires a Repository context; obtain SequenceGraphs via Repository by query or id.",
         )
     })?;
+    database_for_context(&context)
+}
+
+fn database_for_context(context: &DbContext) -> PyResult<GraphDatabase> {
     let graph_conn = context.graph().conn();
     GraphDatabase::for_connection(graph_conn, context.workspace())
         .map(|database| database.with_graph_anchor(context.graph_anchor()))
@@ -399,6 +405,31 @@ impl PyGraphController {
         Ok(Self {
             session: GraphSession::single(page),
         })
+    }
+
+    pub(crate) fn for_revision(
+        context: &DbContext,
+        query: &str,
+        base: Option<&str>,
+    ) -> PyResult<Self> {
+        let database = database_for_context(context)?;
+        let session = GraphSession::revision_diff(database, query, base, |entry| {
+            Some(block_group_label(entry))
+        })
+        .map_err(session_error)?;
+        Ok(Self { session })
+    }
+
+    pub(crate) fn for_diff(query: &PySequenceGraph, base_sample: &str) -> PyResult<Self> {
+        let session = GraphSession::sample_diff(
+            database_for_sequence_graph(query)?,
+            &query.collection_name,
+            &query.name,
+            &query.sample_name,
+            base_sample,
+        )
+        .map_err(session_error)?;
+        Ok(Self { session })
     }
 
     /// Build a single-page controller for `sg`, loading its graph lazily.

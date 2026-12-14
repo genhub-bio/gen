@@ -26,6 +26,7 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use super::{PyRepository, run_context_savepoint_write};
 use crate::python_api::{
     hash_id::PyHashId,
+    jupyter_widget::{PyGraphController, WidgetOptions, build_widget},
     utils::{absolute_path, path_to_py_path},
 };
 
@@ -1134,6 +1135,43 @@ impl PyRepository {
             .reset_hard(&CommitRef(target.to_string()))
             .map_err(|error| history_err_to_pyerr(format!("Operation reset failed: {error}")))?;
         self.head_operation()
+    }
+
+    /// Plot changes introduced by a committed operation relative to its first parent.
+    /// Pass a base ref to show the changes since the merge base of the two revisions.
+    /// Page through changed graphs or use ``interactive=False`` for the first page as a PNG.
+    #[pyo3(signature = (query, base=None, *, rows=None, cols=None, interactive=true, scale=2))]
+    fn plot_diff(
+        &self,
+        #[gen_stub(override_type(type_repr = "str | HashId | Operation", imports = ()))]
+        query: &Bound<'_, PyAny>,
+        #[gen_stub(override_type(type_repr = "str | HashId | Operation | None", imports = ()))]
+        base: Option<&Bound<'_, PyAny>>,
+        rows: Option<u32>,
+        cols: Option<u32>,
+        interactive: bool,
+        scale: usize,
+    ) -> PyResult<Py<PyAny>> {
+        let py = query.py();
+        let base = base.map(operation_ref).transpose()?;
+        let controller = PyGraphController::for_revision(
+            &self.context,
+            &operation_ref(query)?,
+            base.as_deref(),
+        )?;
+        build_widget(
+            py,
+            Py::new(py, controller)?,
+            WidgetOptions {
+                rows,
+                cols,
+                interactive,
+                scale,
+                colors: None,
+                go_to: None,
+            },
+            &[],
+        )
     }
 }
 

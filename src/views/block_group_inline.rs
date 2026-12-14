@@ -960,7 +960,10 @@ mod tests {
 
         let buffer = terminal.backend().buffer();
         assert!(
-            buffer.content().iter().any(|cell| cell.fg == Color::Green),
+            buffer
+                .content()
+                .iter()
+                .any(|cell| cell.fg == gen_tui::theme::current_theme()[0x0B]),
             "added nodes and edges should be drawn in the added color"
         );
         assert_eq!(
@@ -1059,12 +1062,11 @@ mod tests {
         let title = row_text(0);
         let legend = row_text(11);
         assert!(
-            !title.contains("green"),
+            !title.contains("+ only in"),
             "the frame title should not carry the legend, got {title:?}"
         );
         assert!(
-            legend.contains("green = only in unknown")
-                && legend.contains("red = only in reference"),
+            legend.contains("+ only in unknown") && legend.contains("- only in reference"),
             "the last help line should explain the colors, got {legend:?}"
         );
     }

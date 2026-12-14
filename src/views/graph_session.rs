@@ -26,6 +26,7 @@ use ratatui::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod diff;
 use crate::views::{
     annotation_files::{AnnotationFileEntry, load_annotation_file_entries},
     annotation_search::{
@@ -142,6 +143,8 @@ pub fn sort_key_longest_first(span: &AnnotationSpan) -> i64 {
 pub struct GraphPage {
     pub name: String,
     pub controller: GenGraphController,
+    /// Diff pages reserve a footer for the comparison key.
+    legend: Option<ratatui::text::Line<'static>>,
     /// Set once Python has set up the annotation groups (with or without colors). Survives
     /// cloning so that cell-display clones do not set them up again.
     pub annotation_groups_loaded: bool,
@@ -228,6 +231,11 @@ impl Page {
     }
 }
 
+enum PageSource {
+    BlockGroup(HashId),
+    Diff(ratatui::text::Line<'static>),
+}
+
 impl GraphPage {
     /// Open `block_group_id` in a controller, its graph seeded and grown lazily as renders
     /// crawl it. `show_history=False` leaves pruned/retired edit-site edges out of the crawl
@@ -239,16 +247,29 @@ impl GraphPage {
         block_group_id: HashId,
         options: PlotOptions,
     ) -> Result<Self, GraphSessionError> {
-        let mut controller = GenGraphController::new(database, None)
+        let controller = GenGraphController::new(database, None)
             .with_pruned_history(!options.show_history)
             .with_aligned_current_path(options.align_path);
-        controller
-            .open_block_group(&block_group_id)
-            .map_err(operation_error)?;
+        Self::open(name, controller, PageSource::BlockGroup(block_group_id))
+    }
+
+    fn open(
+        name: String,
+        mut controller: GenGraphController,
+        source: PageSource,
+    ) -> Result<Self, GraphSessionError> {
+        let legend = match source {
+            PageSource::BlockGroup(id) => {
+                controller.open_block_group(&id).map_err(operation_error)?;
+                None
+            }
+            PageSource::Diff(legend) => Some(legend),
+        };
         Ok(Self {
             name,
             controller,
-            annotation_groups_loaded: false,
+            annotation_groups_loaded: legend.is_some(),
+            legend,
             annotation_files: Vec::new(),
             search_indexes: RegionSearchIndexCache::default(),
         })
@@ -262,6 +283,19 @@ impl GraphPage {
 
     /// Draw the graph, its annotation flags into `graph_area`.
     pub fn render_into(&mut self, buf: &mut Buffer, graph_area: Rect) {
+        let mut graph_area = graph_area;
+        if let Some(legend) = &self.legend
+            && graph_area.height > 1
+        {
+            graph_area.height -= 1;
+            self.controller
+                .render_settled(buf, graph_area, Style::default());
+            let row = self
+                .controller
+                .footer_row(buf, graph_area, graph_area.bottom());
+            buf.set_line(graph_area.x, row, legend, graph_area.width);
+            return;
+        }
         self.draw_graph(buf, graph_area);
         // Annotation files are read for the nodes already loaded, so a draw that loads more
         // can leave the shown files to be read again.

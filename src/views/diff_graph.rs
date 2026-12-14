@@ -13,6 +13,7 @@ use gen_tui::{
     key_event::{KeyCode, KeyEvent},
     layout::VisualDetail,
     layout_compaction::GapPolicy,
+    theme::current_theme,
 };
 use petgraph::Direction;
 use ratatui::{
@@ -21,6 +22,10 @@ use ratatui::{
 };
 
 use crate::views::gen_graph_widget::{stored_ported_edge, zoom_in, zoom_out};
+
+const ADDED: usize = 0x0B;
+const REMOVED: usize = 0x08;
+const MODIFIED: usize = 0x0A;
 
 #[derive(Clone)]
 pub struct DiffGraphComponent {
@@ -33,13 +38,14 @@ pub struct DiffGraphComponent {
 impl DiffGraphComponent {
     /// Whether any node or edge is marked as modified, which the legend then has to explain.
     pub fn has_modified_marks(&self) -> bool {
+        let theme = current_theme();
         self.highlighted_nodes
             .iter()
-            .any(|(_, color)| *color == Color::Yellow)
+            .any(|(_, color)| *color == theme[MODIFIED])
             || self
                 .highlighted_edges
                 .iter()
-                .any(|(_, color)| *color == Color::Yellow)
+                .any(|(_, color)| *color == theme[MODIFIED])
     }
 }
 
@@ -52,8 +58,7 @@ pub struct DiffLegend {
 }
 
 impl DiffLegend {
-    /// The legend of a query compared against a base: green is only in the query, red only in
-    /// the base.
+    /// Name each side of a sample comparison.
     pub fn between(query: &str, base: &str) -> Self {
         Self {
             added: format!("only in {query}"),
@@ -69,20 +74,26 @@ impl DiffLegend {
         }
     }
 
-    /// The legend as one line of text with the color names drawn in their own colors, using
-    /// the terminal palette so it follows the user's theme.
+    /// The symbols identify changes even when a theme uses unconventional colors.
     pub fn line(&self, includes_modified: bool) -> Line<'static> {
+        let theme = current_theme();
         let mut spans = vec![
-            Span::styled("green", Style::default().fg(Color::Green)),
-            Span::raw(format!(" = {}", self.added)),
+            Span::styled(
+                format!("+ {}", self.added),
+                Style::default().fg(theme[ADDED]),
+            ),
             Span::raw("  "),
-            Span::styled("red", Style::default().fg(Color::Red)),
-            Span::raw(format!(" = {}", self.removed)),
+            Span::styled(
+                format!("- {}", self.removed),
+                Style::default().fg(theme[REMOVED]),
+            ),
         ];
         if includes_modified {
             spans.push(Span::raw("  "));
-            spans.push(Span::styled("yellow", Style::default().fg(Color::Yellow)));
-            spans.push(Span::raw(" = modified"));
+            spans.push(Span::styled(
+                "~ modified",
+                Style::default().fg(theme[MODIFIED]),
+            ));
         }
         Line::from(spans)
     }
@@ -292,6 +303,7 @@ fn displayed_edge_kind(
 /// One highlight per changed edge, keyed with its strands so a parallel edge that did not change
 /// stays unlit.
 fn collect_highlight_edges(diff_graph: &DiffGenGraph) -> Vec<(PortedEdge<GraphNode>, Color)> {
+    let theme = current_theme();
     let mut edges = Vec::new();
     for (source, target, edge_data) in diff_graph.all_edges() {
         for diff_edge in edge_data {
@@ -300,9 +312,9 @@ fn collect_highlight_edges(diff_graph: &DiffGenGraph) -> Vec<(PortedEdge<GraphNo
                 source.change.kind,
                 target.change.kind,
             ) {
-                DiffChangeKind::Added => Color::Green,
-                DiffChangeKind::Removed => Color::Red,
-                DiffChangeKind::Modified => Color::Yellow,
+                DiffChangeKind::Added => theme[ADDED],
+                DiffChangeKind::Removed => theme[REMOVED],
+                DiffChangeKind::Modified => theme[MODIFIED],
                 DiffChangeKind::Unchanged => continue,
             };
             let ported_edge = stored_ported_edge(source.node, target.node, &diff_edge.edge);
@@ -315,12 +327,13 @@ fn collect_highlight_edges(diff_graph: &DiffGenGraph) -> Vec<(PortedEdge<GraphNo
 }
 
 fn collect_highlight_nodes(diff_graph: &DiffGenGraph) -> Vec<(GraphNode, Color)> {
+    let theme = current_theme();
     diff_graph
         .nodes()
         .filter_map(|node| match node.change.kind {
-            DiffChangeKind::Added => Some((node.node, Color::Green)),
-            DiffChangeKind::Removed => Some((node.node, Color::Red)),
-            DiffChangeKind::Modified => Some((node.node, Color::Yellow)),
+            DiffChangeKind::Added => Some((node.node, theme[ADDED])),
+            DiffChangeKind::Removed => Some((node.node, theme[REMOVED])),
+            DiffChangeKind::Modified => Some((node.node, theme[MODIFIED])),
             DiffChangeKind::Unchanged => None,
         })
         .collect()
@@ -331,7 +344,10 @@ mod tests {
     use gen_core::{DoltHashId, HashId, Strand};
     use gen_diff::graph::{DiffChange, DiffChangeKind, DiffGenGraph, DiffGraphEdge, DiffGraphNode};
     use gen_graph::{GraphEdge, GraphNode};
-    use gen_tui::key_event::{KeyCode, KeyEvent, KeyModifiers};
+    use gen_tui::{
+        key_event::{KeyCode, KeyEvent, KeyModifiers},
+        theme::current_theme,
+    };
     use ratatui::style::Color;
 
     use super::{
@@ -453,26 +469,26 @@ mod tests {
 
         assert_eq!(
             edge_color(&diff_graph, &component, left, removed),
-            Some(Color::Red),
+            Some(current_theme()[0x08]),
             "the continuation into a removed node is removed"
         );
         assert_eq!(
             edge_color(&diff_graph, &component, removed, right),
-            Some(Color::Red),
+            Some(current_theme()[0x08]),
             "the continuation out of a removed node is removed"
         );
         assert_eq!(
             edge_color(&diff_graph, &component, left, right),
-            Some(Color::Green),
+            Some(current_theme()[0x0B]),
             "the explicit deletion edge that skips it is added"
         );
         assert_eq!(
             edge_color(&diff_graph, &component, right, inserted),
-            Some(Color::Green)
+            Some(current_theme()[0x0B])
         );
         assert_eq!(
             edge_color(&diff_graph, &component, inserted, tail),
-            Some(Color::Green)
+            Some(current_theme()[0x0B])
         );
         assert_eq!(
             edge_color(&diff_graph, &component, right, tail),
@@ -496,11 +512,11 @@ mod tests {
 
         assert_eq!(
             edge_color(&diff_graph, &component, left, added),
-            Some(Color::Green)
+            Some(current_theme()[0x0B])
         );
         assert_eq!(
             edge_color(&diff_graph, &component, added, right),
-            Some(Color::Green)
+            Some(current_theme()[0x0B])
         );
     }
 
@@ -531,16 +547,17 @@ mod tests {
             .map(|span| span.content.as_ref())
             .collect();
 
-        assert_eq!(text, "green = only in unknown  red = only in reference");
-        assert_eq!(legend.spans[0].style.fg, Some(Color::Green));
-        assert_eq!(legend.spans[3].style.fg, Some(Color::Red));
+        assert_eq!(text, "+ only in unknown  - only in reference");
+        assert_eq!(legend.spans[0].style.fg, Some(current_theme()[0x0B]));
+        assert_eq!(legend.spans[2].style.fg, Some(current_theme()[0x08]));
         assert!(
             DiffLegend::changes()
                 .line(true)
                 .spans
                 .iter()
-                .any(|span| span.content == " = modified"),
-            "the legend explains yellow when something is modified"
+                .any(|span| span.content == "~ modified"
+                    && span.style.fg == Some(current_theme()[0x0A])),
+            "the legend uses the modification accent"
         );
     }
 

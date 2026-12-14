@@ -40,6 +40,7 @@ use ratatui::{
     widgets::{Clear, StatefulWidget, Widget},
 };
 
+use super::diff_graph::{DiffGraphComponent, apply_diff_highlights};
 use crate::views::{
     annotation_groups::{AnnotationGroupEntry, load_annotation_group_entries},
     annotations::{AnnotationGroupTrackRequest, AnnotationQuery, load_annotations_for_group},
@@ -56,8 +57,9 @@ use crate::views::{
         has_path_overlay, remove_path_overlay, remove_track_overlays, replace_track_overlays,
         set_path_overlay,
     },
-    junction_projection::ProjectedGraph,
+    junction_projection::{ProjectedGraph, project_junctions},
     lazy_graph_source::EagerOrProjectedSource,
+    mirror_edges::collapse_mirror_edges,
     path_scale::{PathScale, SCALE_CONTENT_GAP, SCALE_ROWS, ScalePlacement},
 };
 
@@ -130,6 +132,7 @@ pub struct GenGraphController {
     /// Pruned edges and the nodes only they lead into, synced whenever a draw or a door may
     /// have grown the graph.
     dimming: GraphDimming,
+    diff: Option<Arc<DiffGraphComponent>>,
     /// Annotation flags the node renderers draw under their nodes, with names inside the flag
     /// when they fit and just left of it otherwise.
     node_annotations: NodeAnnotationLayer,
@@ -212,6 +215,7 @@ impl Clone for GenGraphController {
             zoom_levels,
             view_state: self.view_state.clone(),
             dimming: self.dimming.clone(),
+            diff: self.diff.clone(),
             node_annotations,
             aligned_path,
             ordering_path: self.ordering_path.clone(),
@@ -246,13 +250,37 @@ impl GenGraphController {
             sequence_start: 0,
             sequence_end: 0,
         });
+        Self::eager(database, history_ref, graph, GenGraph::new())
+    }
+
+    /// Keep the comparison fixed as the user pans. Crawling a live block group here
+    /// would lose removed edges and introduce unrelated parts of the current graph.
+    pub(super) fn for_diff(database: GraphDatabase, mut component: DiffGraphComponent) -> Self {
+        let mut projection = project_junctions(&component.graph);
+        collapse_mirror_edges(&mut projection.graph, Some(&projection.surviving_routes));
+        let mut controller = Self::eager(
+            database,
+            None,
+            projection.graph,
+            projection.surviving_routes,
+        );
+        // The layout now owns the projected graph. Only the marks are needed on zoom.
+        component.graph = GenGraph::new();
+        controller.diff = Some(Arc::new(component));
+        controller
+    }
+
+    fn eager(
+        database: GraphDatabase,
+        history_ref: Option<String>,
+        graph: ProjectedGraph,
+        surviving_routes: GenGraph,
+    ) -> Self {
         let aligned_path = AlignedPath::new();
         let node_annotations = NodeAnnotationLayer::with_aligned_path(aligned_path.clone());
         let (engine, zoom_levels, view_state) = create_send_sync_annotated_gen_graph_engine_lazy(
             graph,
-            EagerOrProjectedSource::Eager {
-                surviving_routes: GenGraph::new(),
-            },
+            EagerOrProjectedSource::Eager { surviving_routes },
             database.sequence_source(),
             node_annotations.clone(),
             TRUNCATED_ZOOM_LEVEL,
@@ -266,6 +294,7 @@ impl GenGraphController {
             zoom_levels,
             view_state,
             dimming: GraphDimming::default(),
+            diff: None,
             node_annotations,
             aligned_path,
             ordering_path: AlignedPath::new(),
@@ -400,9 +429,14 @@ impl GenGraphController {
     /// primitives (drawn by the Kitty overlay or the PNG export), which loop well below the
     /// lowest node.
     fn scale_line_row(&self, buf: &Buffer, area: Rect, graph_area: Rect) -> u16 {
-        let last_graph_row = graph_area.y + graph_area.height - 1;
+        self.footer_row(buf, graph_area, area.bottom() - SCALE_ROWS)
+    }
+
+    /// Keep a static PNG's scale or diff legend close to its content after cropping.
+    pub(super) fn footer_row(&self, buf: &Buffer, graph_area: Rect, bottom: u16) -> u16 {
+        let last_graph_row = graph_area.bottom() - 1;
         match self.scale_placement {
-            ScalePlacement::Bottom => area.y + area.height - SCALE_ROWS,
+            ScalePlacement::Bottom => bottom,
             ScalePlacement::BelowContent => {
                 let lowest_node_row = self
                     .view_state
@@ -416,7 +450,7 @@ impl GenGraphController {
                 let lowest_content_row = lowest_node_row
                     .max(lowest_buffer_row(buf, graph_area))
                     .max(self.lowest_overlay_primitive_row(graph_area));
-                lowest_content_row.min(last_graph_row) + SCALE_CONTENT_GAP + 1
+                (lowest_content_row.min(last_graph_row) + SCALE_CONTENT_GAP + 1).min(bottom)
             }
         }
     }
@@ -478,6 +512,7 @@ impl GenGraphController {
         self.ordering_path.set(current_path.clone());
         self.aligned_path
             .set(current_path.filter(|_| self.align_current_path));
+        self.diff = None;
         self.dimming = GraphDimming::default();
         self.annotation_group_entries =
             load_annotation_group_entries(&*self.database.connection()?, &block_group, history_ref);
@@ -1108,8 +1143,15 @@ impl GenGraphController {
         self.apply_overlays();
 
         let active_renderer = &self.zoom_levels[self.view_state.zoom_index].1;
+        // Layer comparison marks over the current annotations for this draw. Keeping
+        // them separate lets annotation refreshes replace their own highlights on zoom.
+        let overlay_count = self.view_state.highlights.styles.len();
+        if let Some(component) = &self.diff {
+            apply_diff_highlights(&mut self.view_state, component);
+        }
         let view = GraphView::new(&mut self.engine, active_renderer).style(style);
         StatefulWidget::render(view, area, buffer, &mut self.view_state);
+        self.view_state.highlights.styles.truncate(overlay_count);
 
         // Resolve the search and path labels against the graph as drawn, which may have just
         // grown.

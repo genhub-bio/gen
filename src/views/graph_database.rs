@@ -44,6 +44,7 @@ pub type SharedGraphConnection = Arc<ReentrantMutex<GraphConnection>>;
 #[derive(Clone, Debug)]
 pub(super) struct ViewerConnection {
     db_path: PathBuf,
+    pub(super) sequence_revisions: Vec<String>,
     branch: Option<String>,
     workspace: Option<Workspace>,
     /// Kept so the graph stays reachable after the repository that registered its VFS is dropped.
@@ -57,6 +58,7 @@ impl ViewerConnection {
     pub(super) fn for_path(db_path: PathBuf) -> Self {
         Self {
             db_path,
+            sequence_revisions: Vec::new(),
             branch: None,
             workspace: None,
             _graph_anchor: None,
@@ -134,6 +136,7 @@ impl GraphDatabase {
             connection: Mutex::new(None),
             viewer_connection: ViewerConnection {
                 db_path,
+                sequence_revisions: Vec::new(),
                 branch,
                 workspace: Some(workspace),
                 _graph_anchor: None,
@@ -193,6 +196,10 @@ impl GraphDatabase {
     /// `BlockGroup::prune_graph` would remove (see `ProjectedGraphSource::new_pruned`).
     pub fn graph_source(&self, block_group_id: HashId, prune: bool) -> ProjectedGraphSource {
         ProjectedGraphSource::for_database(self.viewer_connection.clone(), block_group_id, prune)
+    }
+
+    pub(super) fn set_sequence_revisions(&mut self, revisions: Vec<String>) {
+        self.viewer_connection.sequence_revisions = revisions;
     }
 
     /// A source the renderers read node sequences from.

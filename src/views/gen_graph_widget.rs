@@ -542,7 +542,26 @@ impl SequenceSource for PathSequenceSource {
             .lock();
         let connection = &*connection;
         if let Some(workspace) = self.viewer_connection.workspace() {
-            (connection, workspace).get_node_sequence(node_id, start, end)
+            // An operation on another branch can introduce nodes absent from the checkout.
+            // Keep the chunked read for local nodes and consult history only on a miss.
+            if let Some(sequence) =
+                Node::get_sequence_range(connection, workspace, node_id, start, end)?
+            {
+                return Ok(sequence);
+            }
+            for revision in &self.viewer_connection.sequence_revisions {
+                if let Some(sequence) = Node::get_sequences_by_node_ids(
+                    connection,
+                    workspace,
+                    &[node_id],
+                    Some(revision),
+                )
+                .get(&node_id)
+                {
+                    return sequence.get_sequence(start, end);
+                }
+            }
+            Ok("?".repeat((end - start).max(0) as usize))
         } else {
             connection.get_node_sequence(node_id, start, end)
         }
