@@ -87,9 +87,8 @@ use gen_models::{
     db::{ConfigConnection, GraphConnection},
     errors::{QueryError, RemoteError as ModelRemoteError},
     history::dolt::{
-        active_branch, add_remote, branch_hash, checkout, clone_remote, fetch, hash_of,
-        is_first_parent_ancestor as is_push_checkpoint_ancestor, pull, push, push_force,
-        remote_rows, set_remote_url,
+        active_branch, add_remote, branch_hash, checkout, clone_remote, fetch, hash_of, pull, push,
+        push_force, remote_rows, set_remote_url, shared_asset_checkpoint,
     },
     operations::{
         Defaults, Remote, RemoteBranch, RemoteOperationKind as StoredRemoteOperationKind,
@@ -2776,15 +2775,9 @@ pub fn execute_push(
         .map(|(_, _, destination_hash)| destination_hash.to_string());
     let assets_transfer_checkpoint =
         if let Some((operation, _, destination_hash)) = push_context.as_ref() {
-            // A reset can leave the saved checkpoint outside the published asset history.
-            // In that case both Gen and GenHub need to plan from the root.
             match operation.assets_transfer_checkpoint {
-                Some(checkpoint)
-                    if is_push_checkpoint_ancestor(&graph, &checkpoint, destination_hash)? =>
-                {
-                    Some(checkpoint)
-                }
-                _ => None,
+                Some(checkpoint) => shared_asset_checkpoint(&graph, &checkpoint, destination_hash)?,
+                None => None,
             }
         } else {
             previous_hash
@@ -3584,10 +3577,7 @@ mod tests {
                         )
                         .expect("should write direct-push capability");
                     }
-                    MockGenHubReply::AssetUploads(mut asset_ids) => {
-                        if !request.contains("\"from_commit\":null") {
-                            asset_ids.clear();
-                        }
+                    MockGenHubReply::AssetUploads(asset_ids) => {
                         let assets: Vec<_> = asset_ids.iter().map(|id| {
                             json!({"id": id, "url": format!("http://{address}/upload/{id}")})
                         }).collect();
@@ -7329,9 +7319,16 @@ mod tests {
         }
 
         let requests = server.join().expect("should finish mock GenHub requests");
-        for (assets, requests) in histories.iter().zip(requests.chunks_exact(6)) {
+        for ((assets, requests), expected) in histories
+            .iter()
+            .zip(requests.chunks_exact(6))
+            .zip([None, Some(baseline)])
+        {
             assert!(requests[1].starts_with("POST /api/repos/alice/example/asset-transfers "));
-            assert!(requests[1].contains("\"from_commit\":null"));
+            assert!(requests[1].contains(&format!(
+                "\"from_commit\":{}",
+                json!(expected.map(|hash| hash.to_string()))
+            )));
             assert!(
                 requests[4].starts_with("POST /api/repos/alice/example/asset-transfers/complete ")
             );
