@@ -154,7 +154,7 @@ URLs. Pass the index locations explicitly with `--fai <path-or-uri>` and
 
 `gen update vcf` applies the variants in a VCF file to sample graphs and
 records the update as an operation. Use `--sample` to select a sample from the
-VCF header. Omit it to use all VCF samples.
+VCF header. Without `--genotype`, the selected sample must appear in the header.
 
 ```sh
 gen import fasta --reference reference fixtures/simple.fa
@@ -167,6 +167,13 @@ Use `--parent-samples` (also available as `--reference`) to choose parent sample
 explicitly. A new sample requires explicit parents when the collection has no
 reference or multiple references.
 
+To update all VCF samples, omit `--sample`. This example explicitly sets
+`reference` as their parent.
+
+```sh
+gen update vcf --parent-samples reference fixtures/simple.vcf
+```
+
 To apply a fixed genotype to every record, pass `--genotype` and use `--sample`
 to name the output sample. The supplied genotype overrides VCF sample genotypes.
 
@@ -178,7 +185,7 @@ For a newly created sample, `--create-homozygous-paths` also records a sample
 path when its calls are homozygous and unambiguous. The update returns an error
 if a path cannot be inferred, including ambiguous calls, conflicting variants,
 or unsupported parent paths. Without the flag, the graph
-is updated while the stored path remains inherited. Use the VCF header's sample
+is updated while the stored path remains inherited. Use the output sample's
 name with `gen export fasta --sample`.
 
 # FASTA export
