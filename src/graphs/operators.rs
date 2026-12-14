@@ -579,7 +579,7 @@ mod tests {
     };
 
     // The child already contains all three junctions from the full path.
-    // [A x10] --> [T x10] --> [C x10] --> [G x10]
+    // [AAAAAAAAAA] --> [TTTTTTTTTT] --> [CCCCCCCCCC] --> [GGGGGGGGGG]
     //          10          20          30
     // Chunk 10..30 includes only the T -> C junction at 20.
     #[test]

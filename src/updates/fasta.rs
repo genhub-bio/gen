@@ -16,7 +16,7 @@ use noodles::fasta;
 use crate::{
     fasta::FastaError,
     updates::{
-        InsertChangeData, InsertedPathEdges, child_update_path, insert_update_change,
+        InsertChangeData, InsertedPathEdges, insert_update_change, resolve_child_path,
         resolve_update_region, target_update_region,
     },
 };
@@ -80,7 +80,7 @@ pub fn update_with_fasta(
     let mut target_states = target_block_groups
         .iter()
         .map(|target_block_group| -> Result<_, FastaError> {
-            let path = child_update_path(conn, &resolved_region, target_block_group.id)?;
+            let path = resolve_child_path(conn, &resolved_region, target_block_group.id)?;
             Ok(TargetBlockGroupState {
                 block_group_id: target_block_group.id,
                 path,

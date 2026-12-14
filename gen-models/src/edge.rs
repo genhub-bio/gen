@@ -117,6 +117,20 @@ impl EdgeData {
     }
 }
 
+impl From<EdgeData> for Edge {
+    fn from(data: EdgeData) -> Self {
+        Self {
+            id: data.id_hash(),
+            source_node_id: data.source_node_id,
+            source_coordinate: data.source_coordinate,
+            source_strand: data.source_strand,
+            target_node_id: data.target_node_id,
+            target_coordinate: data.target_coordinate,
+            target_strand: data.target_strand,
+        }
+    }
+}
+
 impl From<&Edge> for EdgeData {
     fn from(item: &Edge) -> Self {
         EdgeData {

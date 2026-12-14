@@ -19,7 +19,8 @@ pub mod library;
 pub mod sequence;
 pub mod vcf;
 
-pub(crate) fn child_update_path(
+/// Finds the child's copy of the named path so an edit uses the same route as its source.
+pub(crate) fn resolve_child_path(
     conn: &GraphConnection,
     region: &ResolvedGenRegion,
     target_block_group_id: HashId,
@@ -102,6 +103,9 @@ pub(crate) struct InsertedPathEdges {
     pub outgoing: Edge,
 }
 
+// Insert the change into the desired block group.  If the change is based on a
+// path, return the new edges that were created, so the caller can create a new
+// path from the parent using the new edges
 pub(crate) fn insert_update_change(
     conn: &GraphConnection,
     workspace: &Workspace,
@@ -116,21 +120,23 @@ pub(crate) fn insert_update_change(
         phased: data.phased,
         preserve_edge: data.preserve_edge,
     };
-    let planned_edges = BlockGroup::insert_change_with_edges(conn, workspace, &change)?;
+    let planned_edges = BlockGroup::insert_change(conn, workspace, &change)?;
+    // Every region kind persists its graph edit. Only a path region has a selected
+    // named path to rebuild, and deletions use a bypass edge instead of a splice pair.
     if change.region.kind != ResolvedRegionKind::Path
         || change.block.sequence_start == change.block.sequence_end
     {
         return Ok(None);
     }
 
-    // A reused node can have edges for several edit locations. Only use this
-    // change's planned splice edges, excluding edges that preserve the old route.
-    let load_edge = |incoming: bool| -> Result<Edge, BlockGroupError> {
-        let mut edge_ids = planned_edges
+    // The pair identifies this edit. A node-wide lookup can pick edges from
+    // another use of the same node at a different position.
+    let splice_edge = |incoming: bool| -> Result<Edge, BlockGroupError> {
+        let mut candidates = planned_edges
             .iter()
             .filter(|edge| edge.chromosome_index == change.chromosome_index)
+            .map(|edge| edge.edge_data)
             .filter(|edge| {
-                let edge = &edge.edge_data;
                 if incoming {
                     edge.target_node_id == change.block.node_id
                         && edge.target_coordinate == change.block.sequence_start
@@ -138,26 +144,21 @@ pub(crate) fn insert_update_change(
                     edge.source_node_id == change.block.node_id
                         && edge.source_coordinate == change.block.sequence_end
                 }
-            })
-            .map(|edge| edge.edge_data.id_hash())
-            .collect::<Vec<_>>();
-        edge_ids.sort_unstable();
-        edge_ids.dedup();
-        if edge_ids.len() != 1 {
-            return Err(BlockGroupError::ChangeOutOfBounds(
+            });
+        let expected_one = || {
+            BlockGroupError::ChangeOutOfBounds(
                 "expected one splice edge for the selected path".to_string(),
-            ));
+            )
+        };
+        let edge = candidates.next().ok_or_else(expected_one)?;
+        if candidates.any(|candidate| candidate != edge) {
+            return Err(expected_one());
         }
-        Edge::select(conn)
-            .query_by_ids(edge_ids)?
-            .pop()
-            .ok_or_else(|| {
-                BlockGroupError::ChangeOutOfBounds("missing persisted splice edge".to_string())
-            })
+        Ok(Edge::from(edge))
     };
     Ok(Some(InsertedPathEdges {
-        incoming: load_edge(true)?,
-        outgoing: load_edge(false)?,
+        incoming: splice_edge(true)?,
+        outgoing: splice_edge(false)?,
     }))
 }
 
@@ -170,8 +171,8 @@ mod tests {
     use crate::test_helpers::{setup_block_group, setup_gen};
 
     // Both edits use the GG slice at 1..3 of the same node.
-    // Earlier  ... --> [TT] --> [GG] --> [T x6] --> ...
-    // Prefix   [START:0] -----> [GG] --> [A x8] --> ...
+    // Earlier  ... --> [TT] --> [GG] --> [TTTTTT] --> ...
+    // Prefix   [START:0] -----> [GG] --> [AAAAAAAA] --> ...
     #[test]
     fn test_insert_update_change_returns_splice_edges_for_reused_node() {
         let context = setup_gen();

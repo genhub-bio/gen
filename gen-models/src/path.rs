@@ -956,15 +956,13 @@ impl Path {
         // Creates a new path from the current one by replacing all edges between path_start and
         // path_end with the input edges that are to and from a new node
         let tree = self.intervaltree(conn)?;
-        let mut block_with_start = tree.query_point(path_start).next().unwrap().value;
-        // Insertions at a junction leave from the preceding block and arrive
-        // at the following one, matching the splice edges planned for the edit.
-        if path_start == path_end {
-            let previous_block = tree.query_point(path_start - 1).next().unwrap().value;
-            if previous_block.end == path_start {
-                block_with_start = previous_block;
-            }
-        }
+        // A junction insertion uses the preceding block for the incoming splice.
+        let start_block = tree.query_point(path_start).next().unwrap().value;
+        let block_with_start = if path_start == path_end && start_block.start == path_start {
+            tree.query_point(path_start - 1).next().unwrap().value
+        } else {
+            start_block
+        };
         let block_with_end = tree.query_point(path_end).next().unwrap().value;
 
         let edges = Path::edges_for_path(conn, &self.id, None);
@@ -4585,9 +4583,9 @@ mod tests {
         BlockGroupEdge::bulk_create(conn, &edges);
     }
 
-    // Insert at the A -> T junction or at the final G -> END junction.
-    // [START] --> [A x10] --> [CG] --> [T x10] --> [C x10] --> [G x10] --> [END]
-    // [START] --> [A x10] --> [T x10] --> [C x10] --> [G x10] --> [CG] --> [END]
+    // Original           START -> [AAAAAAAAAA] -> [TTTTTTTTTT] -> [CCCCCCCCCC] -> [GGGGGGGGGG] -> END
+    // Insert at 10       START -> [AAAAAAAAAA] -> [CG] -> [TTTTTTTTTT] -> [CCCCCCCCCC] -> [GGGGGGGGGG] -> END
+    // Insert at 40       START -> [AAAAAAAAAA] -> [TTTTTTTTTT] -> [CCCCCCCCCC] -> [GGGGGGGGGG] -> [CG] -> END
     #[test]
     fn test_new_path_with_insertion_at_junction() {
         let conn = &get_connection(None).unwrap();
@@ -4600,15 +4598,15 @@ mod tests {
             .unwrap();
         let node_id = Node::create(conn, &sequence.hash, &HashId::convert_str("insert")).unwrap();
 
-        for (position, junction, expected) in [
+        for (position, original_junction, expected) in [
             (10, &edges[1], "AAAAAAAAAACGTTTTTTTTTTCCCCCCCCCCGGGGGGGGGG"),
             (40, &edges[4], "AAAAAAAAAATTTTTTTTTTCCCCCCCCCCGGGGGGGGGGCG"),
         ] {
             let incoming = Edge::create(
                 conn,
-                junction.source_node_id,
-                junction.source_coordinate,
-                junction.source_strand,
+                original_junction.source_node_id,
+                original_junction.source_coordinate,
+                original_junction.source_strand,
                 node_id,
                 0,
                 Strand::Forward,
@@ -4619,9 +4617,9 @@ mod tests {
                 node_id,
                 sequence.length,
                 Strand::Forward,
-                junction.target_node_id,
-                junction.target_coordinate,
-                junction.target_strand,
+                original_junction.target_node_id,
+                original_junction.target_coordinate,
+                original_junction.target_strand,
             )
             .unwrap();
             attach_test_edit_edges(conn, block_group_id, &[incoming.id, outgoing.id]);
@@ -4630,13 +4628,14 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 edited.sequence(conn, test_workspace(), None).unwrap(),
-                expected
+                expected,
+                "insertion at path coordinate {position}"
             );
         }
     }
 
     // The new first edge skips the first two bases.
-    // [START:0] --> [A x8] --> [T x10] --> [C x10] --> [G x10] --> [END]
+    // [START:0] --> [AAAAAAAA] --> [TTTTTTTTTT] --> [CCCCCCCCCC] --> [GGGGGGGGGG] --> [END]
     #[test]
     fn test_new_path_with_prefix_deletion() {
         let conn = &get_connection(None).unwrap();
@@ -4664,7 +4663,7 @@ mod tests {
     }
 
     // The new last edge skips the final two bases.
-    // [START] --> [A x10] --> [T x10] --> [C x10] --> [G x8] --> [END:0]
+    // [START] --> [AAAAAAAAAA] --> [TTTTTTTTTT] --> [CCCCCCCCCC] --> [GGGGGGGG] --> [END:0]
     #[test]
     fn test_new_path_with_suffix_deletion() {
         let conn = &get_connection(None).unwrap();

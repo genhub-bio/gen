@@ -14,7 +14,7 @@ use gen_models::{
 use crate::{
     errors::SequenceUpdateError,
     updates::{
-        InsertChangeData, InsertedPathEdges, child_update_path, insert_update_change,
+        InsertChangeData, InsertedPathEdges, insert_update_change, resolve_child_path,
         resolve_update_region, target_update_region,
     },
 };
@@ -65,7 +65,7 @@ pub fn update_with_sequence(
     }
 
     for target_block_group in &target_block_groups {
-        let path = child_update_path(conn, &resolved_region, target_block_group.id)?;
+        let path = resolve_child_path(conn, &resolved_region, target_block_group.id)?;
         let (start_coordinate, end_coordinate) = (resolved_region.start, resolved_region.end);
         let edges = if sequence.is_empty() {
             let node_id = HashId::convert_str("");
@@ -280,6 +280,9 @@ mod tests {
         assert_update_after_length_change("0-2", "", "GGGCCCC", false);
     }
 
+    // Both AA -> GGG and AAAA enter CCCC at C:0. The C:0 -> END bypass
+    // alone can leave AAAA as the only shortened graph route. The direct
+    // GGG:3 -> END edge preserves the AAGGG route from the selected path.
     #[test]
     fn test_sequence_updates_delete_at_end_after_length_change() {
         assert_update_after_length_change("8-9", "", "AAGGGCCC", false);

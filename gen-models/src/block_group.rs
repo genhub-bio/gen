@@ -736,6 +736,7 @@ impl BlockGroup {
         Ok(accession)
     }
 
+    /// Persists changes and returns the planned edges for each change in input order.
     #[cfg_attr(
         feature = "profiling",
         tracing::instrument(skip(conn, changes, tree_map))
@@ -745,83 +746,67 @@ impl BlockGroup {
         workspace: &Workspace,
         changes: &[BlockGroupChange],
         tree_map: Option<&mut IntervalTreeCache>,
-    ) -> Result<(), BlockGroupError> {
+    ) -> Result<Vec<Vec<AugmentedEdgeData>>, BlockGroupError> {
         let mut new_augmented_edges_by_block_group =
             HashMap::<HashId, Vec<AugmentedEdgeData>>::new();
         let mut new_accession_edges = HashMap::<(HashId, String), Vec<AugmentedEdgeData>>::new();
+        let mut planned_edges = Vec::with_capacity(changes.len());
         let mut local_tree_map = HashMap::new();
-        let tree_map = match tree_map {
-            Some(tree_map) => tree_map,
-            None => &mut local_tree_map,
-        };
+        let mut tree_map = tree_map.or_else(|| (changes.len() > 1).then_some(&mut local_tree_map));
         for change in changes {
-            let cache_key = change.region.intervaltree_cache_key();
-            #[expect(
-                clippy::map_entry,
-                reason = "entry API doesn't work with ? error propagation"
-            )]
-            if !tree_map.contains_key(&cache_key) {
-                tree_map.insert(
-                    cache_key,
-                    change
-                        .region
-                        .intervaltree(conn, workspace)
-                        .map_err(|error| BlockGroupError::ChangeOutOfBounds(error.to_string()))?,
-                );
-            }
-            let tree = tree_map.get(&cache_key).map(Arc::as_ref);
+            let tree = if let Some(tree_map) = tree_map.as_deref_mut() {
+                let cache_key = change.region.intervaltree_cache_key();
+                #[expect(
+                    clippy::map_entry,
+                    reason = "entry API doesn't work with ? error propagation"
+                )]
+                if !tree_map.contains_key(&cache_key) {
+                    tree_map.insert(
+                        cache_key,
+                        change
+                            .region
+                            .intervaltree(conn, workspace)
+                            .map_err(|error| {
+                                BlockGroupError::ChangeOutOfBounds(error.to_string())
+                            })?,
+                    );
+                }
+                tree_map.get(&cache_key).map(Arc::as_ref)
+            } else {
+                None
+            };
             let new_augmented_edges = change.region.plan_edges(conn, workspace, change, tree)?;
             new_augmented_edges_by_block_group
                 .entry(change.region.block_group.id)
-                .and_modify(|new_edge_data| new_edge_data.extend(new_augmented_edges.clone()))
-                .or_insert_with(|| new_augmented_edges.clone());
+                .or_default()
+                .extend(new_augmented_edges.iter().cloned());
             if let Some(accession) = &change.path_accession {
                 new_accession_edges
                     .entry((change.region.block_group.id, accession.clone()))
-                    .and_modify(|new_edge_data: &mut Vec<AugmentedEdgeData>| {
-                        new_edge_data.extend(new_augmented_edges.clone())
-                    })
-                    .or_insert_with(|| new_augmented_edges.clone());
+                    .or_default()
+                    .extend(new_augmented_edges.iter().cloned());
             }
-        }
-        Self::persist_insert_changes(
-            conn,
-            new_augmented_edges_by_block_group,
-            new_accession_edges,
-        )
-    }
-
-    pub fn insert_change(
-        conn: &GraphConnection,
-        workspace: &Workspace,
-        change: &BlockGroupChange,
-    ) -> Result<(), BlockGroupError> {
-        Self::insert_change_with_edges(conn, workspace, change).map(|_| ())
-    }
-
-    /// Persists a change and returns its planned edges so callers can rebuild the edited path.
-    pub fn insert_change_with_edges(
-        conn: &GraphConnection,
-        workspace: &Workspace,
-        change: &BlockGroupChange,
-    ) -> Result<Vec<AugmentedEdgeData>, BlockGroupError> {
-        let new_augmented_edges = change.region.plan_edges(conn, workspace, change, None)?;
-        let mut new_augmented_edges_by_block_group = HashMap::new();
-        new_augmented_edges_by_block_group
-            .insert(change.region.block_group.id, new_augmented_edges.clone());
-        let mut new_accession_edges = HashMap::new();
-        if let Some(accession) = &change.path_accession {
-            new_accession_edges.insert(
-                (change.region.block_group.id, accession.clone()),
-                new_augmented_edges.clone(),
-            );
+            planned_edges.push(new_augmented_edges);
         }
         Self::persist_insert_changes(
             conn,
             new_augmented_edges_by_block_group,
             new_accession_edges,
         )?;
-        Ok(new_augmented_edges)
+        Ok(planned_edges)
+    }
+
+    /// Persists a change and returns its planned edges.
+    pub fn insert_change(
+        conn: &GraphConnection,
+        workspace: &Workspace,
+        change: &BlockGroupChange,
+    ) -> Result<Vec<AugmentedEdgeData>, BlockGroupError> {
+        let mut planned_edges =
+            Self::insert_changes(conn, workspace, core::slice::from_ref(change), None)?;
+        Ok(planned_edges
+            .pop()
+            .expect("should have edges for the one input change"))
     }
 
     #[cfg_attr(
@@ -981,9 +966,9 @@ impl BlockGroup {
                 phased: change.phased,
             });
 
-            // A suffix deletion at a junction must also let the selected
-            // upstream route reach END directly. An edge from the following
-            // block's start otherwise only connects routes traversing that node.
+            // If we have:
+            // start -> A -> B -> C -> end
+            // And we're deleting node C, we need to add an edge from B to the end node
             if is_end_node(end_block.node_id)
                 && start_block.start == change.region.start
                 && !is_terminal(previous_start_blocks[0].node_id)
@@ -5052,7 +5037,7 @@ mod tests {
         let conn = &get_connection(None).unwrap();
         let (_, path) = setup_block_group(conn);
         let change = build_test_edit(conn, &path, 0, 2, "", true);
-        let edges = BlockGroup::insert_change_with_edges(conn, test_workspace(), &change).unwrap();
+        let edges = BlockGroup::insert_change(conn, test_workspace(), &change).unwrap();
         let marker_edges: Vec<_> = edges
             .iter()
             .map(|edge| &edge.edge_data)
@@ -5074,7 +5059,7 @@ mod tests {
         BlockGroup::insert_change(conn, test_workspace(), &earlier_change).unwrap();
         let mut change = build_test_edit(conn, &path, 0, 2, "GGG", false);
         change.block.node_id = earlier_change.block.node_id;
-        let edges = BlockGroup::insert_change_with_edges(conn, test_workspace(), &change).unwrap();
+        let edges = BlockGroup::insert_change(conn, test_workspace(), &change).unwrap();
         let path_edges = Path::edges_for_path(conn, &path.id, None);
         let incoming = EdgeData {
             source_node_id: PATH_START_NODE_ID,
@@ -5118,7 +5103,7 @@ mod tests {
         let conn = &get_connection(None).unwrap();
         let (block_group_id, path) = setup_block_group(conn);
         let change = build_test_edit(conn, &path, 20, 40, "", true);
-        let edges = BlockGroup::insert_change_with_edges(conn, test_workspace(), &change).unwrap();
+        let edges = BlockGroup::insert_change(conn, test_workspace(), &change).unwrap();
         let path_edges = Path::edges_for_path(conn, &path.id, None);
         let junction = &path_edges[2];
         let upstream_to_end = EdgeData {
@@ -5129,7 +5114,21 @@ mod tests {
             target_coordinate: 0,
             target_strand: Strand::Forward,
         };
-        assert!(edges.iter().any(|edge| edge.edge_data == upstream_to_end));
+        let downstream_to_end = EdgeData {
+            source_node_id: junction.target_node_id,
+            source_coordinate: junction.target_coordinate,
+            source_strand: junction.target_strand,
+            ..upstream_to_end
+        };
+        let terminal_edges = edges
+            .iter()
+            .map(|edge| edge.edge_data)
+            .filter(|edge| edge.target_node_id == PATH_END_NODE_ID)
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            terminal_edges,
+            HashSet::from([downstream_to_end, upstream_to_end])
+        );
         let sequences =
             BlockGroup::get_all_sequences(conn, test_workspace(), &block_group_id, true).unwrap();
         assert!(sequences.contains("AAAAAAAAAATTTTTTTTTT"));
