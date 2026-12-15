@@ -328,7 +328,7 @@ pub(super) fn search_request_fixture() -> RegionSearchFixture {
 mod tests {
     use std::{collections::HashSet, fs, path::PathBuf};
 
-    use gen_core::{HashId, Strand};
+    use gen_core::{HashId, Strand, range::Range};
     use gen_models::annotations::AnnotationFileChecksumOverrides;
     use gen_tui::layout::VisualDetail;
     use ratatui::{buffer::Buffer, layout::Rect, style::Style};
@@ -1060,6 +1060,44 @@ mod tests {
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].annotation_name, "case-contig-marker");
         assert!(candidates[0].raw_records[0].starts_with("M123\t"));
+    }
+
+    #[test]
+    fn test_bare_coordinates_precede_literal_annotation_matches() {
+        let mut fixture = search_request_fixture();
+        add_indexed_annotation_file(
+            &mut fixture,
+            "numbers.bed",
+            "bed",
+            "m123\t10\t20\t5\nm123\t21\t25\t999999\n",
+            true,
+        );
+
+        let matches = resolve_region_search_matches(&fixture.request(), "5")
+            .expect("should find both the position and numeric annotation");
+        assert_eq!(matches[0].label, "m123:5 (block group)");
+        assert_eq!(
+            span_for_match(&fixture, &matches[0]).segments[0].range,
+            Range { start: 4, end: 5 }
+        );
+        assert!(matches[1].label.starts_with("5 (file annotation:"));
+        assert_eq!(
+            span_for_match(&fixture, &matches[1]).segments[0].range,
+            Range { start: 10, end: 20 }
+        );
+
+        for query in ["5-10", "5..10"] {
+            let matches = resolve_region_search_matches(&fixture.request(), query)
+                .expect("should resolve a range on the selected block group");
+            assert_eq!(
+                span_for_match(&fixture, &matches[0]).segments[0].range,
+                Range { start: 4, end: 10 }
+            );
+        }
+
+        let matches = resolve_region_search_matches(&fixture.request(), "999999")
+            .expect("should retain a name outside the path bounds");
+        assert!(matches[0].label.starts_with("999999 (file annotation:"));
     }
 
     #[test]

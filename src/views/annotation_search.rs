@@ -26,7 +26,7 @@ use gen_models::{
     file_types::FileTypes,
     interval_tree::IntervalTreeSource as _,
     reference_alias::ReferenceAlias,
-    region::ResolvedGenRegion,
+    region::{ResolvedGenRegion, resolve_block_group},
 };
 use intervaltree::IntervalTree;
 use noodles::gff;
@@ -150,6 +150,29 @@ impl NameMatch {
     }
 }
 
+fn coordinate_match(request: &RegionSearchRequest<'_>, query: &str) -> Option<RegionSearchMatch> {
+    if !query.starts_with(|character: char| character.is_ascii_digit()) {
+        return None;
+    }
+    let qualified = format!("{}:{query}", request.block_group.name);
+    let region = Region::parse(&qualified).ok()?;
+    let (start, end) = region.require_coordinates().ok()?;
+    if end < start {
+        return None;
+    }
+    let resolved = resolve_block_group(
+        &translate_user_region(&region),
+        request.conn,
+        request.collection_name,
+        request.sample_name,
+    )
+    .ok()?;
+    Some(RegionSearchMatch {
+        label: format!("{qualified} (block group)"),
+        target: RegionSearchTarget::Resolved(Box::new(resolved)),
+    })
+}
+
 pub(super) fn resolve_region_search_matches(
     request: &RegionSearchRequest<'_>,
     query: &str,
@@ -222,6 +245,11 @@ pub(super) fn resolve_region_search_matches(
             target: RegionSearchTarget::Resolved(Box::new(model_match.region)),
         })
         .collect::<Vec<_>>();
+
+    // Prefer a coordinate on this page without hiding annotations named like coordinates.
+    if let Some(coordinate) = coordinate_match(request, query) {
+        matches.insert(0, coordinate);
+    }
 
     for file_records in file_records {
         matches.push(RegionSearchMatch {
