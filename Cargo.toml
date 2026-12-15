@@ -23,7 +23,7 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [workspace]
-members = [".", "gen-core", "gen-models", "gen-models-macros", "gen-models-macros/tests/fixture", "gen-graph", "gen-diff", "gen-tui", "gen-annotations", "gen-capnp-schemas", "gen-http"]
+members = [".", "gen-core", "gen-models", "gen-models-macros", "gen-models-macros/tests/fixture", "gen-graph", "gen-diff", "gen-tui", "gen-annotations", "gen-capnp-schemas", "gen-http", "gen-wasm"]
 default-members = [".", "gen-core", "gen-models", "gen-models-macros", "gen-models-macros/tests/fixture", "gen-graph", "gen-diff", "gen-capnp-schemas", "gen-annotations", "gen-http"]
 exclude = ["gen-python", "gen-r/src/rust"]
 

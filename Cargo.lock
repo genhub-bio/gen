@@ -1727,6 +1727,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "gen-browser-actions"
+version = "0.5.4"
+dependencies = [
+ "base64 0.22.1",
+ "gen",
+ "gen-core",
+ "gen-models",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "url",
+]
+
+[[package]]
 name = "gen-capnp-schemas"
 version = "0.5.4"
 dependencies = [

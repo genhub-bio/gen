@@ -43,6 +43,7 @@ COPY gen-tui ./gen-tui
 COPY gen-annotations ./gen-annotations
 COPY gen-capnp-schemas ./gen-capnp-schemas
 COPY gen-http ./gen-http
+COPY gen-wasm ./gen-wasm
 COPY gen-r ./gen-r
 
 RUN --mount=type=secret,id=github_pat,required=false \
