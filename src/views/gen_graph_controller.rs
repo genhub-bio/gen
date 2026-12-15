@@ -42,7 +42,9 @@ use ratatui::{
 
 use super::diff_graph::{DiffGraphComponent, apply_diff_highlights};
 use crate::views::{
-    annotation_groups::{AnnotationGroupEntry, load_annotation_group_entries},
+    annotation_groups::{
+        AnnotationGroupEntry, DiffAnnotationGroups, load_annotation_group_entries,
+    },
     annotations::{AnnotationGroupTrackRequest, AnnotationQuery, load_annotations_for_group},
     gen_graph_widget::{
         self, AlignedPath, AnnotationLabels, AnnotationStarts, NodeAnnotationLayer, OverlayInputs,
@@ -163,6 +165,9 @@ pub struct GenGraphController {
     /// Fetched once per block group; a batch change only reloads their annotations for the
     /// new batch's nodes.
     annotation_group_entries: Vec<AnnotationGroupEntry>,
+    /// The revision a diff page reads each group's annotations at, by entry id: the two sides
+    /// of a comparison can be different revisions. Groups not listed use `history_ref`.
+    annotation_group_history_refs: HashMap<String, Option<String>>,
     /// The batch the annotation groups were last loaded for. A batch is already the
     /// deliberately-constrained local window, so a reload is only needed when it changes (not
     /// on every pan/zoom within the same batch).
@@ -226,6 +231,7 @@ impl Clone for GenGraphController {
             focus_offset: self.focus_offset,
             block_group: self.block_group.clone(),
             annotation_group_entries: self.annotation_group_entries.clone(),
+            annotation_group_history_refs: self.annotation_group_history_refs.clone(),
             annotation_groups_batch: self.annotation_groups_batch,
             paths: self.paths.clone(),
             overlays: self.overlays.clone(),
@@ -305,6 +311,7 @@ impl GenGraphController {
             focus_offset: None,
             block_group: None,
             annotation_group_entries: Vec::new(),
+            annotation_group_history_refs: HashMap::new(),
             annotation_groups_batch: None,
             paths: Vec::new(),
             overlays: Vec::new(),
@@ -516,6 +523,7 @@ impl GenGraphController {
         self.dimming = GraphDimming::default();
         self.annotation_group_entries =
             load_annotation_group_entries(&*self.database.connection()?, &block_group, history_ref);
+        self.annotation_group_history_refs.clear();
         self.block_group = Some(block_group);
         self.annotation_groups_batch = None;
         self.paths.clear();
@@ -538,6 +546,14 @@ impl GenGraphController {
     /// are loaded again on the next sync.
     pub fn set_annotation_color_overrides(&mut self, overrides: HashMap<HashId, Option<Color>>) {
         self.annotation_color_overrides = overrides;
+        self.annotation_groups_batch = None;
+    }
+
+    /// Show `groups` on a diff graph, which has no block group to read them from. They load
+    /// for the active batch at the next sync.
+    pub(super) fn set_diff_annotation_groups(&mut self, groups: DiffAnnotationGroups) {
+        self.annotation_group_entries = groups.entries;
+        self.annotation_group_history_refs = groups.history_refs;
         self.annotation_groups_batch = None;
     }
 
@@ -1029,7 +1045,8 @@ impl GenGraphController {
             .is_some_and(|inputs| inputs != OverlayInputs::current(&self.engine, &self.view_state));
         let changed = dimming_changed || overlays_stale;
         let current_world = self.engine.active_batch();
-        if self.block_group.is_none() || current_world == self.annotation_groups_batch {
+        if self.annotation_group_entries.is_empty() || current_world == self.annotation_groups_batch
+        {
             return WorldSync {
                 changed,
                 group_reload: None,
@@ -1055,7 +1072,7 @@ impl GenGraphController {
     /// keeping the path, file and search overlays.
     fn load_annotation_groups(&mut self, node_ids: &HashSet<HashId>) -> GroupReload {
         let mut reload = GroupReload::default();
-        if self.block_group.is_none() {
+        if self.annotation_group_entries.is_empty() {
             return reload;
         }
         let conn = match self.database.connection() {
@@ -1074,9 +1091,13 @@ impl GenGraphController {
             if self.disabled_annotation_groups.contains(&entry.id) {
                 continue;
             }
+            let history_ref = self
+                .annotation_group_history_refs
+                .get(&entry.id)
+                .map_or(self.history_ref.as_deref(), Option::as_deref);
             let spans = match load_annotations_for_group(&AnnotationGroupTrackRequest {
                 conn: &conn,
-                history_ref: self.history_ref.as_deref(),
+                history_ref,
                 entry,
                 projection_graph: self.engine.graph(),
                 node_ids,

@@ -11,6 +11,7 @@ use super::{
     GraphDatabase, GraphPage, GraphSession, GraphSessionError, Page, PageSource, operation_error,
 };
 use crate::views::{
+    annotation_groups::{DiffAnnotationGroups, DiffAnnotationSource},
     diff_graph::{DiffLegend, build_diff_graph_component, split_connected_components},
     gen_graph_controller::GenGraphController,
 };
@@ -52,14 +53,32 @@ impl GraphSession {
                 .map(|id| id.to_string())
                 .collect(),
         );
+        let query_ref = Some(query.to_string());
+        let base_ref = base.map(|base| base.to_string());
         let mut pages = Vec::new();
         for entry in comparison.diff_graph {
             if let Some(name) = page_name(&entry) {
+                // The query side comes first: the graph is drawn as of the query.
+                let sources = [
+                    (entry.target_block_group.as_ref(), &query_ref),
+                    (entry.source_block_group.as_ref(), &base_ref),
+                ]
+                .into_iter()
+                .filter_map(|(block_group, history_ref)| {
+                    block_group.map(|block_group| DiffAnnotationSource {
+                        block_group: block_group.clone(),
+                        history_ref: history_ref.clone(),
+                    })
+                })
+                .collect::<Vec<_>>();
                 pages.extend(Self::diff_pages(
-                    &database,
-                    &name,
-                    &entry.graph,
-                    &DiffLegend::changes(),
+                    &mut database,
+                    &DiffPagesRequest {
+                        name: &name,
+                        graph: &entry.graph,
+                        legend: &DiffLegend::changes(),
+                        sources: &sources,
+                    },
                 )?);
             }
         }
@@ -79,28 +98,49 @@ impl GraphSession {
             build_sample_diff(&connection, collection, name, query, base, None)
                 .map_err(operation_error)?
         };
+        let sources =
+            [comparison.query_block_group, comparison.base_block_group].map(|block_group| {
+                DiffAnnotationSource {
+                    block_group,
+                    history_ref: None,
+                }
+            });
         Self::from_diff_pages(Self::diff_pages(
-            &database,
-            name,
-            &comparison.graph,
-            &DiffLegend::between(query, base),
+            &mut database,
+            &DiffPagesRequest {
+                name,
+                graph: &comparison.graph,
+                legend: &DiffLegend::between(query, base),
+                sources: &sources,
+            },
         )?)
     }
 
-    /// Give disconnected change regions separate pages so each has a reachable anchor.
+    /// Give disconnected change regions separate pages so each has a reachable anchor. Every
+    /// page shows the annotation groups of both sides.
     fn diff_pages(
-        database: &GraphDatabase,
-        name: &str,
-        graph: &DiffGenGraph,
-        legend: &DiffLegend,
+        database: &mut GraphDatabase,
+        request: &DiffPagesRequest<'_>,
     ) -> Result<Vec<Page>, GraphSessionError> {
-        split_connected_components(graph)
+        let groups = {
+            let connection = database.connection().map_err(operation_error)?;
+            DiffAnnotationGroups::load(&connection, request.sources)
+        };
+        split_connected_components(request.graph)
             .iter()
             .map(|graph| {
-                let component = build_diff_graph_component(graph, name.to_owned());
-                let legend = legend.line(component.has_modified_marks());
-                let controller = GenGraphController::for_diff(database.clone(), component);
-                let page = GraphPage::open(name.to_owned(), controller, PageSource::Diff(legend))?;
+                let component = build_diff_graph_component(graph, request.name.to_owned());
+                let legend = request.legend.line(component.has_modified_marks());
+                let mut controller = GenGraphController::for_diff(database.clone(), component);
+                controller.set_diff_annotation_groups(groups.clone());
+                let page = GraphPage::open(
+                    request.name.to_owned(),
+                    controller,
+                    PageSource::Diff {
+                        legend,
+                        file_source: request.sources.first().cloned(),
+                    },
+                )?;
                 Ok(Page::Loaded(Box::new(page)))
             })
             .collect()
@@ -118,4 +158,13 @@ impl GraphSession {
             cursor_hidden: false,
         })
     }
+}
+
+/// What [`GraphSession::diff_pages`] draws: one named graph's changes, the key to them, and
+/// the sides whose annotation groups it shows, the drawn side first.
+struct DiffPagesRequest<'a> {
+    name: &'a str,
+    graph: &'a DiffGenGraph,
+    legend: &'a DiffLegend,
+    sources: &'a [DiffAnnotationSource],
 }

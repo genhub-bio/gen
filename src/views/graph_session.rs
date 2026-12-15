@@ -29,6 +29,7 @@ use thiserror::Error;
 mod diff;
 use crate::views::{
     annotation_files::{AnnotationFileEntry, load_annotation_file_entries},
+    annotation_groups::DiffAnnotationSource,
     annotation_search::{
         RegionSearchIndexCache, RegionSearchMatch, RegionSearchRequest,
         resolve_region_search_matches, resolve_selected_search_match,
@@ -153,6 +154,9 @@ pub struct GraphPage {
     pub annotation_files: Vec<FileTrack>,
     /// Annotation file indexes read by earlier searches.
     search_indexes: RegionSearchIndexCache,
+    /// The side of a comparison whose path a diff page projects annotation files through,
+    /// since a diff graph has no block group of its own. Nodes off that path get none.
+    diff_file_source: Option<DiffAnnotationSource>,
 }
 
 /// Which kind of annotation track a [`TrackSummary`] is: a group stored in the graph database
@@ -233,7 +237,10 @@ impl Page {
 
 enum PageSource {
     BlockGroup(HashId),
-    Diff(ratatui::text::Line<'static>),
+    Diff {
+        legend: ratatui::text::Line<'static>,
+        file_source: Option<DiffAnnotationSource>,
+    },
 }
 
 impl GraphPage {
@@ -258,12 +265,15 @@ impl GraphPage {
         mut controller: GenGraphController,
         source: PageSource,
     ) -> Result<Self, GraphSessionError> {
-        let legend = match source {
+        let (legend, diff_file_source) = match source {
             PageSource::BlockGroup(id) => {
                 controller.open_block_group(&id).map_err(operation_error)?;
-                None
+                (None, None)
             }
-            PageSource::Diff(legend) => Some(legend),
+            PageSource::Diff {
+                legend,
+                file_source,
+            } => (Some(legend), file_source),
         };
         Ok(Self {
             name,
@@ -272,6 +282,7 @@ impl GraphPage {
             legend,
             annotation_files: Vec::new(),
             search_indexes: RegionSearchIndexCache::default(),
+            diff_file_source,
         })
     }
 
@@ -850,11 +861,17 @@ impl GraphPage {
         index: usize,
         query: Option<AnnotationQuery>,
     ) -> bool {
-        let Some(block_group_id) = self.block_group_id() else {
-            return false;
-        };
-        let Ok(block_group) = BlockGroup::get_by_id(conn, &block_group_id, None) else {
-            return false;
+        let (block_group, history_ref) = match &self.diff_file_source {
+            Some(source) => (source.block_group.clone(), source.history_ref.clone()),
+            None => {
+                let Some(block_group_id) = self.block_group_id() else {
+                    return false;
+                };
+                let Ok(block_group) = BlockGroup::get_by_id(conn, &block_group_id, None) else {
+                    return false;
+                };
+                (block_group, None)
+            }
         };
         let node_filter = self.controller.loaded_node_ids();
         let entry = self.annotation_files[index].entry.clone();
@@ -863,7 +880,7 @@ impl GraphPage {
         let workspace = self.controller.database_mut().workspace().clone();
         let loaded = load_annotation_file_track(&AnnotationFileTrackRequest {
             conn,
-            history_ref: None,
+            history_ref: history_ref.as_deref(),
             workspace: &workspace,
             collection_name: &block_group.collection_name,
             sample_name: &block_group.sample_name,
