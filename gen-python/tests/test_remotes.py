@@ -225,6 +225,7 @@ def direct_gcs_database(local_database):
                 process.stdin.close()
             stderr_file.close()
 
+
 @contextmanager
 def fake_gcs_server():
     """Runs the pinned GCS emulator used by the direct-push integration test."""
@@ -625,7 +626,10 @@ class RemoteTests(unittest.TestCase):
                 1,
             )
             self.assertFalse(
-                any(path.endswith("/asset-transfers/complete") for path, _ in authenticated)
+                any(
+                    path.endswith("/asset-transfers/complete")
+                    for path, _ in authenticated
+                )
             )
             self.assertEqual(
                 local.default_remote.url, url.replace("/repos/", "/api/repos/")
@@ -731,7 +735,10 @@ class RemoteTests(unittest.TestCase):
                     local_only_asset_ids = local_assets.keys() - known_assets.keys()
                     self.assertTrue(local_only_asset_ids)
                     known_assets.update(
-                        {asset_id: local_assets[asset_id] for asset_id in local_only_asset_ids}
+                        {
+                            asset_id: local_assets[asset_id]
+                            for asset_id in local_only_asset_ids
+                        }
                     )
                     source_branch = local.current_branch.name
                     source_commit = local.current_branch.head
@@ -780,8 +787,7 @@ class RemoteTests(unittest.TestCase):
                 )
                 self.assertTrue(
                     any(
-                        path.endswith("/asset-transfers/complete")
-                        and body is not None
+                        path.endswith("/asset-transfers/complete") and body is not None
                         for path, body in authenticated
                     )
                 )
@@ -803,9 +809,14 @@ class RemoteTests(unittest.TestCase):
             )
             with urllib.request.urlopen(object_list_url, timeout=10) as response:
                 graph_objects = json.load(response).get("items", [])
-            self.assertTrue(graph_objects, "direct push should store graph objects in GCS")
             self.assertTrue(
-                all(object_["name"].startswith(graph_prefix) for object_ in graph_objects),
+                graph_objects, "direct push should store graph objects in GCS"
+            )
+            self.assertTrue(
+                all(
+                    object_["name"].startswith(graph_prefix)
+                    for object_ in graph_objects
+                ),
                 "direct push should keep graph objects under its isolated repository prefix",
             )
             self.assertTrue(
