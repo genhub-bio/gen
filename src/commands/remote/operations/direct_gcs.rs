@@ -12,7 +12,7 @@ use gen_core::DoltHashId;
 use gen_models::db::GraphConnection;
 use rusqlite::{
     RemoteServer, RemoteServerOptions, SessionOperationId, SessionOperationStatus, SessionScope,
-    blockcachevfs::{BlockCacheSessionOptions, CloudConnectionUri},
+    blockcachevfs::{BlockCacheSessionOptions, CloudConnectionUri, StorageFailure},
 };
 use url::Url;
 
@@ -20,7 +20,9 @@ use super::{
     capability::PushCapabilityRenewal,
     direct_push::DirectStorageProvider,
     ensure_graph_remote, is_non_fast_forward_push_error, push_graph_branch_with_progress,
-    push_session::{PushGraphTransferError, safe_graph_error_context},
+    push_session::{
+        DIRECT_PUSH_STAGE_PHASE, DOLT_PUSH_PHASE, PushGraphTransferError, safe_graph_error_context,
+    },
 };
 use crate::commands::remote::{
     client::{AssetTransfer, AssetTransferRequest, DirectPushCapability, RemoteOperation},
@@ -28,6 +30,12 @@ use crate::commands::remote::{
 };
 
 const DIRECT_STORAGE_UPLOAD_CONCURRENCY: u32 = 10;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DirectPushCloseMode {
+    CompleteTransfer,
+    PreserveFailure,
+}
 
 /// Installs the legacy GCS CAB refresh callback on the shared session options.
 pub(super) fn configure_session(
@@ -130,12 +138,15 @@ fn is_stale_accepted_session_error(error: &rusqlite::Error) -> bool {
 fn close_direct_push_server(
     mut server: RemoteServer,
     progress: &GraphUploadProgressReporter,
-    preserve_phase: bool,
+    mode: DirectPushCloseMode,
 ) -> Result<(), PushGraphTransferError> {
-    let _heartbeat = if preserve_phase {
-        progress.heartbeat_preserving_phase("closing the direct object-storage graph session")
-    } else {
-        progress.heartbeat("closing the direct object-storage graph session")
+    let _heartbeat = match mode {
+        DirectPushCloseMode::CompleteTransfer => {
+            progress.heartbeat("closing the direct object-storage graph session")
+        }
+        DirectPushCloseMode::PreserveFailure => {
+            progress.heartbeat_preserving_phase("closing the direct object-storage graph session")
+        }
     };
     let quiesce_result = server.quiesce().map_err(|error| {
         PushGraphTransferError::database("quiescing direct object-storage server", error)
@@ -144,6 +155,15 @@ fn close_direct_push_server(
     let close_result = server.close().map_err(|error| {
         PushGraphTransferError::database("closing direct object-storage server", error)
     });
+    finish_direct_push_server_close(quiesce_result, close_result, storage_failure, mode)
+}
+
+fn finish_direct_push_server_close(
+    quiesce_result: Result<(), PushGraphTransferError>,
+    close_result: Result<(), PushGraphTransferError>,
+    storage_failure: Option<StorageFailure>,
+    mode: DirectPushCloseMode,
+) -> Result<(), PushGraphTransferError> {
     let cleanup_result = match (quiesce_result, close_result) {
         (Err(quiesce_error), Err(close_error)) => Err(PushGraphTransferError::Cleanup {
             primary: Box::new(quiesce_error),
@@ -152,14 +172,24 @@ fn close_direct_push_server(
         (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
         (Ok(()), Ok(())) => Ok(()),
     };
-    match (cleanup_result, storage_failure) {
-        (Err(error), Some(failure)) => Err(PushGraphTransferError::Storage {
-            primary: Box::new(error),
-            failure,
-        }),
-        (Err(error), None) => Err(error),
-        (Ok(()), Some(failure)) => Err(PushGraphTransferError::StorageFailure(failure)),
-        (Ok(()), None) => Ok(()),
+    match cleanup_result {
+        Err(error) => match storage_failure {
+            Some(failure) => Err(PushGraphTransferError::Storage {
+                primary: Box::new(error),
+                failure,
+            }),
+            None => Err(error),
+        },
+        Ok(()) => {
+            // first_storage_error stays sticky after a validated checkpoint recovers.
+            let storage_failure = match mode {
+                DirectPushCloseMode::CompleteTransfer => None,
+                DirectPushCloseMode::PreserveFailure => storage_failure,
+            };
+            storage_failure.map_or(Ok(()), |failure| {
+                Err(PushGraphTransferError::StorageFailure(failure))
+            })
+        }
     }
 }
 
@@ -172,7 +202,7 @@ fn close_server_after_graph_failure(
     progress.waiting_for_local_server_cleanup();
     preserve_graph_error_after_close(
         primary_error,
-        close_direct_push_server(server, progress, true),
+        close_direct_push_server(server, progress, DirectPushCloseMode::PreserveFailure),
     )
 }
 
@@ -183,6 +213,16 @@ fn preserve_graph_error_after_close(
     match close_result {
         Err(PushGraphTransferError::StorageFailure(failure)) => PushGraphTransferError::Storage {
             primary: Box::new(primary_error),
+            failure,
+        },
+        Err(PushGraphTransferError::Storage {
+            primary: close_error,
+            failure,
+        }) => PushGraphTransferError::Storage {
+            primary: Box::new(PushGraphTransferError::Cleanup {
+                primary: Box::new(primary_error),
+                cleanup: safe_graph_error_context(&close_error),
+            }),
             failure,
         },
         Err(cleanup) => PushGraphTransferError::Cleanup {
@@ -327,7 +367,11 @@ fn push_graph_through_direct_session_inner(
                 ));
             }
             graph_progress.finish();
-            close_direct_push_server(local_server, graph_progress, false)?;
+            close_direct_push_server(
+                local_server,
+                graph_progress,
+                DirectPushCloseMode::CompleteTransfer,
+            )?;
             progress.println("Accepted graph checkpoint is ready for publication.");
         }
         SessionOperationStatus::New => {
@@ -370,10 +414,7 @@ fn push_graph_through_direct_session_inner(
                 let push_error = if is_non_fast_forward_push_error(&error) {
                     PushGraphTransferError::NonFastForward
                 } else {
-                    PushGraphTransferError::database(
-                        "running Dolt push through loopback RemoteServer",
-                        error,
-                    )
+                    PushGraphTransferError::database(DOLT_PUSH_PHASE, error)
                 };
                 return Err(close_server_after_graph_failure(
                     local_server,
@@ -397,7 +438,7 @@ fn push_graph_through_direct_session_inner(
                 let _heartbeat =
                     progress.heartbeat("staging graph blocks and accepting the session");
                 local_server.stage_request().map_err(|error| {
-                    PushGraphTransferError::database("staging direct-push operation", error)
+                    PushGraphTransferError::database(DIRECT_PUSH_STAGE_PHASE, error)
                 })
             };
             if let Err(primary_error) = stage_result {
@@ -408,7 +449,11 @@ fn push_graph_through_direct_session_inner(
                     primary_error,
                 ));
             }
-            let close_result = close_direct_push_server(local_server, graph_progress, false);
+            let close_result = close_direct_push_server(
+                local_server,
+                graph_progress,
+                DirectPushCloseMode::CompleteTransfer,
+            );
             graph_progress.finish();
             close_result?;
             progress.println("Graph staging complete.");
@@ -479,9 +524,127 @@ mod tests {
     };
 
     use super::{
-        PushGraphTransferError, is_stale_accepted_session_error, preserve_graph_error_after_close,
-        safe_graph_error_context,
+        DOLT_PUSH_PHASE, DirectPushCloseMode, PushGraphTransferError,
+        finish_direct_push_server_close, is_stale_accepted_session_error,
+        preserve_graph_error_after_close, safe_graph_error_context,
     };
+
+    fn retryable_stage_failure() -> StorageFailure {
+        StorageFailure {
+            phase: StorageFailurePhase::StageBlockPut,
+            cause: StorageFailureCause::SqliteCode(rusqlite::ffi::SQLITE_ERROR),
+        }
+    }
+
+    #[test]
+    fn test_completed_checkpoint_ignores_historical_storage_failure_on_clean_close() {
+        let result = finish_direct_push_server_close(
+            Ok(()),
+            Ok(()),
+            Some(retryable_stage_failure()),
+            DirectPushCloseMode::CompleteTransfer,
+        );
+
+        assert!(
+            result.is_ok(),
+            "a clean close should complete accepted work"
+        );
+    }
+
+    #[test]
+    fn test_close_failure_keeps_primary_and_storage_failure_once() {
+        let result = finish_direct_push_server_close(
+            Err(PushGraphTransferError::database(
+                "quiescing direct object-storage server",
+                SqlError::InvalidQuery,
+            )),
+            Ok(()),
+            Some(retryable_stage_failure()),
+            DirectPushCloseMode::CompleteTransfer,
+        );
+        let error = result.expect_err("quiesce failure should fail the close");
+
+        let PushGraphTransferError::Storage { primary, failure } = &error else {
+            panic!("close should preserve the cleanup error and storage cause: {error}");
+        };
+        assert!(matches!(
+            primary.as_ref(),
+            PushGraphTransferError::Database {
+                phase: "quiescing direct object-storage server",
+                source: SqlError::InvalidQuery,
+            }
+        ));
+        assert_eq!(*failure, retryable_stage_failure());
+        assert_eq!(
+            error
+                .to_string()
+                .matches("staged block upload failed with SQLite code 1")
+                .count(),
+            1,
+            "the storage failure should be included exactly once"
+        );
+    }
+
+    #[test]
+    fn test_failed_transfer_retains_storage_failure_after_clean_close() {
+        let result = finish_direct_push_server_close(
+            Ok(()),
+            Ok(()),
+            Some(retryable_stage_failure()),
+            DirectPushCloseMode::PreserveFailure,
+        );
+
+        assert!(matches!(
+            result,
+            Err(PushGraphTransferError::StorageFailure(failure))
+                if failure == retryable_stage_failure()
+        ));
+    }
+
+    #[test]
+    fn test_stage_and_cleanup_errors_keep_storage_cause_typed_once() {
+        let close_result = finish_direct_push_server_close(
+            Err(PushGraphTransferError::database(
+                "quiescing direct object-storage server",
+                SqlError::InvalidQuery,
+            )),
+            Err(PushGraphTransferError::database(
+                "closing direct object-storage server",
+                SqlError::InvalidQuery,
+            )),
+            Some(retryable_stage_failure()),
+            DirectPushCloseMode::PreserveFailure,
+        );
+        let error = preserve_graph_error_after_close(
+            PushGraphTransferError::database(DOLT_PUSH_PHASE, SqlError::InvalidQuery),
+            close_result,
+        );
+
+        let PushGraphTransferError::Storage { primary, failure } = &error else {
+            panic!("stage and cleanup errors should retain typed storage failure: {error}");
+        };
+        let PushGraphTransferError::Cleanup { primary, cleanup } = primary.as_ref() else {
+            panic!("cleanup failure should remain supplemental to the staging failure");
+        };
+        assert!(matches!(
+            primary.as_ref(),
+            PushGraphTransferError::Database {
+                phase: DOLT_PUSH_PHASE,
+                source: SqlError::InvalidQuery,
+            }
+        ));
+        assert!(cleanup.contains("quiescing direct object-storage server"));
+        assert!(cleanup.contains("closing direct object-storage server"));
+        assert_eq!(*failure, retryable_stage_failure());
+        assert_eq!(
+            error
+                .to_string()
+                .matches("staged block upload failed with SQLite code 1")
+                .count(),
+            1,
+            "the typed storage failure should appear exactly once"
+        );
+    }
 
     #[test]
     fn test_direct_push_cleanup_error_does_not_replace_primary_sql_error() {
