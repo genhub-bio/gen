@@ -87,22 +87,37 @@ impl GraphSession {
 
     /// Compare matching graphs on the database's current branch, relative to the base sample.
     pub fn sample_diff(
-        mut database: GraphDatabase,
+        database: GraphDatabase,
         collection: &str,
         name: &str,
         query: &str,
         base: &str,
     ) -> Result<Self, GraphSessionError> {
+        Self::sample_diff_at_revision(database, collection, name, query, base, None)
+    }
+
+    /// Compare matching graphs at an optional historical graph revision.
+    pub fn sample_diff_at_revision(
+        mut database: GraphDatabase,
+        collection: &str,
+        name: &str,
+        query: &str,
+        base: &str,
+        history_ref: Option<&str>,
+    ) -> Result<Self, GraphSessionError> {
+        if let Some(history_ref) = history_ref {
+            database.set_sequence_revisions(vec![history_ref.to_string()]);
+        }
         let comparison = {
             let connection = database.connection().map_err(operation_error)?;
-            build_sample_diff(&connection, collection, name, query, base, None)
+            build_sample_diff(&connection, collection, name, query, base, history_ref)
                 .map_err(operation_error)?
         };
         let sources =
             [comparison.query_block_group, comparison.base_block_group].map(|block_group| {
                 DiffAnnotationSource {
                     block_group,
-                    history_ref: None,
+                    history_ref: history_ref.map(str::to_string),
                 }
             });
         Self::from_diff_pages(Self::diff_pages(

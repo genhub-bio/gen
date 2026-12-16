@@ -216,6 +216,7 @@ pub struct PageRef {
     block_group_id: HashId,
     /// Mirrors `plot(show_history=..., align_path=...)` - see `GraphPage::new`.
     options: PlotOptions,
+    history_ref: Option<String>,
 }
 
 /// One page of a `PyGraphController`: either already loaded, or pending lazy
@@ -254,7 +255,18 @@ impl GraphPage {
         block_group_id: HashId,
         options: PlotOptions,
     ) -> Result<Self, GraphSessionError> {
-        let controller = GenGraphController::new(database, None)
+        Self::new_at_revision(name, database, block_group_id, options, None)
+    }
+
+    /// Open a block group at an optional historical graph revision.
+    pub fn new_at_revision(
+        name: String,
+        database: GraphDatabase,
+        block_group_id: HashId,
+        options: PlotOptions,
+        history_ref: Option<String>,
+    ) -> Result<Self, GraphSessionError> {
+        let controller = GenGraphController::new(database, history_ref)
             .with_pruned_history(!options.show_history)
             .with_aligned_current_path(options.align_path);
         Self::open(name, controller, PageSource::BlockGroup(block_group_id))
@@ -474,7 +486,7 @@ impl GraphPage {
             collection_name: &block_group.collection_name,
             sample_name: &block_group.sample_name,
             block_group: &block_group,
-            history_ref: None,
+            history_ref: self.controller.history_ref(),
             annotation_files: &annotation_files,
             active_annotation_files: &shown_files,
             hidden_annotation_groups: &hidden_groups,
@@ -829,7 +841,7 @@ impl GraphPage {
 impl GraphPage {
     /// Read the repository's annotation files, keeping the display state of ones already known.
     pub fn sync_annotation_files(&mut self, conn: &GraphConnection) {
-        let entries = load_annotation_file_entries(conn, None);
+        let entries = load_annotation_file_entries(conn, self.controller.history_ref());
         let mut previous = std::mem::take(&mut self.annotation_files);
         self.annotation_files = entries
             .into_iter()
@@ -867,7 +879,9 @@ impl GraphPage {
                 let Some(block_group_id) = self.block_group_id() else {
                     return false;
                 };
-                let Ok(block_group) = BlockGroup::get_by_id(conn, &block_group_id, None) else {
+                let Ok(block_group) =
+                    BlockGroup::get_by_id(conn, &block_group_id, self.controller.history_ref())
+                else {
                     return false;
                 };
                 (block_group, None)
@@ -1035,11 +1049,12 @@ impl GraphSession {
     pub fn active(&mut self) -> Result<&mut GraphPage, GraphSessionError> {
         let page = &mut self.pages[self.current_index];
         if let Page::Pending(page_ref) = page {
-            let loaded = GraphPage::new(
+            let loaded = GraphPage::new_at_revision(
                 page_ref.name.clone(),
                 page_ref.database.clone(),
                 page_ref.block_group_id,
                 page_ref.options,
+                page_ref.history_ref.clone(),
             )?;
             *page = Page::Loaded(Box::new(loaded));
         }
@@ -1219,11 +1234,22 @@ impl PageRef {
         block_group_id: HashId,
         options: PlotOptions,
     ) -> Self {
+        Self::new_at_revision(name, database, block_group_id, options, None)
+    }
+
+    pub fn new_at_revision(
+        name: String,
+        database: GraphDatabase,
+        block_group_id: HashId,
+        options: PlotOptions,
+        history_ref: Option<String>,
+    ) -> Self {
         Self {
             name,
             database,
             block_group_id,
             options,
+            history_ref,
         }
     }
 }

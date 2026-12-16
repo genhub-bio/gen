@@ -277,11 +277,14 @@ impl GenGraphController {
     }
 
     fn eager(
-        database: GraphDatabase,
+        mut database: GraphDatabase,
         history_ref: Option<String>,
         graph: ProjectedGraph,
         surviving_routes: GenGraph,
     ) -> Self {
+        if let Some(history_ref) = &history_ref {
+            database.set_sequence_revisions(vec![history_ref.clone()]);
+        }
         let aligned_path = AlignedPath::new();
         let node_annotations = NodeAnnotationLayer::with_aligned_path(aligned_path.clone());
         let (engine, zoom_levels, view_state) = create_send_sync_annotated_gen_graph_engine_lazy(
@@ -324,6 +327,10 @@ impl GenGraphController {
             annotation_color_overrides: HashMap::new(),
             disabled_annotation_groups: HashSet::new(),
         }
+    }
+
+    pub(super) fn history_ref(&self) -> Option<&str> {
+        self.history_ref.as_deref()
     }
 
     /// A controller with `block_group_id` open.

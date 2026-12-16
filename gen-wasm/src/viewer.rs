@@ -27,8 +27,10 @@ use r#gen::{
     },
 };
 #[cfg(target_os = "emscripten")]
-use gen_core::config::Workspace;
+use gen_core::config::{AssetReaderSource, Workspace};
 use gen_core::{DoltHashId, HashId, errors::ConnectionError};
+#[cfg(target_os = "emscripten")]
+use gen_models::history::dolt::hash_of;
 use gen_models::{block_group::BlockGroup, sample::Sample};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -69,14 +71,23 @@ pub(crate) struct DiffTarget {
 
 impl DiffTarget {
     fn open(&self, database: GraphDatabase) -> Result<GraphSession, String> {
+        self.open_at_revision(database, None)
+    }
+
+    fn open_at_revision(
+        &self,
+        database: GraphDatabase,
+        history_ref: Option<&str>,
+    ) -> Result<GraphSession, String> {
         let (query, base) = match &self.comparison {
             Comparison::Samples { base_sample } => {
-                return GraphSession::sample_diff(
+                return GraphSession::sample_diff_at_revision(
                     database,
                     &self.collection,
                     &self.block_group,
                     &self.sample,
                     base_sample,
+                    history_ref,
                 )
                 .map_err(|error| format!("Could not compare the selected samples: {error}"));
             }
@@ -120,6 +131,7 @@ pub(crate) enum ViewerCommand {
         namespace: String,
         slug: String,
         branch: Option<String>,
+        snapshot_hash: Option<DoltHashId>,
         diff: Option<Box<DiffTarget>>,
         block_group_id: Option<String>,
         collection: Option<String>,
@@ -265,6 +277,7 @@ impl ViewerRegistry {
                 namespace,
                 slug,
                 branch,
+                snapshot_hash,
                 diff,
                 block_group_id,
                 collection,
@@ -280,9 +293,19 @@ impl ViewerRegistry {
                             branch.as_deref()
                         }
                     };
-                    let database =
-                        open_remote_database(&server_url, &namespace, &slug, sequence_branch)?;
-                    let mut summary = self.insert(diff.open(database)?);
+                    let selected_snapshot = match &diff.comparison {
+                        Comparison::Samples { .. } => snapshot_hash,
+                        Comparison::Branches { .. } | Comparison::Operation { .. } => None,
+                    };
+                    let (database, history_ref) = open_remote_database(
+                        &server_url,
+                        &namespace,
+                        &slug,
+                        sequence_branch,
+                        selected_snapshot,
+                    )?;
+                    let mut summary =
+                        self.insert(diff.open_at_revision(database, history_ref.as_deref())?);
                     summary["isDiff"] = json!(true);
                     return Ok(summary);
                 }
@@ -291,9 +314,14 @@ impl ViewerRegistry {
                     align_path: align_path.unwrap_or(true),
                 };
                 let target = BlockGroupTarget::new(block_group_id, collection, sample)?;
-                let database =
-                    open_remote_database(&server_url, &namespace, &slug, branch.as_deref())?;
-                let session = open_session(database, &target, options)?;
+                let (database, history_ref) = open_remote_database(
+                    &server_url,
+                    &namespace,
+                    &slug,
+                    branch.as_deref(),
+                    snapshot_hash,
+                )?;
+                let session = open_session(database, &target, options, history_ref)?;
                 Ok(self.insert(session))
             }
             ViewerCommand::CloseViewer { viewer_id } => {
@@ -524,17 +552,19 @@ fn open_session(
     mut database: GraphDatabase,
     target: &BlockGroupTarget,
     options: PlotOptions,
+    history_ref: Option<String>,
 ) -> Result<GraphSession, String> {
     let named_block_groups = match target {
         BlockGroupTarget::Id(block_group_id) => {
             let connection = database.connection().map_err(connection_message)?;
-            let block_group = BlockGroup::get_by_id(&connection, block_group_id, None)
-                .map_err(|_| "The block group was not found".to_string())?;
+            let block_group =
+                BlockGroup::get_by_id(&connection, block_group_id, history_ref.as_deref())
+                    .map_err(|_| "The block group was not found".to_string())?;
             vec![(block_group.name, block_group.id)]
         }
         BlockGroupTarget::Sample { collection, sample } => {
             let connection = database.connection().map_err(connection_message)?;
-            Sample::get_block_groups(&connection, collection, sample, None)
+            Sample::get_block_groups(&connection, collection, sample, history_ref.as_deref())
                 .into_iter()
                 .map(|block_group| (block_group.name, block_group.id))
                 .collect()
@@ -542,15 +572,22 @@ fn open_session(
     };
     match <[_; 1]>::try_from(named_block_groups) {
         Ok([(name, block_group_id)]) => {
-            let page = GraphPage::new(name, database, block_group_id, options)
-                .map_err(|error| error.to_string())?;
+            let page =
+                GraphPage::new_at_revision(name, database, block_group_id, options, history_ref)
+                    .map_err(|error| error.to_string())?;
             Ok(GraphSession::single(page))
         }
         Err(named_block_groups) => {
             let page_refs = named_block_groups
                 .into_iter()
                 .map(|(name, block_group_id)| {
-                    PageRef::new(name, database.clone(), block_group_id, options)
+                    PageRef::new_at_revision(
+                        name,
+                        database.clone(),
+                        block_group_id,
+                        options,
+                        history_ref.clone(),
+                    )
                 })
                 .collect();
             GraphSession::paged(page_refs).map_err(|error| error.to_string())
@@ -570,18 +607,32 @@ fn open_remote_database(
     namespace: &str,
     slug: &str,
     branch: Option<&str>,
-) -> Result<GraphDatabase, String> {
+    snapshot_hash: Option<DoltHashId>,
+) -> Result<(GraphDatabase, Option<String>), String> {
     let remote_url = repository_url(server_url, namespace, slug)?;
     let branch = branch.map(checked_branch).transpose()?;
     let opened = open_browser_graph(&remote_url, branch.as_deref())?;
+    let history_ref = if let Some(snapshot_hash) = snapshot_hash {
+        let resolved = hash_of(&opened.graph, &snapshot_hash.to_string())
+            .map_err(|_| "The requested graph snapshot is unavailable".to_string())?;
+        let history_ref = resolved.to_string();
+        opened
+            .asset_reader_source
+            .set_ref(&opened.branch, &history_ref)
+            .map_err(|_| "Could not select assets for the requested graph snapshot".to_string())?;
+        Some(history_ref)
+    } else {
+        None
+    };
     let workspace = Workspace::new(PathBuf::from(format!("/genhub-viewer/{namespace}/{slug}")))
         .with_graph_db_path_override(opened.graph_path.clone())
         .with_asset_reader_source(opened.asset_reader_source);
     workspace.ensure_gen_dir();
-    Ok(
+    Ok((
         GraphDatabase::new(opened.graph_path, Some(opened.branch), workspace)
             .with_graph_anchor(Some(Arc::new(Mutex::new(opened.anchor)))),
-    )
+        history_ref,
+    ))
 }
 
 #[cfg(not(target_os = "emscripten"))]
@@ -590,7 +641,8 @@ fn open_remote_database(
     _namespace: &str,
     _slug: &str,
     _branch: Option<&str>,
-) -> Result<GraphDatabase, String> {
+    _snapshot_hash: Option<DoltHashId>,
+) -> Result<(GraphDatabase, Option<String>), String> {
     Err("The Gen graph viewer requires the Emscripten build".to_string())
 }
 
@@ -646,6 +698,7 @@ mod tests {
             database,
             &BlockGroupTarget::Id(block_group_id),
             PlotOptions::default(),
+            None,
         )
         .expect("should open the block group");
         let mut registry = ViewerRegistry::default();
@@ -682,6 +735,15 @@ mod tests {
                 sample: Some(sample),
                 ..
             } if sample == "mine"
+        ));
+        assert!(matches!(
+            parse(
+                r#"{"command":"openViewer","serverUrl":"https://genhub.example","namespace":"alice","slug":"plasmids","collection":"main","sample":"mine","snapshotHash":"0123456789abcdef0123456789abcdef01234567"}"#
+            ),
+            ViewerCommand::OpenViewer {
+                snapshot_hash: Some(snapshot_hash),
+                ..
+            } if snapshot_hash.to_string() == "0123456789abcdef0123456789abcdef01234567"
         ));
     }
 
@@ -750,6 +812,141 @@ mod tests {
         };
         let session = target.open(database).expect("should open comparison");
         assert_eq!(session.active_name(), "chr1");
+    }
+
+    #[test]
+    fn test_snapshot_viewer_keeps_graph_and_annotations_after_branch_moves() {
+        let context = setup_gen_on_disk();
+        let connection = context.graph().conn();
+        let (_block_group_id, _) = setup_block_group(connection);
+        add_annotation(&context, "test", "gene", Some("genes"), "test", "chr1:5-10")
+            .expect("should add the annotation");
+        let snapshot_hash = commit_all(connection, "Add graph and annotation")
+            .expect("should commit the graph and annotation");
+        add_annotation(
+            &context,
+            "test",
+            "later gene",
+            Some("later-genes"),
+            "test",
+            "chr1:5-10",
+        )
+        .expect("should add an annotation after the snapshot");
+        commit_all(connection, "Add annotation after snapshot")
+            .expect("should move the branch past the selected snapshot");
+
+        let database = GraphDatabase::for_connection(connection, context.workspace())
+            .expect("should reopen the advanced branch");
+        let mut session = open_session(
+            database,
+            &BlockGroupTarget::Sample {
+                collection: "test".to_string(),
+                sample: "test".to_string(),
+            },
+            PlotOptions::default(),
+            Some(snapshot_hash.to_string()),
+        )
+        .expect("should open sample graphs from the selected snapshot");
+        assert_eq!(session.page_count(), 1);
+        assert_eq!(session.active_name(), "chr1");
+
+        {
+            let page = session
+                .active()
+                .expect("should open the page at the selected snapshot");
+            let tracks = page
+                .track_summaries()
+                .expect("should load annotation tracks from the selected snapshot");
+            assert!(tracks.iter().any(|track| track.name == "genes"));
+            assert!(!tracks.iter().any(|track| track.name == "later-genes"));
+            page.set_track_enabled(TrackKind::Group, "test::genes", true)
+                .expect("should show the historical annotation group");
+            page.zoom_in();
+        }
+        let frame = session
+            .render_frame_buffer(120, 30)
+            .expect("should render historical graph sequences");
+        let text: String = frame.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(
+            text.contains("AAAA"),
+            "should read sequences from the snapshot: {text}"
+        );
+        assert!(
+            text.contains("gene"),
+            "should read annotations from the snapshot: {text}"
+        );
+
+        let database = GraphDatabase::for_connection(connection, context.workspace())
+            .expect("should open the advanced branch for sample comparison");
+        let mut comparison = GraphSession::sample_diff_at_revision(
+            database,
+            "test",
+            "chr1",
+            "test",
+            "test",
+            Some(&snapshot_hash.to_string()),
+        )
+        .expect("should compare samples at the selected snapshot");
+        assert_eq!(comparison.active_name(), "chr1");
+        let tracks = comparison
+            .active()
+            .expect("should open the sample comparison page")
+            .track_summaries()
+            .expect("should load the sample comparison tracks");
+        assert!(tracks.iter().any(|track| track.name == "genes"));
+        assert!(!tracks.iter().any(|track| track.name == "later-genes"));
+    }
+
+    #[test]
+    fn test_snapshot_viewer_reads_sequences_after_branch_removes_graph() {
+        let context = setup_gen_on_disk();
+        let connection = context.graph().conn();
+        let (block_group_id, _) = setup_block_group(connection);
+        let snapshot_hash =
+            commit_all(connection, "Add graph").expect("should commit the graph snapshot");
+
+        Path::delete(connection, "chr1", &block_group_id);
+        connection
+            .execute("DELETE FROM block_group_edges", [])
+            .expect("should remove graph edges from the branch head");
+        BlockGroup::delete(connection, "test", "test", "chr1")
+            .expect("should remove the graph from the branch head");
+        connection
+            .execute("DELETE FROM edges", [])
+            .expect("should remove graph edges from the branch head");
+        connection
+            .execute(
+                "DELETE FROM nodes WHERE sequence_hash IN (SELECT hash FROM sequences WHERE length > 0)",
+                [],
+            )
+            .expect("should remove nodes available only in history");
+        commit_all(connection, "Remove graph")
+            .expect("should advance the branch past the graph snapshot");
+
+        let database = GraphDatabase::for_connection(connection, context.workspace())
+            .expect("should reopen the advanced branch");
+        let mut session = open_session(
+            database,
+            &BlockGroupTarget::Sample {
+                collection: "test".to_string(),
+                sample: "test".to_string(),
+            },
+            PlotOptions::default(),
+            Some(snapshot_hash.to_string()),
+        )
+        .expect("should open the graph from its selected snapshot");
+        session
+            .active()
+            .expect("should open the historical graph page")
+            .zoom_in();
+        let frame = session
+            .render_frame_buffer(120, 30)
+            .expect("should render sequences from the selected snapshot");
+        let text: String = frame.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(
+            text.contains("AAAA"),
+            "should load node sequence data from the selected snapshot: {text}"
+        );
     }
 
     #[test]
@@ -909,6 +1106,7 @@ mod tests {
                 sample: "test".to_string(),
             },
             PlotOptions::default(),
+            None,
         )
         .expect("should open the sample");
         assert_eq!(session.page_count(), 1);
