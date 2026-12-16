@@ -35,8 +35,8 @@ use gen_models::{
 };
 use noodles::{
     bed, bgzf,
-    core::Region,
-    csi::{self, BinningIndex as _},
+    core::{Position, Region, region::Interval},
+    csi::{self, BinningIndex as _, binning_index::index::reference_sequence::bin::Chunk},
     gff, tabix,
 };
 use petgraph::graphmap::DiGraphMap;
@@ -916,6 +916,119 @@ pub(super) fn read_coordinate_index(
     }
 }
 
+/// Adapts wide CSI bin calculations that noodles cannot represent with 32-bit `usize` shifts.
+#[derive(Clone)]
+struct PortableCsiIndex(csi::Index);
+
+impl csi::BinningIndex for PortableCsiIndex {
+    fn min_shift(&self) -> u8 {
+        self.0.min_shift()
+    }
+
+    fn depth(&self) -> u8 {
+        self.0.depth()
+    }
+
+    fn header(&self) -> Option<&csi::binning_index::index::Header> {
+        self.0.header()
+    }
+
+    fn reference_sequences(
+        &self,
+    ) -> Box<dyn Iterator<Item = &dyn csi::binning_index::ReferenceSequence> + '_> {
+        csi::BinningIndex::reference_sequences(&self.0)
+    }
+
+    fn unplaced_unmapped_record_count(&self) -> Option<u64> {
+        self.0.unplaced_unmapped_record_count()
+    }
+
+    fn query(&self, reference_sequence_id: usize, interval: Interval) -> io::Result<Vec<Chunk>> {
+        let total_shift = u32::from(self.min_shift()) + 3 * u32::from(self.depth());
+        if total_shift < usize::BITS {
+            return self.0.query(reference_sequence_id, interval);
+        }
+
+        query_wide_csi_index(&self.0, reference_sequence_id, interval)
+    }
+
+    fn last_first_record_start_position(&self) -> Option<bgzf::VirtualPosition> {
+        self.0.last_first_record_start_position()
+    }
+}
+
+/// Selects CSI chunks without overflowing `usize` on wasm32.
+fn query_wide_csi_index(
+    index: &csi::Index,
+    reference_sequence_id: usize,
+    interval: Interval,
+) -> io::Result<Vec<Chunk>> {
+    let start = interval.start().unwrap_or(Position::MIN);
+    let end = interval.end().unwrap_or(Position::MAX);
+    let depth = index.depth();
+    if depth > 10 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsupported CSI depth",
+        ));
+    }
+
+    let reference_sequence = index
+        .reference_sequences()
+        .get(reference_sequence_id)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid reference sequence ID: {reference_sequence_id}"),
+            )
+        })?;
+    let min_shift = u32::from(index.min_shift());
+    let start_leaf = (start.get() - 1).checked_shr(min_shift).unwrap_or(0);
+    let end_leaf = (end.get() - 1).checked_shr(min_shift).unwrap_or(0);
+    // The synthetic coordinates preserve the original CSI bins: 2L >> (1 + 3n) ==
+    // L >> 3n, where L is the original coordinate's leaf number.
+    let synthetic_position = |leaf: usize| {
+        leaf.checked_mul(2)
+            .and_then(|coordinate| coordinate.checked_add(1))
+            .and_then(Position::new)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid CSI leaf position"))
+    };
+    let query_start = synthetic_position(start_leaf)?;
+    let query_end = synthetic_position(end_leaf)?;
+    let query_bins = reference_sequence
+        .query(1, depth, query_start..=query_end)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let chunks: Vec<_> = query_bins
+        .iter()
+        .flat_map(|bin| bin.chunks())
+        .copied()
+        .collect();
+    let min_offset = reference_sequence.min_offset(1, depth, query_start);
+    Ok(csi::binning_index::optimize_chunks(&chunks, min_offset))
+}
+
+/// Returns the inclusive coordinate maximum supported by CSI and platform positions.
+fn maximum_coordinate_inclusive(min_shift: u8, depth: u8, max_position: usize) -> i64 {
+    let shift = u32::from(min_shift) + 3 * u32::from(depth);
+    let index_maximum = 1u64
+        .checked_shl(shift)
+        .map(|exclusive| exclusive - 1)
+        .unwrap_or(u64::MAX);
+    let platform_maximum = u64::try_from(max_position).unwrap_or(u64::MAX);
+    let maximum = index_maximum.min(platform_maximum).min(i64::MAX as u64);
+    i64::try_from(maximum).unwrap_or(i64::MAX)
+}
+
+/// Clamps a 0-based query window before converting it to platform-sized positions.
+fn coordinate_window_bounds(window: (i64, i64), maximum: i64) -> Option<(i64, i64)> {
+    let start = window.0.saturating_add(1).max(1);
+    if start > maximum {
+        return None;
+    }
+
+    Some((start, window.1.max(start).min(maximum)))
+}
+
 /// Executes an indexed coordinate query after selecting a seekable annotation source.
 ///
 /// Local files, cached files, and OpenDAL remote readers all enter here as raw BGZF streams. The
@@ -933,16 +1046,12 @@ where
     // A window can run past what the index can address, and the index rejects such a query
     // rather than returning what it does cover.
     let min_shift = index.min_shift();
-    let maximum = 1i64
-        .checked_shl(u32::from(min_shift) + 3 * u32::from(index.depth()))
-        .unwrap_or(i64::MAX);
+    let maximum = maximum_coordinate_inclusive(min_shift, index.depth(), usize::MAX);
     let mut reader = csi::io::IndexedReader::new(reader, index);
     let mut query_window = |window: (i64, i64)| -> Result<Vec<u8>, Box<dyn Error>> {
-        let start = (window.0 + 1).max(1);
-        if start > maximum {
+        let Some((start, end)) = coordinate_window_bounds(window, maximum) else {
             return Ok(Vec::new());
-        }
-        let end = window.1.max(start).min(maximum - 1);
+        };
         let region = format!("{}:{start}-{end}", read.reference_name).parse::<Region>()?;
         let mut bytes = Vec::new();
         for result in reader.query(&region)? {
@@ -1067,7 +1176,7 @@ fn load_indexed_annotation_bytes(
             workspace,
             file_addition,
             local_file_path,
-            index,
+            PortableCsiIndex(index),
             read,
         ),
         AnnotationCoordinateIndex::Tabix(index) => load_indexed_annotation_bytes_with_index(
@@ -1363,16 +1472,22 @@ mod tests {
         port_crawl::PortCrawler,
         sample::Sample,
     };
-    use noodles::{bgzf, core::Position, csi, tabix};
+    use noodles::{
+        bgzf,
+        core::{Position, Region},
+        csi, tabix,
+    };
     use petgraph::Direction;
     use tempfile::{NamedTempFile, tempdir};
 
     use super::{
         AnnotationCoordinateIndex, AnnotationFileTrackRequest, AnnotationGroupTrackRequest,
-        AnnotationQuery, IndexedRead, annotation_index_is_coordinate_index, coordinate_index_path,
-        is_hidden_feature, load_annotation_file_track, load_annotation_index,
-        load_annotations_for_group, load_coordinate_region_bytes, load_indexed_annotation_bytes,
-        parse_translated_bed, parse_translated_gff, record_starts, remote_annotation_cache_path,
+        AnnotationQuery, IndexedRead, PortableCsiIndex, annotation_index_is_coordinate_index,
+        coordinate_index_path, coordinate_window_bounds, is_hidden_feature,
+        load_annotation_file_track, load_annotation_index, load_annotations_for_group,
+        load_coordinate_region_bytes, load_indexed_annotation_bytes, maximum_coordinate_inclusive,
+        parse_translated_bed, parse_translated_gff, query_wide_csi_index, record_starts,
+        remote_annotation_cache_path,
     };
     use crate::{
         graphs::combinatorial_library::parse_library,
@@ -2833,5 +2948,130 @@ mod tests {
 
         assert_eq!(spans.len(), 2);
         assert!(spans.iter().all(|span| span.segments.len() == 1));
+    }
+
+    #[test]
+    fn test_depth_seven_csi_reads_first_and_u32_boundary_bins() {
+        const DEPTH: u8 = 7;
+        const MIN_SHIFT: u8 = 14;
+        const FIRST_LEAF_BIN: usize = 299_593;
+        const LAST_U32_LEAF_BIN: usize = 561_736;
+        let boundary = i64::from(u32::MAX);
+        let maximum = maximum_coordinate_inclusive(MIN_SHIFT, DEPTH, u32::MAX as usize);
+        assert_eq!(maximum, boundary);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(maximum_coordinate_inclusive(63, 0, usize::MAX), i64::MAX);
+        assert_eq!(
+            coordinate_window_bounds((boundary - 1, boundary + 10), maximum),
+            Some((boundary, boundary))
+        );
+        assert_eq!(
+            coordinate_window_bounds((boundary, boundary + 10), maximum),
+            None
+        );
+
+        let first_record = b"m123\tsource\tgene\t1\t34\t.\t+\t.\tName=first\n";
+        let boundary_record = format!(
+            "m123\tsource\tgene\t{}\t{}\t.\t+\t.\tName=boundary\n",
+            u32::MAX,
+            u32::MAX
+        );
+        let mut writer = bgzf::io::Writer::new(Vec::new());
+
+        let first_start = writer.virtual_position();
+        writer
+            .write_all(first_record)
+            .expect("should write the first GFF record");
+        let first_chunk = csi::binning_index::index::reference_sequence::bin::Chunk::new(
+            first_start,
+            writer.virtual_position(),
+        );
+
+        let boundary_start = writer.virtual_position();
+        writer
+            .write_all(boundary_record.as_bytes())
+            .expect("should write the boundary GFF record");
+        let boundary_chunk = csi::binning_index::index::reference_sequence::bin::Chunk::new(
+            boundary_start,
+            writer.virtual_position(),
+        );
+        let bytes = writer.finish().expect("should finish the BGZF data");
+
+        let bins = [
+            (
+                FIRST_LEAF_BIN,
+                csi::binning_index::index::reference_sequence::bin::Bin::new(vec![first_chunk]),
+            ),
+            (
+                LAST_U32_LEAF_BIN,
+                csi::binning_index::index::reference_sequence::bin::Bin::new(vec![boundary_chunk]),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let offsets = [
+            (FIRST_LEAF_BIN, first_chunk.start()),
+            (LAST_U32_LEAF_BIN, boundary_chunk.start()),
+        ]
+        .into_iter()
+        .collect();
+        let reference_sequence =
+            csi::binning_index::index::ReferenceSequence::new(bins, offsets, None);
+        let mut header = csi::binning_index::index::header::Builder::gff().build();
+        header.reference_sequence_names_mut().insert("m123".into());
+        let index = csi::Index::builder()
+            .set_min_shift(MIN_SHIFT)
+            .set_depth(DEPTH)
+            .set_header(header)
+            .set_reference_sequences(vec![reference_sequence])
+            .build();
+        let first_region = "m123:1-34"
+            .parse::<Region>()
+            .expect("should parse the first depth-seven query region");
+        let first_chunks = query_wide_csi_index(&index, 0, first_region.interval())
+            .expect("should select the first depth-seven leaf bin");
+        assert_eq!(first_chunks, vec![first_chunk]);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            first_chunks,
+            csi::BinningIndex::query(&index, 0, first_region.interval())
+                .expect("should select the same first leaf through noodles")
+        );
+
+        let boundary_region = format!("m123:{boundary}-{boundary}")
+            .parse::<Region>()
+            .expect("should parse the upper wasm32 query region");
+        let boundary_chunks = query_wide_csi_index(&index, 0, boundary_region.interval())
+            .expect("should select the upper wasm32 leaf bin");
+        assert_eq!(boundary_chunks, vec![boundary_chunk]);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            boundary_chunks,
+            csi::BinningIndex::query(&index, 0, boundary_region.interval())
+                .expect("should select the same upper leaf through noodles")
+        );
+
+        let read = |query| IndexedRead {
+            reference_name: "m123",
+            file_type: FileTypes::Gff3,
+            checksum: None,
+            query,
+        };
+
+        let first = load_coordinate_region_bytes(
+            Cursor::new(bytes.as_slice()),
+            PortableCsiIndex(index.clone()),
+            &read(AnnotationQuery::Window(0, 34)),
+        )
+        .expect("should query and read the first depth-seven leaf bin");
+        assert_eq!(first.bytes, first_record);
+
+        let last = load_coordinate_region_bytes(
+            Cursor::new(bytes.as_slice()),
+            PortableCsiIndex(index),
+            &read(AnnotationQuery::Window(boundary - 1, boundary)),
+        )
+        .expect("should query and read the upper wasm32 coordinate bin");
+        assert_eq!(last.bytes, boundary_record.as_bytes());
     }
 }
