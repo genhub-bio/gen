@@ -98,4 +98,6 @@ jobs:
       - name: Install notebook test dependencies
         run: $VENV_BIN/python -m pip install pytest nbmake anywidget traitlets
       - name: Test notebooks
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/docker-anonymous
         run: $VENV_BIN/pytest --nbmake --nbmake-timeout=120 .
