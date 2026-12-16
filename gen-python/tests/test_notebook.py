@@ -14,12 +14,16 @@ import weakref
 import zlib
 from contextlib import nullcontext
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import gen
-from gen.browser import NotebookSessionError, _capture_active_notebook
+from gen.browser import (
+    NotebookSessionError,
+    _capture_active_notebook,
+    _is_within_directory,
+)
 from gen.browser_files import BrowserFileError, signed_url_expiration
 
 REPOSITORY_URL = "https://genhub.example/api/repos/test/repository"
@@ -128,7 +132,8 @@ class RecordingRepository:
     def __init__(self, repository):
         self.repository = repository
         self.calls = []
-        self.push_error = None
+        # Store the message so a raised exception traceback cannot retain this wrapper.
+        self.push_error_message: str | None = None
 
     def __getattr__(self, name):
         return getattr(self.repository, name)
@@ -141,8 +146,8 @@ class RecordingRepository:
 
     def push(self, remote=None, branch=None, force=False):
         self.calls.append(("push", remote, branch, force))
-        if self.push_error is not None:
-            raise self.push_error
+        if self.push_error_message is not None:
+            raise RuntimeError(self.push_error_message)
 
     def checkout(
         self,
@@ -1414,6 +1419,39 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
         model = await session._contents_model("feature-only.txt", content=True)
         self.assertEqual(model["content"], "feature")
 
+    def test_local_asset_containment_handles_windows_path_aliases(self):
+        stored_path = PureWindowsPath(
+            r"\\?\C:\Users\RUNNER~1\AppData\Local\Temp\gen\.gen\assets\asset.bgz"
+        )
+        assets_root = PureWindowsPath(
+            r"C:\Users\runneradmin\AppData\Local\Temp\gen\.gen\assets"
+        )
+        short_assets_root = stored_path.parent
+
+        def samefile(candidate, directory):
+            return (
+                PureWindowsPath(candidate) == short_assets_root
+                and PureWindowsPath(directory) == assets_root
+            )
+
+        with patch("gen.browser.os.path.samefile", side_effect=samefile) as same_file:
+            self.assertTrue(_is_within_directory(stored_path, assets_root))
+        same_file.assert_any_call(short_assets_root, assets_root)
+
+        case_variant_path = PureWindowsPath(
+            r"C:\Users\RUNNERADMIN\AppData\Local\Temp\gen\.gen\assets\asset.bgz"
+        )
+        case_variant_root = PureWindowsPath(
+            r"c:\users\runneradmin\appdata\local\temp\gen\.gen\assets"
+        )
+        self.assertTrue(_is_within_directory(case_variant_path, case_variant_root))
+
+        outside_path = PureWindowsPath(
+            r"\\?\C:\Users\RUNNER~1\AppData\Local\Temp\gen\.gen\other\asset.bgz"
+        )
+        with patch("gen.browser.os.path.samefile", return_value=False):
+            self.assertFalse(_is_within_directory(outside_path, assets_root))
+
     async def test_contents_hide_database_names_and_reject_aliased_paths(self):
         with patch(
             "gen.browser._browser_origin", return_value="https://genhub.example"
@@ -1873,7 +1911,8 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
         ):
             session = await self._open_local_graph()
         self.addCleanup(session.close)
-        session.repository.push_error = RuntimeError("login required")
+        repository_reference = weakref.ref(session.repository)
+        session.repository.push_error_message = "login required"
 
         comm_module = type(sys)("comm")
         comm_module.create_comm = lambda *, target_name, data: FakeComm(
@@ -1925,6 +1964,7 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(comm.closed)
         self.assertFalse(session._control_tasks)
+        self.assertIsNone(repository_reference())
         self.assertFalse(
             any(message.get("id") == "pending-close" for message in comm.sent)
         )
@@ -2055,7 +2095,7 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
         ):
             session = await self._open_local_graph()
         self.addCleanup(session.close)
-        session.repository.push_error = RuntimeError("login required")
+        session.repository.push_error_message = "login required"
 
         with self.assertRaisesRegex(NotebookSessionError, "login required"):
             await session.commit(self.branch, force=True)
@@ -2100,7 +2140,7 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
         ):
             session = await self._open_local_graph()
         self.addCleanup(session.close)
-        session.repository.push_error = RuntimeError("login required")
+        session.repository.push_error_message = "login required"
 
         with self.assertRaisesRegex(NotebookSessionError, "login required"):
             await session.commit(

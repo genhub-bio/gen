@@ -13,7 +13,7 @@ import tempfile
 import unicodedata
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 from urllib.parse import unquote, urljoin, urlsplit
 
@@ -134,6 +134,14 @@ def _safe_contents_name(value: Any) -> bool:
     except NotebookSessionError:
         return False
     return True
+
+
+def _is_within_directory(path: PurePath, directory: PurePath) -> bool:
+    if path.is_relative_to(directory):
+        return True
+
+    # Windows may spell the same directory with an 8.3 alias or verbatim prefix.
+    return any(os.path.samefile(parent, directory) for parent in path.parents)
 
 
 def _asset_identity(asset: Any) -> str:
@@ -1097,7 +1105,9 @@ class NotebookSession:
                 return None
             assets_root = (Path(self.repository.gen_dir) / "assets").resolve()
             resolved = local_path.resolve(strict=True)
-            if not resolved.is_file() or not resolved.is_relative_to(assets_root):
+            if not resolved.is_file() or not _is_within_directory(
+                resolved, assets_root
+            ):
                 raise NotebookSessionError(
                     "Local asset path is outside repository storage"
                 )
