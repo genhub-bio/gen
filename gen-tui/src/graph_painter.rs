@@ -1566,6 +1566,32 @@ mod tests {
         }
 
         #[test]
+        fn test_curved_arrows_on_replicated_sources_and_sinks() {
+            let mut graph = MockDomainGraph::new();
+            let start = graph.add_node(());
+            let end = graph.add_node(());
+            for _ in 0..3 {
+                let branch = graph.add_node(());
+                graph.add_edge(start, branch, ());
+                graph.add_edge(branch, end, ());
+            }
+            let mut engine = LayoutEngine::new(graph);
+            engine
+                .set_replicate_nodes(Some(Arc::new(move |node| node == start || node == end)))
+                .expect("should replicate both ends");
+            let (_, primitives) =
+                render_engine(engine, LayoutMode::Curved, Rect::new(0, 0, 100, 20));
+            let arrows = primitives
+                .iter()
+                .filter(|primitive| matches!(primitive, OverlayPrimitive::Arrow(_)))
+                .count();
+            assert_eq!(
+                arrows, 6,
+                "each branch should have an incoming and outgoing arrow"
+            );
+        }
+
+        #[test]
         fn test_curved_edges_end_in_one_flank_arrowhead_each() {
             let (_, overlay_primitives) = render_text(
                 TestGraphs::domain_simple_chain(),

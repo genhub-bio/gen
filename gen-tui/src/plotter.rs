@@ -895,14 +895,19 @@ where
         }
     }
 
-    // A curved edge is marked on the flank of its target node. A rectilinear one is marked only
-    // where its route runs against the left-to-right flow. An edge into or out of a junction, or
-    // one that only reaches another copy of a replicated node, is not marked.
+    // Curved arrowheads follow the actual copies at the ends of each traced route.
+    // Rectilinear arrows mark travel against the flow between representative positions.
     let arrow_route = |edge: &PortedEdge<NodeIndex>| {
-        let joins_data_nodes = [edge.source, edge.target]
-            .iter()
-            .all(|node| routed_window_graph.node_positions.contains_key(node));
-        routed_window_graph.route(edge).filter(|_| joins_data_nodes)
+        if layout_mode.is_curved() {
+            routed_window_graph.routes.get(edge).map(Vec::as_slice)
+        } else {
+            routed_window_graph.route(edge)
+        }
+        .filter(|_| {
+            [edge.source, edge.target]
+                .iter()
+                .all(|node| routed_window_graph.node_positions.contains_key(node))
+        })
     };
     let obstacles = (!layout_mode.is_curved()).then(|| {
         ArrowObstacles::new(
