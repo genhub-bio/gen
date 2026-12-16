@@ -93,6 +93,28 @@ done when work after a given point is no longer desired and you wish to start at
 
 To reset the database to a given commit, run the command `gen reset commit_id`.
 
+# Squash
+
+This command collapses all commits back to the specified reference into a single
+one, similar to the git squash command.  For instance, `gen squash
+c1cd7e66273969b53c9e230792b949f6b155bcf5` squashes all the commits from the
+specified ref up to the current one.
+
+Alternatively, `gen squash 'HEAD~100' -m 'Batch VCF updates'` replaces the
+last 100 commits on the active branch with one commit and compacts the graph
+database.
+
+Squashing preserves the current graph, operation records, and asset references.
+The replaced commits cease to be checkout points on the active branch. Other
+branches and tags can keep those commits and their chunks reachable. If the
+branch was already pushed, coordinate the history rewrite before force-pushing it.
+
+For repeated batches, use `gen squash 'HEAD~100' --no-gc` to defer compaction.
+Garbage collection copies the chunks still reachable from the retained history,
+so running it less often avoids repeatedly rewriting the growing database.
+Omit `--no-gc` on a later batch or run
+`doltlite .gen/default.db 'SELECT dolt_gc();'` separately to reclaim unused space.
+
 # Operations
 
 Operations are changes that have been made to the database. Commands such as `import` and `update` create a new operation.

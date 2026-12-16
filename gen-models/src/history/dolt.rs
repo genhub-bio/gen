@@ -617,6 +617,11 @@ pub fn reset_hard(conn: &GraphConnection, target: &str) -> SqlResult<()> {
     run_history_statement(conn, "SELECT dolt_reset('--hard', ?1)", &[&target])
 }
 
+/// Moves the branch tip while retaining the current working set.
+pub fn reset_soft(conn: &GraphConnection, target: &str) -> SqlResult<()> {
+    run_history_statement(conn, "SELECT dolt_reset('--soft', ?1)", &[&target])
+}
+
 pub fn add_remote(conn: &GraphConnection, remote_name: &str, remote_url: &str) -> SqlResult<()> {
     run_history_statement(
         conn,
