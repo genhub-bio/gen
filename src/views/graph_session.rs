@@ -839,9 +839,16 @@ impl GraphPage {
 }
 
 impl GraphPage {
+    fn annotation_history_ref(&self) -> Option<&str> {
+        self.diff_file_source.as_ref().map_or_else(
+            || self.controller.history_ref(),
+            |source| source.history_ref.as_deref(),
+        )
+    }
+
     /// Read the repository's annotation files, keeping the display state of ones already known.
     pub fn sync_annotation_files(&mut self, conn: &GraphConnection) {
-        let entries = load_annotation_file_entries(conn, self.controller.history_ref());
+        let entries = load_annotation_file_entries(conn, self.annotation_history_ref());
         let mut previous = std::mem::take(&mut self.annotation_files);
         self.annotation_files = entries
             .into_iter()
@@ -873,18 +880,19 @@ impl GraphPage {
         index: usize,
         query: Option<AnnotationQuery>,
     ) -> bool {
-        let (block_group, history_ref) = match &self.diff_file_source {
-            Some(source) => (source.block_group.clone(), source.history_ref.clone()),
+        let history_ref = self.annotation_history_ref().map(str::to_owned);
+        let block_group = match &self.diff_file_source {
+            Some(source) => source.block_group.clone(),
             None => {
                 let Some(block_group_id) = self.block_group_id() else {
                     return false;
                 };
                 let Ok(block_group) =
-                    BlockGroup::get_by_id(conn, &block_group_id, self.controller.history_ref())
+                    BlockGroup::get_by_id(conn, &block_group_id, history_ref.as_deref())
                 else {
                     return false;
                 };
-                (block_group, None)
+                block_group
             }
         };
         let node_filter = self.controller.loaded_node_ids();
@@ -1274,6 +1282,7 @@ mod tests {
         block_group_edge::{BlockGroupEdge, BlockGroupEdgeData},
         collection::Collection,
         edge::Edge,
+        history::dolt::commit_all,
         node::Node,
         path::Path,
         sequence::Sequence,
@@ -1448,6 +1457,130 @@ mod tests {
         page.set_track_enabled(TrackKind::File, &id, true)
             .expect("should switch the file back on");
         assert!(shown(page));
+    }
+
+    #[test]
+    fn test_historical_sample_diff_uses_selected_annotation_reference() {
+        let context = setup_gen_on_disk();
+        let conn = context.graph().conn();
+        let (block_group_id, _) = setup_block_group(conn);
+        let directory = tempfile::tempdir().expect("should create the annotation directory");
+        let add_gff = |filename: &str, feature_name: &str, start: u32| {
+            let path = directory.path().join(filename);
+            std::fs::write(
+                &path,
+                format!(
+                    "##gff-version 3\nchr1\tgenhub\tgene\t{start}\t{}\t.\t+\t.\tID={feature_name};Name={feature_name}\n",
+                    start + 5
+                ),
+            )
+            .expect("should write the GFF file");
+            add_annotation_file(
+                &context,
+                path.to_str().expect("should encode the GFF path"),
+                Some("gff3"),
+                None,
+                Some(filename),
+                None,
+                AnnotationFileChecksumOverrides::default(),
+            )
+            .expect("should index the GFF file");
+        };
+        add_gff("historical.gff3", "historical-feature", 5);
+        let snapshot_hash = commit_all(conn, "Add historical GFF file")
+            .expect("should commit the historical GFF file")
+            .to_string();
+
+        add_gff("later.gff3", "later-feature", 15);
+        commit_all(conn, "Add later GFF file").expect("should advance the branch head");
+        Path::delete(conn, "chr1", &block_group_id);
+        commit_all(conn, "Remove current path").expect("should commit the path removal");
+
+        let database = GraphDatabase::for_connection(conn, context.workspace())
+            .expect("should open the graph database");
+        let historical_page = GraphPage::new_at_revision(
+            "chr1".to_string(),
+            database.clone(),
+            block_group_id,
+            PlotOptions::default(),
+            Some(snapshot_hash.clone()),
+        )
+        .expect("should open the historical graph");
+        let mut historical_session = GraphSession::single(historical_page);
+        historical_session
+            .render_png((60, 12), false, 1)
+            .expect("should render the graph at the selected revision");
+        let mut comparison = GraphSession::sample_diff_at_revision(
+            database,
+            "test",
+            "chr1",
+            "test",
+            "test",
+            Some(&snapshot_hash),
+        )
+        .expect("should compare samples at the historical graph revision");
+
+        let historical_file_id_for = |page: &mut GraphPage| {
+            let tracks = page
+                .track_summaries()
+                .expect("should list files at the selected revision");
+            assert!(
+                tracks.iter().any(|track| track.name == "historical.gff3"),
+                "should list the indexed GFF that exists at the selected revision"
+            );
+            assert!(
+                !tracks.iter().any(|track| track.name == "later.gff3"),
+                "should not list a file added after the selected revision"
+            );
+
+            tracks
+                .iter()
+                .find(|track| track.name == "historical.gff3")
+                .expect("should retain the historical file id")
+                .id
+                .clone()
+        };
+
+        let historical_page = historical_session
+            .active()
+            .expect("should reopen the rendered historical page");
+        let historical_file_id = historical_file_id_for(historical_page);
+        historical_page
+            .set_track_enabled(TrackKind::File, &historical_file_id, true)
+            .expect("should load the historical indexed GFF");
+        let matches = historical_page
+            .search_regions("historical-feature")
+            .expect("should search the historical indexed GFF");
+        assert!(
+            matches.iter().any(|search_match| {
+                search_match.label.contains("historical-feature")
+                    && search_match.label.contains("historical.gff3")
+            }),
+            "should find the feature from the historical indexed GFF"
+        );
+
+        let comparison_page = comparison
+            .active()
+            .expect("should open the comparison page");
+        let comparison_file_id = historical_file_id_for(comparison_page);
+        comparison_page
+            .set_track_enabled(TrackKind::File, &comparison_file_id, true)
+            .expect("should enable the historical file on the sample comparison");
+        assert!(comparison_page.load_annotation_file(
+            conn,
+            0,
+            Some(AnnotationQuery::Window(0, 40)),
+        ));
+        assert!(comparison_page.controller.overlays_mut().iter().any(
+            |overlay| matches!(&overlay.source, OverlaySource::Track(name) if name == "historical.gff3")
+        ));
+        assert!(
+            comparison_page
+                .track_summaries()
+                .expect("should list the historical comparison tracks")
+                .iter()
+                .any(|track| track.id == comparison_file_id && track.enabled)
+        );
     }
 
     #[test]
