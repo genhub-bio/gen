@@ -95,9 +95,14 @@ To reset the database to a given commit, run the command `gen reset commit_id`.
 
 # Squash
 
-Run `gen squash 'HEAD~100' -m 'Batch VCF updates'` to replace the last 100 commits on
-the active branch with one commit and compact the graph database. You can also pass
-the hash of the last commit you want to keep. Start with a clean working set.
+This command collapses all commits back to the specified reference into a single
+one, similar to the git squash command.  For instance, `gen squash
+c1cd7e66273969b53c9e230792b949f6b155bcf5` squashes all the commits from the
+specified ref up to the current one.
+
+Alternatively, `gen squash 'HEAD~100' -m 'Batch VCF updates'` replaces the
+last 100 commits on the active branch with one commit and compacts the graph
+database.
 
 Squashing preserves the current graph, operation records, and asset references.
 The replaced commits cease to be checkout points on the active branch. Other
