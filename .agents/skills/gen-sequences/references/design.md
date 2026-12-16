@@ -133,11 +133,18 @@ stop; an end coordinate does not bound it.
 ## Combinatorial libraries
 
 ```python
-repo.import_library(library_name, parts_list, sample=None, collection=None)
-repo.import_library_files(library_name, parts, library, sample=None, collection=None)
-repo.update_with_library(sample, new_sample_name, path_name, parts_list, collection=None)
-repo.update_with_library_files(sample, new_sample, path_name, library, parts, collection=None)
+repo.import_library(library_name, parts_list, sample=None, collection=None, merge_ends=False, annotate_parts=True)
+repo.import_library_files(library_name, parts, library, sample=None, collection=None, merge_ends=False)
+repo.update_with_library(sample, new_sample_name, path_name, parts_list, collection=None, *, merge_ends=False)
+repo.update_with_library_files(sample, new_sample, path_name, library, parts, collection=None, *, merge_ends=False)
 ```
+
+All four methods accept `merge_ends=True`. At each internal boundary, routes share
+the left column's common suffix and the right column's common prefix on the first
+alternative's original nodes. All combinations remain available. Fixed columns stay
+intact. If the shared ends consume a whole alternative, leave merging off.
+Read `annotation.locus.sequence` for the whole part even when it spans several nodes.
+Pass `annotate_parts=False` to `repo.import_library` to skip automatic part annotations.
 
 Library `parts_list` is a list of columns, each containing alternative named
 `gen.Sequence(name, sequence)` objects. Single-option columns are fixed flanks. Every path

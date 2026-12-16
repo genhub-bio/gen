@@ -66,7 +66,8 @@ update_with_library_files(
   new_sample,
   path_name,
   library,
-  parts
+  parts,
+  merge_ends = FALSE
 )
 
 update_with_library(
@@ -76,7 +77,8 @@ update_with_library(
   sample = NULL,
   new_sample_name,
   path_name,
-  parts_list
+  parts_list,
+  merge_ends = FALSE
 )
 
 update_with_sequence(
@@ -124,6 +126,8 @@ update_with_sequence(
   \item{parts}{Parts FASTA for \code{update_with_library_files()}.}
 
   \item{new_sample_name}{New sample name created by \code{update_with_library()}.}
+
+  \item{merge_ends}{Share common ends at internal library column boundaries.}
 
   \item{parts_list}{List of columns for \code{update_with_library()}. Each column is a named character vector or \code{XStringSet}.}
 

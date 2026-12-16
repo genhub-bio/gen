@@ -10,7 +10,9 @@ import_library_from_granges(
   parts_list,
   seq_containers = list(),
   sample = NULL,
-  collection = NULL
+  collection = NULL,
+  merge_ends = FALSE,
+  annotate_parts = TRUE
 )
 }
 \arguments{
@@ -26,6 +28,10 @@ DNAStringSet with \code{metadata(x)$genome} set) used to resolve GRanges columns
 \item{sample}{Character or \code{NULL}.}
 
 \item{collection}{Character or \code{NULL}.}
+
+\item{merge_ends}{Share common prefixes and suffixes at internal column boundaries.}
+
+\item{annotate_parts}{Annotate each full part, including shared ends on other nodes.}
 }
 \value{
 The imported \code{SequenceGraph}.

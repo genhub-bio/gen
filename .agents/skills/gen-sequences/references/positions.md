@@ -85,6 +85,7 @@ for node in graph.mandatory_nodes():
 ```
 
 Pass `[node[i]]` to `chunks()` for a cut or `[node[i:j]]` to share that span.
+For libraries, `merge_ends=True` can expose shared bases at internal column boundaries.
 A mandatory node need not cover a whole annotated part.
 
 ## Search and reading sequence

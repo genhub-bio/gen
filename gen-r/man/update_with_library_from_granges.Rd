@@ -11,7 +11,8 @@ update_with_library_from_granges(
   path_name,
   parts_list,
   seq_containers = list(),
-  collection = NULL
+  collection = NULL,
+  merge_ends = FALSE
 )
 }
 \arguments{
@@ -28,6 +29,8 @@ update_with_library_from_granges(
 \item{seq_containers}{List of sequence containers for GRanges resolution.}
 
 \item{collection}{Character or \code{NULL}.}
+
+\item{merge_ends}{Share common ends at internal column boundaries.}
 }
 \value{
 The updated \code{gen_sample}.

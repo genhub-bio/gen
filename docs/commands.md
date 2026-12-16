@@ -29,6 +29,30 @@ A later update replaces an existing value for the same sample and key. Only samp
 updated by the operation receive metadata; a fixed sample receives fields only from a
 matching header ID.
 
+# Library import
+
+Each column of the headerless layout CSV lists alternative names from the parts FASTA.
+Every path chooses one part per column.
+
+```sh
+gen import library cassette parts.fa layout.csv --sample designs --merge-ends
+```
+
+Use the same option when replacing a region in an existing sample. Sharing stays within the library.
+
+```sh
+gen update library --sample backbone --new-sample designs --region-name vector:106-539 --parts parts.fa --library layout.csv --merge-ends
+```
+
+By default, each part occupies a single block. With `--merge-ends`, the left column's
+common suffix and the right column's common prefix are each routed through the first
+alternative at that boundary. Original node IDs and all combinations are preserved.
+Fixed columns and the two outer ends stay intact. If sharing leaves an alternative
+with no middle, the import or update fails. Omit `--merge-ends` for that layout.
+
+Each part gets one annotation covering its entire sequence, including any shared
+blocks.
+
 # Sample metadata import
 
 ```sh

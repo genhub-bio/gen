@@ -205,6 +205,9 @@ gen transform --format-csv-for-gaf edits.csv > edits.fa
 
 ## Combinatorial Design
 
+For `gen import library` and `gen update library`, add `--merge-ends` to share common prefixes and suffixes
+at internal column boundaries. Each part keeps one annotation covering its entire route.
+
 Use `gen update library` when replacing a locus in a backbone with all combinations of parts.
 
 Parts FASTA:

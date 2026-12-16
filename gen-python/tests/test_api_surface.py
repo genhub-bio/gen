@@ -198,6 +198,130 @@ class SequenceTests(RepositoryTestCase):
             ["AAAACC", "AAAAGG"],
         )
 
+    def test_library_updates_merge_ends(self):
+        parts = self.root / "parts.fa"
+        layout = self.root / "layout.csv"
+        parts.write_text(">a\nATT\n>b\nCTT\n>c\nAAC\n>d\nAAG\n")
+        layout.write_text("a,c\nb,d\n")
+        columns = [
+            [gen.Sequence("a", "ATT"), gen.Sequence("b", "CTT")],
+            [gen.Sequence("c", "AAC"), gen.Sequence("d", "AAG")],
+        ]
+        plain = self.repository.update_with_library("s", "plain", "seq:2-6", columns)
+        merged = self.repository.update_with_library(
+            "s", "merged", "seq:2-6", columns, merge_ends=True
+        )
+        files = self.repository.update_with_library_files(
+            "s", "files", "seq:2-6", str(layout), str(parts), merge_ends=True
+        )
+        [locus] = self.graph.search("GTAC", sequence_kind="exact")
+        self.graph.add_annotation(locus, "site", track="sites")
+        annotated = self.repository.update_with_library(
+            "s", "annotated", "site", columns, merge_ends=True
+        )
+        expected = list(map(str, plain[0].all_sequences()))
+        plain_loci = {a.name: a.locus for a in plain[0].annotations}
+        self.assertNotEqual(plain_loci["b"][1].node, plain_loci["a"][1].node)
+        for sample in (merged, files, annotated):
+            graph = sample[0]
+            self.assertCountEqual(map(str, graph.all_sequences()), expected)
+            loci = {a.name: a.locus for a in graph.annotations}
+            self.assertEqual(loci["b"][1].node, loci["a"][1].node)
+            self.assertEqual(loci["c"][0].node, loci["d"][0].node)
+            self.assertEqual(str(loci["b"].sequence), "CTT")
+
+    def test_library_files_merge_ends(self):
+        parts = self.root / "parts.fa"
+        layout = self.root / "layout.csv"
+        parts.write_text(">a\nATT\n>b\nCTT\n>c\nAAC\n>d\nAAG\n")
+        layout.write_text("a,c\nb,d\n")
+        graph = self.repository.import_library_files(
+            "merged", str(parts), str(layout), merge_ends=True
+        )
+        loci = {a.name: a.locus for a in graph.annotations}
+        self.assertEqual(loci["b"][1].node, loci["a"][1].node)
+        self.assertEqual(loci["c"][0].node, loci["d"][0].node)
+        self.assertEqual(str(loci["b"].sequence), "CTT")
+
+    def test_library_merged_ends_preserve_all_nine_combinations(self):
+        left = ["ATT", "CTT", "GTT"]
+        right = ["AAC", "AAG", "AAT"]
+        columns = [
+            [gen.Sequence(text, text) for text in column] for column in (left, right)
+        ]
+        graph = self.repository.import_library("merge_ends", columns, merge_ends=True)
+        self.assertCountEqual(
+            map(str, graph.all_sequences()), [a + b for a in left for b in right]
+        )
+        self.assertCountEqual(
+            [str(node.sequence) for node in graph.to_dict()["nodes"] if node.length],
+            ["A", "C", "G", "TT", "AA", "C", "G", "T"],
+        )
+
+        annotations = {a.name: a.locus for a in graph.annotations}
+        self.assertCountEqual(annotations.keys(), left + right)
+        for name, locus in annotations.items():
+            self.assertEqual(str(locus.sequence), name)
+        self.assertEqual(
+            self.node_runs(annotations["CTT"]),
+            [[annotations["CTT"][0].node, 1], [annotations["ATT"][1].node, 2]],
+        )
+        self.assertEqual(
+            self.node_runs(annotations["AAG"]),
+            [[annotations["AAC"][0].node, 2], [annotations["AAG"][2].node, 1]],
+        )
+
+    def test_library_annotation_follows_both_shared_ends(self):
+        part = gen.Sequence
+        graph = self.repository.import_library(
+            "both",
+            [
+                [part("left", "G")],
+                [part("first", "ACT"), part("second", "AGGT")],
+                [part("right", "C")],
+            ],
+            merge_ends=True,
+        )
+        annotations = {a.name: a.locus for a in graph.annotations}
+        first, second = annotations["first"], annotations["second"]
+        self.assertEqual(str(second.sequence), "AGGT")
+        self.assertEqual(
+            self.node_runs(second),
+            [[first[0].node, 1], [second[1].node, 2], [first[2].node, 1]],
+        )
+
+    def test_library_can_skip_part_annotations(self):
+        part = gen.Sequence
+        columns = [[part("one", "ACT"), part("two", "GCT")], [part("fixed", "A")]]
+        for merge_ends in (False, True):
+            with self.subTest(merge_ends=merge_ends):
+                graph = self.repository.import_library(
+                    f"unannotated-{merge_ends}",
+                    columns,
+                    merge_ends=merge_ends,
+                    annotate_parts=False,
+                )
+                self.assertEqual(graph.annotations, [])
+                self.assertCountEqual(map(str, graph.all_sequences()), ["ACTA", "GCTA"])
+
+    def test_library_merged_ends_keep_reused_fixed_parts_intact(self):
+        shared = gen.Sequence("shared", "ACT")
+        columns = [[shared], [shared, gen.Sequence("other", "AGT")], [shared]]
+        graph = self.repository.import_library("reused", columns, merge_ends=True)
+        self.assertCountEqual(
+            map(str, graph.all_sequences()), ["ACTACTACT", "ACTAGTACT"]
+        )
+
+    def test_library_merged_ends_reject_empty_middles_before_import(self):
+        columns = [
+            [gen.Sequence("short", "TT"), gen.Sequence("long", "ATT")],
+            [gen.Sequence("fixed", "G")],
+        ]
+        with self.assertRaisesRegex(ValueError, "column 1"):
+            self.repository.import_library("lib", columns, merge_ends=True)
+        graph = self.repository.import_library("lib", columns)
+        self.assertCountEqual(map(str, graph.all_sequences()), ["TTG", "ATTG"])
+
     def test_unnamed_sequences_cannot_be_library_parts(self):
         [sequence] = list(self.graph.all_sequences())
         with self.assertRaises(ValueError):

@@ -1235,6 +1235,9 @@ class Repository:
         parts_list: typing.Sequence[typing.Sequence[Sequence]],
         sample: typing.Optional[builtins.str] = None,
         collection: typing.Optional[builtins.str] = None,
+        *,
+        merge_ends: builtins.bool = False,
+        annotate_parts: builtins.bool = True,
     ) -> SequenceGraph:
         r"""
         Build a combinatorial library as one sequence graph.
@@ -1253,6 +1256,14 @@ class Repository:
             Sample to add the library to. Defaults to the default sample, ``"reference"``.
         collection : str, optional
             Collection to add it to. Defaults to the repository's default collection.
+        merge_ends : bool, optional
+            At each column boundary, store the left alternatives' common suffix and the
+            right alternatives' common prefix once each. Fixed columns stay intact.
+            Edges use offsets on the first alternative's original node, preserving node IDs.
+            Raises ValueError if a part would have no middle. Defaults to False.
+        annotate_parts : bool, optional
+            Create one named annotation per part, including any shared ends on other
+            nodes. Set to False to skip part annotations regardless of merge_ends. Defaults to True.
 
         Returns
         -------
@@ -1274,6 +1285,8 @@ class Repository:
         library: builtins.str,
         sample: typing.Optional[builtins.str] = None,
         collection: typing.Optional[builtins.str] = None,
+        *,
+        merge_ends: builtins.bool = False,
     ) -> SequenceGraph:
         r"""
         Build a combinatorial library from a parts FASTA file and a layout CSV file.
@@ -1294,6 +1307,9 @@ class Repository:
             Sample to add the library to. Defaults to the default sample, ``"reference"``.
         collection : str, optional
             Collection to add it to. Defaults to the repository's default collection.
+        merge_ends : bool, optional
+            Share common ends at internal column boundaries as in `import_library`.
+            Defaults to False.
 
         Returns
         -------
@@ -1801,6 +1817,8 @@ class Repository:
         path_name: builtins.str,
         parts_list: typing.Sequence[typing.Sequence[Sequence]],
         collection: typing.Optional[builtins.str] = None,
+        *,
+        merge_ends: builtins.bool = False,
     ) -> Sample:
         r"""
         Replace a region of a sample with a combinatorial library, as a new sample.
@@ -1818,6 +1836,8 @@ class Repository:
             `import_library`.
         collection : str, optional
             Collection of the samples. Defaults to the repository's default collection.
+        merge_ends : bool, optional
+            Share common ends at internal column boundaries. Defaults to False.
 
         Returns
         -------
@@ -1832,6 +1852,8 @@ class Repository:
         library: builtins.str,
         parts: builtins.str,
         collection: typing.Optional[builtins.str] = None,
+        *,
+        merge_ends: builtins.bool = False,
     ) -> Sample:
         r"""
         Replace a region of a sample with a combinatorial library read from files, as a new sample.
@@ -1854,6 +1876,8 @@ class Repository:
             Path of a FASTA file of named parts.
         collection : str, optional
             Collection of the samples. Defaults to the repository's default collection.
+        merge_ends : bool, optional
+            Share common ends at internal column boundaries. Defaults to False.
 
         Returns
         -------

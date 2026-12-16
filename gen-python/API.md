@@ -70,10 +70,14 @@ Common import methods are:
 - `repo.import_gfa(filename, sample=None, collection=None)` imports a graph while preserving its
   nodes and edges. `repo.import_genbank(filename, sample=None, collection=None)` imports sequence
   and features.
-- `repo.import_library(library_name, parts_list, sample=None, collection=None)` builds a
+- `repo.import_library(library_name, parts_list, sample=None, collection=None, *, merge_ends=False, annotate_parts=True)` builds a
   combinatorial graph. `parts_list` is a list of columns, each a list of named `gen.Sequence`
   alternatives. `repo.import_library_files(...)` reads the same design from a parts FASTA and a
-  headerless CSV.
+  headerless CSV. Both methods accept `merge_ends=True` to route shared suffixes and prefixes
+  at internal column boundaries through the first alternative's original node. Fixed columns
+  and all combinations are preserved. If sharing consumes a whole alternative, the import
+  raises `ValueError`. Each part annotation covers its complete route across nodes.
+  Use `import_library(..., annotate_parts=False)` to skip automatic annotations.
 
 Update methods create or update samples from files: `update_with_fasta`, `update_with_gfa`,
 `update_with_gaf`, `update_with_vcf`, `update_with_genbank`, `update_with_library`, and
@@ -82,6 +86,10 @@ region, collection, and format-specific options; they return the resulting `Samp
 list of samples). VCF updates can create one sample per VCF sample column, select a single sample,
 or edit the reference in place. Use `add_reference_alias()` when file contig names differ from the
 reference graph name.
+
+Both `update_with_library` and `update_with_library_files` accept the keyword `merge_ends=True`
+to share internal column ends as on import. Sharing is off by default and leaves the flanking
+sequence unchanged.
 
 `Sample` can be indexed and iterated like a list of graphs: use `len(sample)`, `sample[index]`,
 iterate over it, or read `sample.sequence_graphs`. Each access fetches current membership from the
