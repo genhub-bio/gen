@@ -419,13 +419,88 @@ mod diff_views {
 }
 
 mod operation_history {
-    use gen_models::{assets::OperationLog, operations::calculate_file_checksum};
+    use gen_models::{
+        assets::OperationLog,
+        history::dolt::{commit_exists, hash_of},
+        operations::calculate_file_checksum,
+    };
 
     use super::{
         DoltHistoryStore, HistoryStore, PathBuf, assert_success, asset_refs,
         commit_hash_for_summary, fs, get_connection, operations_stdout, run_gen, tempdir,
         trailing_commit_hash,
     };
+
+    #[test]
+    fn test_squash_preserves_graph_and_operation_records() {
+        assert_squash_preserves_graph_and_operation_records(false);
+    }
+
+    #[test]
+    fn test_squash_can_defer_garbage_collection() {
+        assert_squash_preserves_graph_and_operation_records(true);
+    }
+
+    fn assert_squash_preserves_graph_and_operation_records(no_gc: bool) {
+        let repo = tempdir().expect("should create temp repo directory");
+        let fasta = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/simple.fa");
+        assert_success(&run_gen(repo.path(), &["init"]), "gen init should succeed");
+        for sample in ["reference", "first", "second"] {
+            let sample_flag = if sample == "reference" {
+                "--reference"
+            } else {
+                "--sample"
+            };
+            assert_success(
+                &run_gen(
+                    repo.path(),
+                    &[
+                        "import",
+                        "fasta",
+                        fasta.to_str().expect("should encode fixture path"),
+                        sample_flag,
+                        sample,
+                    ],
+                ),
+                "gen import should succeed",
+            );
+        }
+        let graph_path = repo.path().join(".gen/default.db");
+        let conn = get_connection(&graph_path).expect("should open graph");
+        let original_head = hash_of(&conn, "HEAD").expect("should resolve the original tip");
+        let base = hash_of(&conn, "HEAD~2").expect("should resolve the squash base");
+        let graph_hash: String = conn
+            .query_row("SELECT dolt_hashof_db()", [], |row| row.get(0))
+            .expect("should hash original graph");
+        drop(conn);
+
+        let mut args = vec!["squash", "HEAD~2", "-m", "Batch samples"];
+        if no_gc {
+            args.push("--no-gc");
+        }
+        assert_success(&run_gen(repo.path(), &args), "gen squash should succeed");
+        let conn = get_connection(graph_path).expect("should reopen graph");
+        let (squashed_graph_hash, message, operation_count): (String, String, usize) = conn
+            .query_row(
+                "SELECT dolt_hashof_db(), (SELECT message FROM dolt_log LIMIT 1), \
+                 (SELECT count(*) FROM gen_operation_log)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("should read squashed state");
+        assert_eq!(squashed_graph_hash, graph_hash);
+        assert_eq!(message, "Batch samples");
+        assert_eq!(operation_count, 3);
+        assert_eq!(
+            hash_of(&conn, "HEAD~1").expect("should resolve parent"),
+            base,
+        );
+        assert_eq!(
+            commit_exists(&conn, &original_head).expect("should check old commit existence"),
+            no_gc,
+            "the old commit should persist on disk until garbage collection",
+        );
+    }
 
     #[test]
     fn test_import_fasta_creates_visible_history_entry() {
@@ -3975,4 +4050,180 @@ fn test_vcf_update_requires_inferable_sample_path() {
         ),
         "ambiguous graph update without path inference should succeed",
     );
+}
+
+#[test]
+fn test_vcf_sample_uses_imported_reference() {
+    let repo_dir = tempdir().expect("should create temp repo directory");
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+    assert_success(
+        &run_gen(repo_dir.path(), &["init"]),
+        "should initialize repo",
+    );
+    assert_success(
+        &run_gen(
+            repo_dir.path(),
+            &[
+                "import",
+                "fasta",
+                "--reference",
+                "reference",
+                fixtures
+                    .join("simple.fa")
+                    .to_str()
+                    .expect("should encode FASTA path"),
+            ],
+        ),
+        "should import reference",
+    );
+    assert_success(
+        &run_gen(
+            repo_dir.path(),
+            &[
+                "update",
+                "vcf",
+                "--sample",
+                "foo",
+                fixtures
+                    .join("simple.vcf")
+                    .to_str()
+                    .expect("should encode VCF path"),
+            ],
+        ),
+        "should update selected VCF sample using imported reference",
+    );
+    let connection = get_connection(repo_dir.path().join(".gen/default.db"))
+        .expect("should open graph database");
+    let workspace = Workspace::new(repo_dir.path());
+    assert_eq!(
+        Sample::get_parent_names(&connection, "foo", None),
+        vec!["reference"]
+    );
+    for (sample, expected) in [
+        ("reference", "ATCGATCGATCGATCGATCGGGAACACACAGAGA"),
+        ("foo", "ATCATCGATCGATCGATCGGGAACACACAGAGA"),
+    ] {
+        let block_groups = Sample::get_block_groups(&connection, "default", sample, None);
+        assert_eq!(block_groups.len(), 1);
+        assert_eq!(block_groups[0].name, "m123");
+        assert_eq!(
+            BlockGroup::get_all_sequences(&connection, &workspace, &block_groups[0].id, false)
+                .expect("should read sample sequence"),
+            HashSet::from([expected.to_string()]),
+        );
+    }
+    assert!(Sample::get_by_name(&connection, "unknown").is_err());
+    assert!(Sample::get_by_name(&connection, "G1").is_err());
+}
+
+#[test]
+fn test_vcf_sample_requires_unambiguous_reference() {
+    let repo_dir = tempdir().expect("should create temp repo directory");
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+    let fasta = fixtures.join("simple.fa");
+    let vcf = fixtures.join("simple.vcf");
+    let fasta = fasta.to_str().expect("should encode FASTA path");
+    let vcf = vcf.to_str().expect("should encode VCF path");
+    assert_success(
+        &run_gen(repo_dir.path(), &["init"]),
+        "should initialize repo",
+    );
+    // An ordinary sample must not be silently treated as a reference.
+    assert_success(
+        &run_gen(
+            repo_dir.path(),
+            &["import", "fasta", "--sample", "ordinary", fasta],
+        ),
+        "should import ordinary sample",
+    );
+    let update = ["update", "vcf", "--sample", "foo", vcf];
+    let output = run_gen(repo_dir.path(), &update);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("found 0 reference samples"));
+    for reference in ["first", "second"] {
+        assert_success(
+            &run_gen(
+                repo_dir.path(),
+                &["import", "fasta", "--reference", reference, fasta],
+            ),
+            "should import reference",
+        );
+    }
+    let output = run_gen(repo_dir.path(), &update);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("found 2 reference samples"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--parent-samples"));
+    let connection = get_connection(repo_dir.path().join(".gen/default.db"))
+        .expect("should open graph database");
+    assert!(Sample::get_by_name(&connection, "foo").is_err());
+    drop(connection);
+    assert_success(
+        &run_gen(
+            repo_dir.path(),
+            &[
+                "update",
+                "vcf",
+                "--sample",
+                "foo",
+                "--parent-samples",
+                "second",
+                vcf,
+            ],
+        ),
+        "should accept explicit parent with multiple references",
+    );
+    let connection = get_connection(repo_dir.path().join(".gen/default.db"))
+        .expect("should open graph database");
+    assert_eq!(
+        Sample::get_parent_names(&connection, "foo", None),
+        vec!["second"]
+    );
+}
+
+#[test]
+fn test_vcf_sample_missing_from_header_reports_error() {
+    let repo_dir = tempdir().expect("should create temp repo directory");
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+    assert_success(
+        &run_gen(repo_dir.path(), &["init"]),
+        "should initialize repo",
+    );
+    assert_success(
+        &run_gen(
+            repo_dir.path(),
+            &[
+                "import",
+                "fasta",
+                "--reference",
+                "reference",
+                fixtures
+                    .join("simple.fa")
+                    .to_str()
+                    .expect("should encode FASTA path"),
+            ],
+        ),
+        "should import reference",
+    );
+    let output = run_gen(
+        repo_dir.path(),
+        &[
+            "update",
+            "vcf",
+            "--sample",
+            "absent",
+            fixtures
+                .join("simple.vcf")
+                .to_str()
+                .expect("should encode VCF path"),
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("Sample 'absent' is not present in the VCF header")
+    );
+    let connection = get_connection(repo_dir.path().join(".gen/default.db"))
+        .expect("should open graph database");
+    assert!(Sample::get_by_name(&connection, "absent").is_err());
+    assert!(Sample::get_by_name(&connection, "foo").is_err());
 }
