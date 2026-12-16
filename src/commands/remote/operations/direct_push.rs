@@ -223,9 +223,12 @@ pub(super) fn run_push_graph_transfer(
     } = request;
     let mut last_error = None;
     let mut expected_session_identity: Option<PushCapabilityRenewal> = None;
-    for attempt in 0..2 {
+    for attempt in 0..DIRECT_GRAPH_TRANSFER_ATTEMPTS {
         if attempt > 0 {
-            progress.println("Retrying direct object-storage graph transfer (attempt 2/2)...");
+            progress.println(&format!(
+                "Retrying direct object-storage graph transfer (attempt {}/{DIRECT_GRAPH_TRANSFER_ATTEMPTS})...",
+                attempt + 1,
+            ));
         }
         let authorization_result = {
             let _heartbeat = progress.heartbeat("requesting GenHub direct-push capability");
@@ -302,7 +305,7 @@ pub(super) fn run_push_graph_transfer(
                 restore_canonical_url(graph, remote);
                 return Ok(renewal);
             }
-            Err(error) if attempt == 0 && error.is_authorization_error() => {
+            Err(error) if should_retry_direct_graph_transfer(&error, attempt) => {
                 restore_canonical_url(graph, remote);
                 last_error = Some(error);
             }
@@ -350,6 +353,50 @@ pub(super) fn run_push_graph_transfer(
     }
     restore_canonical_url(graph, remote);
     Err(Box::new(
-        last_error.expect("should retain authorization error"),
+        last_error.expect("should retain a retryable graph transfer error"),
     ))
+}
+
+const DIRECT_GRAPH_TRANSFER_ATTEMPTS: usize = 2;
+
+fn should_retry_direct_graph_transfer(error: &PushGraphTransferError, attempt: usize) -> bool {
+    attempt == 0
+        && (error.is_authorization_error()
+            || error.is_retryable_staged_block_put_transport_failure())
+}
+
+#[cfg(test)]
+mod tests {
+    use reqwest::StatusCode;
+    use rusqlite::blockcachevfs::{StorageFailure, StorageFailureCause, StorageFailurePhase};
+
+    use super::should_retry_direct_graph_transfer;
+    use crate::commands::remote::{
+        client::RemoteClientError,
+        operations::push_session::{DOLT_PUSH_PHASE, PushGraphTransferError},
+    };
+
+    #[test]
+    fn test_authorization_retry_remains_bounded_to_the_first_attempt() {
+        let authorization_error = PushGraphTransferError::Client(RemoteClientError::Http {
+            status: StatusCode::FORBIDDEN,
+            message: "capability expired".to_string(),
+        });
+
+        assert!(should_retry_direct_graph_transfer(&authorization_error, 0));
+        assert!(!should_retry_direct_graph_transfer(&authorization_error, 1));
+
+        let storage_error = PushGraphTransferError::Storage {
+            primary: Box::new(PushGraphTransferError::database(
+                DOLT_PUSH_PHASE,
+                rusqlite::Error::InvalidQuery,
+            )),
+            failure: StorageFailure {
+                phase: StorageFailurePhase::StageBlockPut,
+                cause: StorageFailureCause::SqliteCode(rusqlite::ffi::SQLITE_ERROR),
+            },
+        };
+        assert!(should_retry_direct_graph_transfer(&storage_error, 0));
+        assert!(!should_retry_direct_graph_transfer(&storage_error, 1));
+    }
 }
