@@ -41,6 +41,17 @@ _CONTENTS_DATABASE_NAMES = {"default.db", "gen.db"}
 _CONTENTS_OUTSIDE_ROOT_COMPONENTS = (".gen", "outside_root")
 
 
+def _clear_browser_asset_source(repository: Any | None) -> None:
+    if repository is None:
+        return
+    try:
+        clear_asset_source = getattr(repository, "clear_browser_asset_source", None)
+        if callable(clear_asset_source):
+            clear_asset_source()
+    except Exception:
+        pass
+
+
 def _parse_contents_timestamp(value: Any) -> datetime | None:
     if not isinstance(value, str):
         return None
@@ -488,19 +499,16 @@ class NotebookSession:
                 stream.close_local()
         else:
             for stream in tuple(self._active_streams):
-                loop.create_task(stream.close())
+                if stream._local_stream is not None:
+                    stream.close_local()
+                else:
+                    loop.create_task(stream.close())
         self._file_catalog.clear()
         self._file_refs_hash = None
         self._manifest_loaded_hash = None
         self._published_file_metadata.clear()
-        clear_asset_source = getattr(
-            self.repository, "clear_browser_asset_source", None
-        )
-        if callable(clear_asset_source):
-            try:
-                clear_asset_source()
-            except Exception:
-                pass
+        _clear_browser_asset_source(self.repository)
+        self.repository = None
         self._asset_source_ref = None
         for session_comm in (comm, control_comm):
             if session_comm is None:
@@ -1385,6 +1393,8 @@ class NotebookSession:
         if notebook_path is not None:
             notebook_path = _validate_notebook_path(notebook_path)
         temporary_directory = tempfile.TemporaryDirectory(prefix="gen-notebook-")
+        repository = None
+        session = None
         try:
             from . import Repository
 
@@ -1414,10 +1424,16 @@ class NotebookSession:
                 temporary_directory,
                 notebook_path,
             )
+            repository = None
             session._record_published_ref(base_commit, source_branch)
             return session
         except Exception as error:
-            temporary_directory.cleanup()
+            if session is not None:
+                session.close()
+            else:
+                _clear_browser_asset_source(repository)
+                repository = None
+                temporary_directory.cleanup()
             if isinstance(error, NotebookSessionError):
                 raise
             raise NotebookSessionError(

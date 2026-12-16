@@ -5,7 +5,7 @@ use std::{
 };
 
 use flate2::read::MultiGzDecoder;
-use gen_core::{BranchName, CommitRef, DoltHashId};
+use gen_core::{BranchName, CommitRef, DoltHashId, config::Workspace};
 use gen_models::{
     assets::{AssetRef, Assets, OperationLog},
     db::{DbContext, graph_write_transaction_behavior},
@@ -369,23 +369,20 @@ impl PyTransaction {
 #[derive(Clone)]
 pub struct PyAsset {
     asset: AssetRef,
-    context: Option<DbContext>,
+    workspace: Workspace,
 }
 
 impl PyAsset {
     fn new(asset: AssetRef, context: &DbContext) -> Self {
         Self {
             asset,
-            context: Some(context.clone()),
+            workspace: context.workspace().clone(),
         }
     }
 
     fn stored_path(&self) -> PyResult<PathBuf> {
-        let context = self.context.as_ref().ok_or_else(|| {
-            PyRuntimeError::new_err("asset has no repository to locate its file in")
-        })?;
         self.asset
-            .versioned_store_path(context.workspace())
+            .versioned_store_path(&self.workspace)
             .map_err(|error| match error {
                 FileAdditionError::FileNotFound(path) => PyFileNotFoundError::new_err(format!(
                     "the stored copy of this asset is not on disk ({path}); fetch or pull to download it"

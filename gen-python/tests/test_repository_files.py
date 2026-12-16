@@ -65,6 +65,21 @@ class RepositoryFileTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             self.repository.add_file("notebooks/missing.ipynb", allow_no_changes=True)
 
+    def test_asset_does_not_keep_repository_database_open(self):
+        notebook = self.root / "notebooks/review.ipynb"
+        notebook.parent.mkdir(parents=True)
+        notebook.write_text("{}")
+
+        asset = self.repository.add_file(notebook)
+        archived_path = Path(asset.path)
+        self.assertTrue(archived_path.is_file())
+
+        self.repository = None
+        self.directory.cleanup()
+
+        self.assertEqual(asset.name, "review.ipynb")
+        self.assertIsNotNone(asset.id)
+
 
 if __name__ == "__main__":
     unittest.main()

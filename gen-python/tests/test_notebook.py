@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import weakref
 import zlib
 from contextlib import nullcontext
 from datetime import datetime, timezone
@@ -610,6 +611,9 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
     def _release_source_repository(self):
         self.source_repository = None
 
+    def _remember_repository(self, repository):
+        self.opened_repositories.append(weakref.ref(repository))
+
     def _add_workspace_asset(self, session, relative_path, contents):
         path = Path(session._temporary_directory.name) / relative_path
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -619,7 +623,10 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
         return path
 
     def _repository_for_snapshot(self, snapshot_hash):
-        for repository in reversed(self.opened_repositories):
+        for repository_reference in reversed(self.opened_repositories):
+            repository = repository_reference()
+            if repository is None:
+                continue
             try:
                 if str(repository.current_branch.head) == snapshot_hash:
                     return repository
@@ -672,7 +679,11 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
                     "&X-Amz-Security-Token=fixture-session-token"
                     f"&X-Amz-Signature={signature}"
                 )
-            self._asset_urls[url] = (repository, asset, path)
+            try:
+                asset_path = Path(asset.path)
+            except (AttributeError, FileNotFoundError, OSError):
+                asset_path = None
+            self._asset_urls[url] = (asset_path, path)
             files.append(
                 {
                     "name": asset.name or path.rsplit("/", 1)[-1],
@@ -687,16 +698,18 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
 
     async def _fetch_asset_response(self, url):
         entry = self._asset_urls[url]
-        _repository, asset, path = entry
+        asset_path, path = entry
         self.asset_body_requests.append(path)
         statuses = self.asset_status_overrides.get(path, [])
         status = statuses.pop(0) if statuses else 200
         if path in self.remote_asset_contents:
             contents = self.remote_asset_contents[path]
+        elif asset_path is None:
+            contents = b""
         else:
             try:
-                contents = Path(asset.path).read_bytes()
-            except (AttributeError, FileNotFoundError, OSError):
+                contents = asset_path.read_bytes()
+            except OSError:
                 contents = b""
         reader = FakeReadableReader(contents)
         self._asset_response_readers.append(reader)
@@ -729,7 +742,7 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
             repository.checkout(branch, materialize_assets=False)
         repository.set_branch_remote("origin")
         recording_repository = RecordingRepository(repository)
-        self.opened_repositories.append(recording_repository)
+        self._remember_repository(recording_repository)
         return recording_repository
 
     async def _open_local_graph(self, **kwargs):
@@ -758,6 +771,38 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.base_commit, self.base_commit)
         self.assertEqual(session.repository_url, REPOSITORY_URL)
         self.assertEqual(session.repository.calls, [])
+
+    async def test_close_releases_repository_with_a_retained_file_wrapper(self):
+        with patch(
+            "gen.browser._browser_origin", return_value="https://genhub.example"
+        ):
+            session = await self._open_local_graph()
+        self.addCleanup(session.close)
+        workspace = Path(session._temporary_directory.name)
+        relative_path = "notes/retained.md"
+        self._add_workspace_asset(session, relative_path, b"session-bound asset")
+        file = session.files[relative_path]
+
+        session.close()
+
+        self.assertFalse(workspace.exists())
+        with self.assertRaisesRegex(BrowserFileError, "session is closed"):
+            await file.read(1)
+
+    async def test_open_failure_releases_repository_before_workspace_cleanup(self):
+        with (
+            patch("gen.browser._browser_origin", return_value="https://genhub.example"),
+            patch.object(
+                gen.NotebookSession,
+                "_record_published_ref",
+                side_effect=RuntimeError("failed to pin initial graph"),
+            ),
+            self.assertRaisesRegex(NotebookSessionError, "failed to pin initial graph"),
+        ):
+            await self._open_local_graph()
+
+        workspace = Path(self.remote_open_calls[0][1])
+        self.assertFalse(workspace.exists())
 
     async def test_published_asset_source_is_pinned_and_cleared_with_session(self):
         repository = FakeRemoteRepository()
@@ -816,7 +861,7 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
         ):
             session = await gen.NotebookSession.open(REPOSITORY_URL)
         self.addCleanup(session.close)
-        self.opened_repositories.append(repository)
+        self._remember_repository(repository)
 
         initial_model = await session._contents_model(
             "reads/reference.fa", content=False
@@ -986,7 +1031,7 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
         ):
             session = await gen.NotebookSession.open(REPOSITORY_URL)
         self.addCleanup(session.close)
-        self.opened_repositories.append(repository)
+        self._remember_repository(repository)
         old_file_map = list(session.files)
         self.assertEqual(old_file_map, [])
 
@@ -1196,7 +1241,7 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
         ):
             session = await gen.NotebookSession.open(repository_url)
         self.addCleanup(session.close)
-        self.opened_repositories.append(repository)
+        self._remember_repository(repository)
 
         file = session.files[path]
         signed_url = await file.url()
@@ -1653,9 +1698,14 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             marker_path.read_bytes(), b"untracked work stays in this workspace"
         )
-        self.assertEqual(
-            [call[1] for call in repository.calls if call[0] == "add_file"],
-            [str(Path(session._temporary_directory.name) / notebook_path)],
+        added_file_paths = [
+            Path(call[1]) for call in repository.calls if call[0] == "add_file"
+        ]
+        expected_notebook_path = Path(session._temporary_directory.name) / notebook_path
+        self.assertEqual(len(added_file_paths), 1)
+        self.assertTrue(
+            added_file_paths[0].samefile(expected_notebook_path),
+            "the session should add the active notebook from its workspace",
         )
         self.assertEqual(other_repository.current_branch.name, self.branch)
         self.assertEqual(repository.calls[-1], ("push", None, "header-edits", False))
