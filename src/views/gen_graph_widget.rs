@@ -1245,33 +1245,9 @@ pub fn update_node_annotations<S: GraphSource<ProjectedGraph>>(
     layer.replace(annotation_flags_by_node(engine, overlays));
 }
 
-/// Order a locus's slices left to right along their stored sequence, which is the order the
-/// caps are assigned in: the first slice carries the left cap and the last the right cap. A
-/// feature's segments arrive in whatever order its source listed them (a CDS in GFF line order,
-/// a split mRNA in path order), so position is the only order every feature shares. Slices of
-/// different stored nodes have no common coordinates and stay grouped in the order their
-/// node first appeared.
-fn order_slices_by_position(slices: &[GraphNodeSlice]) -> Vec<GraphNodeSlice> {
-    let mut first_appearance: Vec<HashId> = Vec::new();
-    for slice in slices {
-        if !first_appearance.contains(&slice.block.node_id) {
-            first_appearance.push(slice.block.node_id);
-        }
-    }
-    let mut ordered = slices.to_vec();
-    ordered.sort_by_key(|slice| {
-        let group = first_appearance
-            .iter()
-            .position(|node_id| *node_id == slice.block.node_id);
-        (group, slice.block.sequence_start + slice.start as i64)
-    });
-    ordered
-}
-
 /// Join consecutive slices of a locus that continue each other on the same node, such as the
-/// parts of a GenBank `join(541..546,547..564)` location, so they are drawn as one bar. Slices
-/// must already be in position order; see [`order_slices_by_position`]. Parts that don't meet
-/// stay separate.
+/// parts of a GenBank `join(541..546,547..564)` location, so they are drawn as one bar. Parts that
+/// don't meet stay separate.
 fn join_touching_slices(slices: &[GraphNodeSlice]) -> Vec<GraphNodeSlice> {
     let mut joined: Vec<GraphNodeSlice> = Vec::with_capacity(slices.len());
     for slice in slices {
@@ -1288,11 +1264,8 @@ fn join_touching_slices(slices: &[GraphNodeSlice]) -> Vec<GraphNodeSlice> {
     joined
 }
 
-/// Every span overlay's flags, unpacked, on the loaded nodes it covers. Every piece of a span
-/// (its segments in position order, with touching ones joined by [`join_touching_slices`])
-/// becomes a flag on its own node; the caps are drawn on the first and last piece that is
-/// loaded, which is what `continues_left`/`continues_right` record. When only part of a feature
-/// is loaded those are the edges of the loaded neighborhood, not the feature's true ends.
+/// Build a flag for each loaded piece of an annotation in display order.
+/// The first and last visible pieces carry the caps, even for partially loaded features.
 fn annotation_flags_by_node<S: GraphSource<ProjectedGraph>>(
     engine: &LayoutEngine<ProjectedGraph, S>,
     overlays: &[GraphOverlay],
@@ -1304,14 +1277,19 @@ fn annotation_flags_by_node<S: GraphSource<ProjectedGraph>>(
         let Some(span) = overlay.span().filter(|span| !span.name.is_empty()) else {
             continue;
         };
-        let Some(locus) = graph_locus_from_annotation_span(span, &loaded) else {
+        let Some(mut locus) = graph_locus_from_annotation_span(span, &loaded) else {
             continue;
         };
         let color = match overlay.style.color {
             Color::Reset => theme[0x06],
             other => other,
         };
-        let slices = join_touching_slices(&order_slices_by_position(&locus.slices));
+        // Reverse-strand traversal runs from the right cap to the left cap.
+        let slices = &mut locus.slices;
+        if slices.iter().all(|slice| slice.strand == Strand::Reverse) {
+            slices.reverse();
+        }
+        let slices = join_touching_slices(slices);
         let last = slices.len().saturating_sub(1);
         let widest = slices
             .iter()
@@ -4406,9 +4384,9 @@ mod tests {
                 span_overlay(
                     "reverse",
                     vec![
-                        (first, 10, 16, Strand::Reverse),
-                        (lower, 0, 12, Strand::Reverse),
                         (merge, 0, 6, Strand::Reverse),
+                        (lower, 0, 12, Strand::Reverse),
+                        (first, 10, 16, Strand::Reverse),
                     ],
                 ),
                 span_overlay("nested", vec![(upper, 3, 18, Strand::Reverse)]),
@@ -4612,11 +4590,53 @@ mod tests {
         );
     }
 
-    /// Segments arrive in source order (a CDS in GFF line order), but caps follow position: the
-    /// leftmost loaded piece holds the left cap and the rightmost the right cap, whatever the
-    /// order or strand, and a feature with only some segments loaded caps its loaded edges.
     #[test]
-    fn test_caps_follow_position_not_segment_order() {
+    fn test_caps_stay_on_shared_ends() {
+        let prefix = GraphNode {
+            node_id: HashId::convert_str("shared"),
+            sequence_start: 0,
+            sequence_end: 7,
+        };
+        let middle = GraphNode {
+            node_id: HashId::convert_str("middle"),
+            sequence_start: 7,
+            sequence_end: 20,
+        };
+        let suffix = GraphNode {
+            sequence_start: 22,
+            sequence_end: 28,
+            ..prefix
+        };
+        let mut graph = GenGraph::new();
+        graph.add_edge(prefix, middle, Vec::new());
+        graph.add_edge(middle, suffix, Vec::new());
+        let layer = NodeAnnotationLayer::new();
+        let (engine, _, _) =
+            create_annotated_gen_graph_engine(graph, RepeatingSequenceSource, layer.clone());
+        for strand in [Strand::Forward, Strand::Reverse] {
+            let mut parts = vec![
+                (prefix, 0, 7, strand),
+                (middle, 0, 13, strand),
+                (suffix, 0, 6, strand),
+            ];
+            if strand == Strand::Reverse {
+                parts.reverse();
+            }
+            update_node_annotations(&layer, &engine, &[span_overlay("shared", parts)]);
+            let annotations = layer.lock();
+            for (index, block) in [prefix, middle, suffix].iter().enumerate() {
+                let flag = &annotations.get(block).expect("should have a flag").flags[0];
+                assert_eq!(
+                    (flag.continues_left, flag.continues_right),
+                    (index != 0, index != 2),
+                    "unexpected cap placement on {block:?} for {strand:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_caps_follow_strand_traversal_order() {
         let start = GraphNode {
             node_id: PATH_START_NODE_ID,
             sequence_start: 0,
@@ -4682,8 +4702,8 @@ mod tests {
     }
 
     /// A GenBank `join(...)` whose parts meet end to end is drawn as one bar in one lane, and a
-    /// feature wrapping the origin is drawn as two pieces at the node's ends, each capped on its
-    /// outer side, with one name between them.
+    /// feature wrapping the origin is drawn as two pieces at the node's ends, with caps at the
+    /// feature boundaries and one name between them.
     #[test]
     fn test_node_annotations_join_touching_parts_and_wrap_the_origin() {
         let start = GraphNode {
@@ -4753,9 +4773,9 @@ mod tests {
 
         let ori = named("ori");
         assert_eq!(ori.len(), 2, "the halves of ori should stay two bars");
-        assert_eq!((ori[0].bar_start, ori[0].bar_end), (0, 10));
+        assert_eq!((ori[0].bar_start, ori[0].bar_end), (90, 100));
         assert!(!ori[0].continues_left && ori[0].continues_right);
-        assert_eq!((ori[1].bar_start, ori[1].bar_end), (90, 100));
+        assert_eq!((ori[1].bar_start, ori[1].bar_end), (0, 10));
         assert!(ori[1].continues_left && !ori[1].continues_right);
         assert_eq!(
             ori.iter().filter(|flag| flag.show_label).count(),
