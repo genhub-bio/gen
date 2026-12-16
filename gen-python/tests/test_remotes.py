@@ -642,8 +642,9 @@ class RemoteTests(unittest.TestCase):
         upstream_path = self.root / "upstream"
         upstream = gen.Repository(str(upstream_path))
         self.import_sequence(upstream, "base")
-        graph_url = (upstream_path / ".gen" / "default.db").as_uri()
+        graph_database_path = upstream_path / ".gen" / "default.db"
         known_assets = archived_asset_bytes_by_id(upstream)
+        del upstream
         server_origin = {}
         bucket = f"gen-python-{uuid.uuid4().hex}"
         graph_prefix = f"repositories/{uuid.uuid4().hex}/.gen/graph_db/"
@@ -703,7 +704,10 @@ class RemoteTests(unittest.TestCase):
                 }
             return 200, {"assets": []}
 
-        with fake_gcs_server() as gcs_endpoint:
+        with (
+            direct_gcs_database(graph_database_path) as graph_url,
+            fake_gcs_server() as gcs_endpoint,
+        ):
             bucket_request = urllib.request.Request(
                 f"{gcs_endpoint}/storage/v1/b?project=test-project",
                 data=json.dumps({"name": bucket}).encode(),

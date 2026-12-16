@@ -23,12 +23,7 @@ use rusqlite::blockcachevfs::{
 use url::Url;
 use uuid::Uuid;
 
-#[cfg(any(
-    all(feature = "remote-native", not(target_os = "emscripten")),
-    feature = "browser-cloud"
-))]
-use super::DirectStorageProvider;
-use super::{file_graph_url, push_session::PushGraphTransferError};
+use super::{DirectStorageProvider, file_graph_url, push_session::PushGraphTransferError};
 use crate::commands::remote::{
     AuthTokens,
     client::{
@@ -296,16 +291,7 @@ pub(super) struct PushCapabilityRenewal {
         feature = "browser-cloud"
     ))]
     expected_uri_identity: CloudConnectionIdentity,
-    #[cfg(any(
-        all(feature = "remote-native", not(target_os = "emscripten")),
-        feature = "browser-cloud"
-    ))]
     provider: DirectStorageProvider,
-    #[cfg(not(any(
-        all(feature = "remote-native", not(target_os = "emscripten")),
-        feature = "browser-cloud"
-    )))]
-    uses_s3: bool,
     fetch: Arc<PushCapabilityFetcher>,
     state: Arc<Mutex<PushCapabilityState>>,
 }
@@ -366,7 +352,7 @@ impl PushCapabilityRenewal {
             all(feature = "remote-native", not(target_os = "emscripten")),
             feature = "browser-cloud"
         )))]
-        let provider = false;
+        let provider = DirectStorageProvider::Gcs;
         #[cfg(any(
             all(feature = "remote-native", not(target_os = "emscripten")),
             feature = "browser-cloud"
@@ -392,16 +378,7 @@ impl PushCapabilityRenewal {
                 feature = "browser-cloud"
             ))]
             expected_uri_identity,
-            #[cfg(any(
-                all(feature = "remote-native", not(target_os = "emscripten")),
-                feature = "browser-cloud"
-            ))]
             provider,
-            #[cfg(not(any(
-                all(feature = "remote-native", not(target_os = "emscripten")),
-                feature = "browser-cloud"
-            )))]
-            uses_s3: provider,
             fetch,
             state: Arc::new(Mutex::new(PushCapabilityState {
                 response,
@@ -471,20 +448,8 @@ impl PushCapabilityRenewal {
             .ok_or_else(|| AuthError("GenHub returned invalid S3 write credentials".to_string()))
     }
 
-    #[cfg(any(
-        all(feature = "remote-native", not(target_os = "emscripten")),
-        feature = "browser-cloud"
-    ))]
     pub(super) const fn provider(&self) -> DirectStorageProvider {
         self.provider
-    }
-
-    #[cfg(not(any(
-        all(feature = "remote-native", not(target_os = "emscripten")),
-        feature = "browser-cloud"
-    )))]
-    pub(super) const fn uses_s3(&self) -> bool {
-        self.uses_s3
     }
 
     /// Refreshes the session before long graph or asset transfers reuse its capability.
