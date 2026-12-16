@@ -40,7 +40,7 @@ use crate::views::{
         build_layouts_for_detail, pack_pieces, piece_glyph, piece_label_start, replaces_glyph,
         visible_label_start,
     },
-    graph_database::ViewerConnection,
+    graph_database::{SharedGraphConnection, ViewerConnection},
     graph_dimming::GraphDimming,
     graph_overlay::{AnnotationColorCache, GraphOverlay, OverlaySource, PathMembership},
     inline_label_placement::draw_label_near_pos,
@@ -484,7 +484,7 @@ impl<'a> SequenceSource for (&'a GraphConnection, &'a Workspace) {
 /// Cloning drops the cached connection rather than trying to duplicate a live one
 /// (`Connection` isn't `Clone`); the clone reopens lazily on its own first use.
 pub struct PathSequenceSource {
-    conn: Mutex<Option<GraphConnection>>,
+    conn: Mutex<Option<SharedGraphConnection>>,
     viewer_connection: ViewerConnection,
 }
 
@@ -538,9 +538,30 @@ impl SequenceSource for PathSequenceSource {
         }
         let connection = conn
             .as_ref()
-            .expect("should have opened the viewer connection");
+            .expect("should have opened the viewer connection")
+            .lock();
+        let connection = &*connection;
         if let Some(workspace) = self.viewer_connection.workspace() {
-            (connection, workspace).get_node_sequence(node_id, start, end)
+            // An operation on another branch can introduce nodes absent from the checkout.
+            // Keep the chunked read for local nodes and consult history only on a miss.
+            if let Some(sequence) =
+                Node::get_sequence_range(connection, workspace, node_id, start, end)?
+            {
+                return Ok(sequence);
+            }
+            for revision in &self.viewer_connection.sequence_revisions {
+                if let Some(sequence) = Node::get_sequences_by_node_ids(
+                    connection,
+                    workspace,
+                    &[node_id],
+                    Some(revision),
+                )
+                .get(&node_id)
+                {
+                    return sequence.get_sequence(start, end);
+                }
+            }
+            Ok("?".repeat((end - start).max(0) as usize))
         } else {
             connection.get_node_sequence(node_id, start, end)
         }

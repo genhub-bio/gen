@@ -22,11 +22,9 @@ use ratatui::{
 };
 
 use crate::views::{
-    annotation_files::load_annotation_file_entries,
+    annotation_files::{AnnotationFileEntry, load_annotation_file_entries},
     annotations::{AnnotationFileTrackRequest, load_annotation_file_track},
-    block_group::{
-        active_neighborhood_coordinate_window, discard_pending_input, expand_query_window,
-    },
+    block_group::discard_pending_input,
     diff_graph::{DiffLegend, apply_diff_highlights, build_diff_graph_component, handle_diff_key},
     gen_graph_controller::{GenGraphController, GraphKeyOutcome},
     gen_graph_widget::{ZoomLevels, create_gen_graph_engine},
@@ -388,14 +386,27 @@ pub struct PlotSize {
 }
 
 /// Write a PNG of a `BlockGroup`'s graph, with annotations, without needing a terminal.
+/// Of the repository's annotation files, only those named in `annotation_files` are drawn.
 pub fn write_block_group_png(
     conn: &GraphConnection,
     workspace: &Workspace,
     block_group_id: HashId,
     history_ref: Option<&str>,
+    annotation_files: &[String],
     size: PlotSize,
     output: &mut impl Write,
 ) -> io::Result<()> {
+    let mut entries = load_annotation_file_entries(conn, history_ref);
+    if let Some(unknown) = annotation_files
+        .iter()
+        .find(|name| !entries.iter().any(|entry| &entry.display_name == *name))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("there is no annotation file named '{unknown}'"),
+        ));
+    }
+    entries.retain(|entry| annotation_files.contains(&entry.display_name));
     // Same defaults as the Python plot: retired edit-site edges are left out of the graph.
     let database = GraphDatabase::for_connection(conn, workspace)
         .map_err(|error| io::Error::other(error.to_string()))?;
@@ -416,6 +427,7 @@ pub fn write_block_group_png(
         workspace,
         &block_group_id,
         history_ref,
+        &entries,
     );
     if redraw {
         Clear.render(area, &mut buffer);
@@ -429,43 +441,53 @@ pub fn write_diff_graph_png(
     conn: &GraphConnection,
     workspace: &Workspace,
     diff_graph: &DiffGenGraph,
+    legend: &DiffLegend,
     size: PlotSize,
     output: &mut impl Write,
 ) -> io::Result<()> {
     let component = build_diff_graph_component(diff_graph, String::new());
-    let (mut engine, zoom_levels, mut view_state) =
-        create_gen_graph_engine(component.graph.clone(), (conn, workspace));
-    apply_diff_highlights(&mut view_state, &component);
+    let legend = legend.line(component.has_modified_marks());
+    let database = GraphDatabase::for_connection(conn, workspace)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let mut controller = GenGraphController::for_diff(database, component)
+        .with_layout_mode(gen_tui::LayoutMode::Curved);
+    controller.set_scale_placement(ScalePlacement::BelowContent);
     let area = Rect::new(0, 0, size.columns, size.rows);
     let mut buffer = Buffer::empty(area);
-    view_state.layout_mode = gen_tui::LayoutMode::Curved;
-    let view = GraphView::new(&mut engine, &zoom_levels[view_state.zoom_index].1);
-    StatefulWidget::render(view, area, &mut buffer, &mut view_state);
-    write_cropped_png(&buffer, &view_state.overlay_primitives, size.scale, output)
+    let mut graph_area = area;
+    if graph_area.height > 1 {
+        graph_area.height -= 1;
+    }
+    controller.render_settled(&mut buffer, graph_area, Style::default());
+    if area.height > 1 {
+        let row = controller.footer_row(&buffer, graph_area, graph_area.bottom());
+        buffer.set_line(area.x, row, &legend, area.width);
+    }
+    write_cropped_png(&buffer, controller.overlay_primitives(), size.scale, output)
 }
 
 fn draw_flags_under_nodes(controller: &mut GenGraphController, buffer: &mut Buffer, area: Rect) {
     controller.render_settled(buffer, area, Style::default());
 }
 
-/// Show every annotation file recorded in the repository as an overlay track over the loaded
-/// graph, returning whether any file added annotations. A file that can't be read is skipped so
-/// it doesn't hide the others.
+/// Show the annotation files in `entries` as overlay tracks over the loaded graph, returning
+/// whether any file added annotations. A file that can't be read is skipped so it doesn't hide
+/// the others.
 fn show_annotation_files(
     controller: &mut GenGraphController,
     conn: &GraphConnection,
     workspace: &Workspace,
     block_group_id: &HashId,
     history_ref: Option<&str>,
+    entries: &[AnnotationFileEntry],
 ) -> bool {
     let Ok(block_group) = BlockGroup::get_by_id(conn, block_group_id, history_ref) else {
         return false;
     };
     let node_filter = controller.loaded_node_ids();
-    let query_window =
-        active_neighborhood_coordinate_window(controller.engine()).map(expand_query_window);
+    let query = controller.annotation_query();
     let mut shown = false;
-    for entry in load_annotation_file_entries(conn, history_ref) {
+    for entry in entries {
         let Ok(loaded) = load_annotation_file_track(&AnnotationFileTrackRequest {
             conn,
             history_ref,
@@ -473,9 +495,9 @@ fn show_annotation_files(
             collection_name: &block_group.collection_name,
             sample_name: &block_group.sample_name,
             block_group_name: Some(&block_group.name),
-            query_window,
+            query,
             node_filter: &node_filter,
-            entry: &entry,
+            entry,
         }) else {
             continue;
         };
@@ -570,7 +592,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        test_helpers::setup_gen,
+        test_helpers::{setup_gen, setup_gen_on_disk},
         views::{
             gen_graph_widget::TRUNCATED_ZOOM_LEVEL,
             graph_overlay::has_path_overlay,
@@ -831,6 +853,7 @@ mod tests {
             &workspace,
             block_group_id,
             None,
+            &[],
             PlotSize {
                 columns: 40,
                 rows: 10,
@@ -864,6 +887,7 @@ mod tests {
                 &workspace,
                 block_group_id,
                 None,
+                &[],
                 PlotSize {
                     columns: 40,
                     rows: 10,
@@ -907,6 +931,34 @@ mod tests {
         graph
     }
 
+    #[test]
+    fn test_diff_png_keeps_the_comparison_legend_when_cropped() {
+        let context = setup_gen_on_disk();
+        let render = |query, base| {
+            let mut bytes = Vec::new();
+            write_diff_graph_png(
+                context.graph().conn(),
+                context.workspace(),
+                &added_chain_diff(),
+                &DiffLegend::between(query, base),
+                PlotSize {
+                    columns: 120,
+                    rows: 30,
+                    scale: 1,
+                },
+                &mut bytes,
+            )
+            .expect("should export a diff with its comparison key");
+            png_dimensions(&bytes)
+        };
+        let (short_width, _) = render("query", "base");
+        let (long_width, _) = render("descriptive-query-sample", "descriptive-base-sample");
+        assert!(
+            long_width > short_width,
+            "cropping must include the complete comparison labels below the graph"
+        );
+    }
+
     fn run_diff_script(keys: Vec<KeyCode>) -> bool {
         let context = setup_gen();
         let mut view = InlineDiffView::new(
@@ -946,7 +998,10 @@ mod tests {
 
         let buffer = terminal.backend().buffer();
         assert!(
-            buffer.content().iter().any(|cell| cell.fg == Color::Green),
+            buffer
+                .content()
+                .iter()
+                .any(|cell| cell.fg == gen_tui::theme::current_theme()[0x0B]),
             "added nodes and edges should be drawn in the added color"
         );
         assert_eq!(
@@ -1045,12 +1100,11 @@ mod tests {
         let title = row_text(0);
         let legend = row_text(11);
         assert!(
-            !title.contains("green"),
+            !title.contains("+ only in"),
             "the frame title should not carry the legend, got {title:?}"
         );
         assert!(
-            legend.contains("green = only in unknown")
-                && legend.contains("red = only in reference"),
+            legend.contains("+ only in unknown") && legend.contains("- only in reference"),
             "the last help line should explain the colors, got {legend:?}"
         );
     }

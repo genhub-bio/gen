@@ -392,7 +392,9 @@ class TextGraphWidget:
         return self
 
     def show_track(self, name: str) -> Self:
-        """Show a group of annotations by name.
+        """Show a group of annotations or an annotation file by name.
+
+        Annotation files are only shown once asked for here.
 
         Parameters
         ----------
@@ -417,7 +419,7 @@ class TextGraphWidget:
 
     @property
     def tracks(self) -> list:
-        """The names of the annotation groups that `show_track` and `hide_track` accept."""
+        """The names of the annotation groups and files that `show_track` and `hide_track` accept."""
         return self._controller.track_names
 
     def hide_all_tracks(self) -> Self:

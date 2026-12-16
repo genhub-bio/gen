@@ -1682,6 +1682,7 @@ dependencies = [
  "more-asserts",
  "noodles",
  "once_cell",
+ "parking_lot",
  "petgraph 0.6.5",
  "png",
  "postcard",
@@ -1723,6 +1724,20 @@ dependencies = [
  "rusqdoltlite",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "gen-browser-actions"
+version = "0.5.4"
+dependencies = [
+ "base64 0.22.1",
+ "gen",
+ "gen-core",
+ "gen-models",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "url",
 ]
 
 [[package]]

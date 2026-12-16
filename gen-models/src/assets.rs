@@ -1662,7 +1662,14 @@ impl LocalAssetUri {
         let repo_root = Self::canonicalize_or_normalize(&workspace.repo_root()?);
         let source_path = Self::canonicalize_or_normalize(source_path);
         if let Ok(relative_path) = source_path.strip_prefix(&repo_root) {
-            return Ok(relative_path.to_string_lossy().to_string());
+            let mut logical_path = String::new();
+            for component in relative_path.components() {
+                if !logical_path.is_empty() {
+                    logical_path.push('/');
+                }
+                logical_path.push_str(component.as_os_str().to_string_lossy().as_ref());
+            }
+            return Ok(logical_path);
         }
 
         source_path
@@ -2841,6 +2848,36 @@ mod tests {
         .unwrap();
 
         assert_eq!(relative, relative_string);
+    }
+
+    #[test]
+    fn test_logical_file_path_uses_slashes_for_nested_files() {
+        let context = setup_gen();
+        let workspace = context.workspace();
+        let file_path = workspace
+            .repo_root()
+            .unwrap()
+            .join("notebooks")
+            .join("review.ipynb");
+        fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+        fs::write(&file_path, b"notebook").unwrap();
+
+        let logical_path = LocalAssetUri::logical_file_path(workspace, &file_path).unwrap();
+
+        assert_eq!(logical_path, "notebooks/review.ipynb");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_logical_file_path_preserves_backslashes_in_posix_names() {
+        let context = setup_gen();
+        let workspace = context.workspace();
+        let file_path = workspace.repo_root().unwrap().join("notes\\review.ipynb");
+        fs::write(&file_path, b"notebook").unwrap();
+
+        let logical_path = LocalAssetUri::logical_file_path(workspace, &file_path).unwrap();
+
+        assert_eq!(logical_path, "notes\\review.ipynb");
     }
 
     #[test]

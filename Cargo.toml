@@ -23,7 +23,7 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [workspace]
-members = [".", "gen-core", "gen-models", "gen-models-macros", "gen-models-macros/tests/fixture", "gen-graph", "gen-diff", "gen-tui", "gen-annotations", "gen-capnp-schemas", "gen-http"]
+members = [".", "gen-core", "gen-models", "gen-models-macros", "gen-models-macros/tests/fixture", "gen-graph", "gen-diff", "gen-tui", "gen-annotations", "gen-capnp-schemas", "gen-http", "gen-wasm"]
 default-members = [".", "gen-core", "gen-models", "gen-models-macros", "gen-models-macros/tests/fixture", "gen-graph", "gen-diff", "gen-capnp-schemas", "gen-annotations", "gen-http"]
 exclude = ["gen-python", "gen-r/src/rust"]
 
@@ -89,6 +89,7 @@ url-parse = "1.0.10"
 url = "2.5.0"
 uuid = { version = "1.18.1", features = ["serde", "v4"] }
 once_cell = "1.21.3"
+parking_lot = "0.12.5"
 rand = "0.10.1"
 base64 = "0.22.1"
 crc32c = "0.6.8"

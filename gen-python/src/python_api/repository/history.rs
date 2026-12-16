@@ -5,7 +5,7 @@ use std::{
 };
 
 use flate2::read::MultiGzDecoder;
-use gen_core::{BranchName, CommitRef, DoltHashId};
+use gen_core::{BranchName, CommitRef, DoltHashId, config::Workspace};
 use gen_models::{
     assets::{AssetRef, Assets, OperationLog},
     db::{DbContext, graph_write_transaction_behavior},
@@ -26,6 +26,7 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use super::{PyRepository, run_context_savepoint_write};
 use crate::python_api::{
     hash_id::PyHashId,
+    jupyter_widget::{PyGraphController, WidgetOptions, build_widget},
     utils::{absolute_path, path_to_py_path},
 };
 
@@ -368,23 +369,20 @@ impl PyTransaction {
 #[derive(Clone)]
 pub struct PyAsset {
     asset: AssetRef,
-    context: Option<DbContext>,
+    workspace: Workspace,
 }
 
 impl PyAsset {
     fn new(asset: AssetRef, context: &DbContext) -> Self {
         Self {
             asset,
-            context: Some(context.clone()),
+            workspace: context.workspace().clone(),
         }
     }
 
     fn stored_path(&self) -> PyResult<PathBuf> {
-        let context = self.context.as_ref().ok_or_else(|| {
-            PyRuntimeError::new_err("asset has no repository to locate its file in")
-        })?;
         self.asset
-            .versioned_store_path(context.workspace())
+            .versioned_store_path(&self.workspace)
             .map_err(|error| match error {
                 FileAdditionError::FileNotFound(path) => PyFileNotFoundError::new_err(format!(
                     "the stored copy of this asset is not on disk ({path}); fetch or pull to download it"
@@ -411,7 +409,7 @@ impl PyAsset {
 
     /// Repository-relative path used for this asset in the materialized workspace, including
     /// parent directories. Unlike `name`, it identifies the checked-out file in the
-    /// workspace; `path` continues to identify the archived copy inside `.gen`.
+    /// workspace; `path` continues to identify the archived copy inside ``.gen``.
     #[getter]
     fn logical_path(&self) -> Option<&str> {
         self.asset.logical_path.as_deref()
@@ -624,7 +622,7 @@ impl PyRepository {
     /// Resolves a Dolt ref, including a remote-tracking ref, to its immutable commit hash.
     ///
     /// Remote-tracking refs are not returned by `get_branches()`. Use the fully qualified form,
-    /// such as `refs/remotes/origin/main`, to distinguish one from a local branch with the same
+    /// such as ``refs/remotes/origin/main``, to distinguish one from a local branch with the same
     /// shorthand name. The returned hash stays fixed even when the ref later advances.
     ///
     /// # Errors
@@ -941,7 +939,7 @@ impl PyRepository {
     /// The file is kept as it is, not imported as sequence data. Use it for notes, protocols, plate
     /// maps or any other file that belongs with the sequences. `Asset.save_as` writes a readable
     /// copy under a name you choose. Adding an unchanged file again fails unless
-    /// `allow_no_changes=true`, which returns the existing asset.
+    /// ``allow_no_changes=True``, which returns the existing asset.
     ///
     /// Parameters
     /// ----------
@@ -1134,6 +1132,43 @@ impl PyRepository {
             .reset_hard(&CommitRef(target.to_string()))
             .map_err(|error| history_err_to_pyerr(format!("Operation reset failed: {error}")))?;
         self.head_operation()
+    }
+
+    /// Plot changes introduced by a committed operation relative to its first parent.
+    /// Pass a base ref to show the changes since the merge base of the two revisions.
+    /// Page through changed graphs or use ``interactive=False`` for the first page as a PNG.
+    #[pyo3(signature = (query, base=None, *, rows=None, cols=None, interactive=true, scale=2))]
+    fn plot_diff(
+        &self,
+        #[gen_stub(override_type(type_repr = "str | HashId | Operation", imports = ()))]
+        query: &Bound<'_, PyAny>,
+        #[gen_stub(override_type(type_repr = "str | HashId | Operation | None", imports = ()))]
+        base: Option<&Bound<'_, PyAny>>,
+        rows: Option<u32>,
+        cols: Option<u32>,
+        interactive: bool,
+        scale: usize,
+    ) -> PyResult<Py<PyAny>> {
+        let py = query.py();
+        let base = base.map(operation_ref).transpose()?;
+        let controller = PyGraphController::for_revision(
+            &self.context,
+            &operation_ref(query)?,
+            base.as_deref(),
+        )?;
+        build_widget(
+            py,
+            Py::new(py, controller)?,
+            WidgetOptions {
+                rows,
+                cols,
+                interactive,
+                scale,
+                colors: None,
+                go_to: None,
+            },
+            &[],
+        )
     }
 }
 

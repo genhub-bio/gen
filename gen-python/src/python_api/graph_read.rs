@@ -1,8 +1,9 @@
 //! Read-only graph projection and region resolution shared by navigation and editing.
 
-use core::ops::Range;
+use core::{fmt::Display, ops::Range};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use r#gen::views::annotation_search::resolve_file_annotation_region;
 use gen_core::{
     HashId, NodeIntervalBlock, PRESERVE_EDIT_SITE_CHROMOSOME_INDEX, Strand, is_terminal,
 };
@@ -12,34 +13,73 @@ use gen_models::{
     block_group_edge::BlockGroupEdge,
     db::DbContext,
     locus::GraphLocus,
-    region::{Region, ResolvedRegionKind, resolve},
+    region::{GenRegionError, Region, ResolvedGenRegion, ResolvedRegionKind, resolve},
 };
 use petgraph::Direction::Outgoing;
 use pyo3::{
-    PyResult,
+    PyErr, PyResult,
     exceptions::{PyRuntimeError, PyValueError},
 };
 
 use super::{locus::GraphLocusExt as _, utils::block_group_err_to_pyerr};
 
-/// A locus and the sequence graph named by its region, when available.
-pub(crate) struct LocusTarget {
-    pub(crate) locus: GraphLocus,
-    pub(crate) block_group_id: Option<HashId>,
-}
-
-/// Converts a region string into the block slices its coordinates cover.
+/// Converts a region string into the block slices it covers in one sequence graph, for
+/// lookups and edits alike. Names are looked up in the database, and then in whichever
+/// `annotation_files` the caller names.
 pub(crate) fn locus_from_region(
     context: &DbContext,
     region: &str,
-    collection_name: &str,
-    sample_name: &str,
-) -> PyResult<LocusTarget> {
+    block_group_id: &HashId,
+    annotation_files: &[String],
+) -> PyResult<GraphLocus> {
     let conn = context.graph().conn();
-    let parsed = Region::parse(region)
-        .map_err(|err| PyValueError::new_err(format!("invalid region '{region}': {err}")))?;
-    let resolved = resolve(&parsed, conn, collection_name, sample_name)
-        .map_err(|err| PyValueError::new_err(format!("cannot resolve region '{region}': {err}")))?;
+    let parsed = parse_region(region)?;
+    let block_group = BlockGroup::get_by_id(conn, block_group_id, None)
+        .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+    let resolved = match resolve(
+        &parsed,
+        conn,
+        &block_group.collection_name,
+        &block_group.sample_name,
+    ) {
+        Ok(resolved) => resolved,
+        Err(err @ GenRegionError::NotFound(_)) if !annotation_files.is_empty() => {
+            resolve_file_annotation_region(
+                conn,
+                context.workspace(),
+                &block_group,
+                &parsed,
+                annotation_files,
+            )
+            .map_err(|file_error| unresolved_region(region, &file_error))?
+            .ok_or_else(|| unresolved_region(region, &err))?
+        }
+        Err(err) => return Err(unresolved_region(region, &err)),
+    };
+    if resolved.block_group.id != block_group.id {
+        return Err(PyValueError::new_err(format!(
+            "region resolves outside sequence graph '{}'",
+            block_group.name
+        )));
+    }
+    locus_from_resolved(context, region, resolved)
+}
+
+fn parse_region(region: &str) -> PyResult<Region> {
+    Region::parse(region)
+        .map_err(|err| PyValueError::new_err(format!("invalid region '{region}': {err}")))
+}
+
+fn unresolved_region(region: &str, reason: &impl Display) -> PyErr {
+    PyValueError::new_err(format!("cannot resolve region '{region}': {reason}"))
+}
+
+fn locus_from_resolved(
+    context: &DbContext,
+    region: &str,
+    resolved: ResolvedGenRegion,
+) -> PyResult<GraphLocus> {
+    let conn = context.graph().conn();
     // A block-group region's own tree spans every route through the graph, so once
     // edits add bubbles one coordinate maps to several blocks. Its current path gives
     // the single linear reading the coordinates were written against.
@@ -109,10 +149,7 @@ pub(crate) fn locus_from_region(
             "region '{region}' extends beyond the available sequence"
         )));
     }
-    Ok(LocusTarget {
-        locus,
-        block_group_id: Some(resolved.block_group.id),
-    })
+    Ok(locus)
 }
 
 /// The graph as sequence reading sees it: retired edit sites dropped, then pruned.

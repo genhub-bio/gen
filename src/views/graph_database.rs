@@ -6,8 +6,18 @@
 //! to open a connection instead (the file, the branch the viewed graph lives on, and the
 //! workspace). The controller and lazy sources carry copies of that connection context and
 //! each open their own connection on first use.
+//!
+//! A browser repository opened directly from cloud storage names its graph with a VFS URI on
+//! the workspace. Its copies also hold the [`GraphVfsAnchor`] that keeps that VFS registered.
+//! Every opened connection on that VFS replays the chunk store's write-ahead log when it first
+//! reads, which takes seconds on a genome-sized repository, so those copies share one
+//! connection instead of opening their own.
 
-use std::{error::Error, path::PathBuf, sync::Mutex};
+use std::{
+    error::Error,
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 use gen_core::{HashId, Workspace, errors::ConnectionError};
 use gen_models::{
@@ -15,6 +25,7 @@ use gen_models::{
     db::{GraphConnection, GraphVfsAnchor},
     history::dolt::active_branch,
 };
+use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 
 use crate::{
     get_connection_for_branch, get_workspace_graph_connection_for_branch,
@@ -25,12 +36,21 @@ use crate::{
     },
 };
 
+/// A connection that several viewer consumers use in turn. The lock is re-entrant because a
+/// consumer holding the connection can call another that wants it on the same thread.
+pub type SharedGraphConnection = Arc<ReentrantMutex<GraphConnection>>;
+
 /// The context needed to reopen the same graph for each lazy viewer consumer.
 #[derive(Clone, Debug)]
 pub(super) struct ViewerConnection {
     db_path: PathBuf,
+    pub(super) sequence_revisions: Vec<String>,
     branch: Option<String>,
     workspace: Option<Workspace>,
+    /// Present for a graph on a cloud VFS: the one connection every copy of this context uses,
+    /// opened by whichever consumer asks first.
+    shared_connection: Option<Arc<Mutex<Option<SharedGraphConnection>>>>,
+    /// Dropped after the shared connection so the VFS has no live clients at destruction.
     _graph_anchor: Option<GraphVfsAnchor>,
 }
 
@@ -38,34 +58,62 @@ impl ViewerConnection {
     pub(super) fn for_path(db_path: PathBuf) -> Self {
         Self {
             db_path,
+            sequence_revisions: Vec::new(),
             branch: None,
             workspace: None,
             _graph_anchor: None,
+            shared_connection: None,
         }
     }
 
     pub(super) fn with_branch(self, branch: Option<String>) -> Self {
-        Self { branch, ..self }
+        // A connection is pinned to its branch, so the new branch needs its own shared one.
+        let shared_connection = self.shared_connection.map(|_| Arc::new(Mutex::new(None)));
+        Self {
+            branch,
+            shared_connection,
+            ..self
+        }
     }
 
     pub(super) fn workspace(&self) -> Option<&Workspace> {
         self.workspace.as_ref()
     }
 
-    pub(super) fn open(&self) -> Result<GraphConnection, ConnectionError> {
-        if let Some(workspace) = &self.workspace
-            && workspace.has_graph_db_path_override()
-        {
-            return get_workspace_graph_connection_for_branch(workspace, self.branch.as_deref());
+    /// The connection for one consumer: the shared one when this graph has it, otherwise a new
+    /// connection that only this consumer uses.
+    pub(super) fn open(&self) -> Result<SharedGraphConnection, ConnectionError> {
+        let Some(shared_connection) = &self.shared_connection else {
+            return self
+                .open_new()
+                .map(|connection| Arc::new(ReentrantMutex::new(connection)));
+        };
+        let mut slot = shared_connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(connection) = slot.as_ref() {
+            return Ok(Arc::clone(connection));
         }
-        get_connection_for_branch(&self.db_path, self.branch.as_deref())
+        let connection = Arc::new(ReentrantMutex::new(self.open_new()?));
+        *slot = Some(Arc::clone(&connection));
+        Ok(connection)
+    }
+
+    fn open_new(&self) -> Result<GraphConnection, ConnectionError> {
+        // A VFS URI must be opened as one, without creating a database or running migrations.
+        match &self.workspace {
+            Some(workspace) if workspace.has_graph_db_path_override() => {
+                get_workspace_graph_connection_for_branch(workspace, self.branch.as_deref())
+            }
+            _ => get_connection_for_branch(&self.db_path, self.branch.as_deref()),
+        }
     }
 }
 
 #[derive(Debug)]
 pub struct GraphDatabase {
     /// The Mutex makes the lazy connection Sync. Access through &mut self avoids contention.
-    connection: Mutex<Option<GraphConnection>>,
+    connection: Mutex<Option<SharedGraphConnection>>,
     viewer_connection: ViewerConnection,
 }
 
@@ -81,15 +129,26 @@ impl Clone for GraphDatabase {
 
 impl GraphDatabase {
     pub fn new(db_path: PathBuf, branch: Option<String>, workspace: Workspace) -> Self {
+        let shared_connection = workspace
+            .has_graph_db_path_override()
+            .then(|| Arc::new(Mutex::new(None)));
         Self {
             connection: Mutex::new(None),
             viewer_connection: ViewerConnection {
                 db_path,
+                sequence_revisions: Vec::new(),
                 branch,
                 workspace: Some(workspace),
                 _graph_anchor: None,
+                shared_connection,
             },
         }
+    }
+
+    /// Hold the owner of the graph's VFS for as long as this handle or any source made from it.
+    pub fn with_graph_anchor(mut self, graph_anchor: Option<GraphVfsAnchor>) -> Self {
+        self.viewer_connection._graph_anchor = graph_anchor;
+        self
     }
 
     /// A handle on the database `conn` is open on, pinned to the branch it has checked out.
@@ -108,20 +167,18 @@ impl GraphDatabase {
         ))
     }
 
-    /// Keeps a registered graph VFS alive for lazy and cloned viewer connections.
-    pub fn with_graph_anchor(mut self, graph_anchor: Option<GraphVfsAnchor>) -> Self {
-        self.viewer_connection._graph_anchor = graph_anchor;
-        self
-    }
-
     pub fn workspace(&self) -> &Workspace {
         self.viewer_connection
             .workspace()
             .expect("should carry the viewer workspace")
     }
 
-    /// The connection, opened on the pinned branch the first time it's asked for.
-    pub fn connection(&mut self) -> Result<&GraphConnection, ConnectionError> {
+    /// The connection, opened on the pinned branch the first time it's asked for. Hold the guard
+    /// only as long as the query needs it, since the viewer's sources share this connection on a
+    /// cloud graph.
+    pub fn connection(
+        &mut self,
+    ) -> Result<ReentrantMutexGuard<'_, GraphConnection>, ConnectionError> {
         let slot = self
             .connection
             .get_mut()
@@ -131,13 +188,18 @@ impl GraphDatabase {
         }
         Ok(slot
             .as_ref()
-            .expect("should have just opened the connection"))
+            .expect("should have just opened the connection")
+            .lock())
     }
 
     /// A source that crawls `block_group_id` from this database; `prune` leaves out the edges
     /// `BlockGroup::prune_graph` would remove (see `ProjectedGraphSource::new_pruned`).
     pub fn graph_source(&self, block_group_id: HashId, prune: bool) -> ProjectedGraphSource {
         ProjectedGraphSource::for_database(self.viewer_connection.clone(), block_group_id, prune)
+    }
+
+    pub(super) fn set_sequence_revisions(&mut self, revisions: Vec<String>) {
+        self.viewer_connection.sequence_revisions = revisions;
     }
 
     /// A source the renderers read node sequences from.
@@ -171,7 +233,7 @@ pub(crate) fn load_block_group_graph(
     if history_ref.is_some() {
         let workspace = database.workspace().clone();
         let graph = BlockGroup::get_graph(
-            database.connection()?,
+            &*database.connection()?,
             &workspace,
             block_group_id,
             history_ref,
@@ -187,31 +249,102 @@ pub(crate) fn load_block_group_graph(
     let source = database.graph_source(*block_group_id, prune_history);
     let conn = database.connection()?;
     Ok(BlockGroupGraph {
-        graph: project_seed(&seed_block_group_graph(conn, block_group_id)),
+        graph: project_seed(&seed_block_group_graph(&conn, block_group_id)),
         source: EagerOrProjectedSource::Projected(Box::new(source)),
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use core::ffi::c_void;
     use std::{
         error::Error,
         path::{Path, PathBuf},
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex, Weak,
+            atomic::{AtomicBool, Ordering},
+        },
     };
 
     use gen_core::{HashId, Workspace};
-    use gen_models::db::GraphVfsAnchor;
-    use rusqlite::Connection;
+    use gen_models::db::{GraphConnection, GraphVfsAnchor};
+    use parking_lot::ReentrantMutex;
+    use rusqlite::{Connection, ffi};
     use tempfile::tempdir;
 
-    use crate::views::graph_database::GraphDatabase;
+    use super::{GraphDatabase, ViewerConnection};
+    use crate::test_helpers::setup_gen_on_disk;
 
     fn write_marker(path: &Path, marker: &str) -> rusqlite::Result<()> {
         let connection = Connection::open(path)?;
         connection.execute("CREATE TABLE viewer_marker(value TEXT NOT NULL)", [])?;
         connection.execute("INSERT INTO viewer_marker(value) VALUES (?1)", [marker])?;
         Ok(())
+    }
+
+    struct ConnectionCloseObserver {
+        anchor: Weak<Mutex<Connection>>,
+        closed_before_anchor: Arc<AtomicBool>,
+    }
+
+    impl Drop for ConnectionCloseObserver {
+        fn drop(&mut self) {
+            self.closed_before_anchor
+                .store(self.anchor.upgrade().is_some(), Ordering::SeqCst);
+        }
+    }
+
+    unsafe extern "C" fn observe_connection_close(observer: *mut c_void) {
+        // SQLite owns this box after registration and releases it when the connection closes.
+        drop(unsafe { Box::from_raw(observer.cast::<ConnectionCloseObserver>()) });
+    }
+
+    unsafe extern "C" fn unused_scalar(
+        _context: *mut ffi::sqlite3_context,
+        _count: core::ffi::c_int,
+        _values: *mut *mut ffi::sqlite3_value,
+    ) {
+    }
+
+    #[test]
+    fn test_shared_connection_closes_before_its_vfs_anchor() {
+        let anchor = Arc::new(Mutex::new(
+            Connection::open_in_memory().expect("should open the VFS anchor"),
+        ));
+        let closed_before_anchor = Arc::new(AtomicBool::new(false));
+        let connection = Connection::open_in_memory().expect("should open a graph connection");
+        let observer = Box::new(ConnectionCloseObserver {
+            anchor: Arc::downgrade(&anchor),
+            closed_before_anchor: Arc::clone(&closed_before_anchor),
+        });
+        // The function's destructor observes actual SQLite teardown, including its last Arc.
+        let result = unsafe {
+            ffi::sqlite3_create_function_v2(
+                connection.handle(),
+                c"observe_close".as_ptr(),
+                0,
+                ffi::SQLITE_UTF8,
+                Box::into_raw(observer).cast(),
+                Some(unused_scalar),
+                None,
+                None,
+                Some(observe_connection_close),
+            )
+        };
+        assert_eq!(result, ffi::SQLITE_OK);
+        let mut viewer = ViewerConnection::for_path(PathBuf::new());
+        viewer.shared_connection = Some(Arc::new(Mutex::new(Some(Arc::new(ReentrantMutex::new(
+            GraphConnection(connection),
+        ))))));
+        viewer._graph_anchor = Some(anchor);
+        let copy = viewer.clone();
+        drop(viewer);
+        assert!(!closed_before_anchor.load(Ordering::SeqCst));
+        drop(copy);
+        assert!(
+            closed_before_anchor.load(Ordering::SeqCst),
+            "the final graph connection must close while its VFS anchor is alive"
+        );
     }
 
     #[test]
@@ -274,5 +407,65 @@ mod tests {
             "should release the VFS when every lazy source drops"
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_a_cloud_graph_shares_one_connection_across_copies_and_sources() {
+        let context = setup_gen_on_disk();
+        let graph_path = PathBuf::from(
+            context
+                .graph()
+                .conn()
+                .path()
+                .expect("should have a graph database path"),
+        );
+        let workspace = context
+            .workspace()
+            .clone()
+            .with_graph_db_path_override(&graph_path);
+        let database = GraphDatabase::new(graph_path.clone(), None, workspace);
+        let copy = database.clone();
+
+        let first = database
+            .viewer_connection
+            .open()
+            .expect("should open the shared connection");
+        let second = copy
+            .viewer_connection
+            .open()
+            .expect("should reuse the shared connection");
+        assert!(Arc::ptr_eq(&first, &second));
+
+        let other_branch = ViewerConnection::clone(&database.viewer_connection)
+            .with_branch(Some("other".to_string()));
+        assert!(other_branch.shared_connection.is_some());
+        assert!(!Arc::ptr_eq(
+            other_branch
+                .shared_connection
+                .as_ref()
+                .expect("should have a shared cell"),
+            database
+                .viewer_connection
+                .shared_connection
+                .as_ref()
+                .expect("should have a shared cell"),
+        ));
+    }
+
+    #[test]
+    fn test_a_local_graph_opens_a_connection_per_consumer() {
+        let context = setup_gen_on_disk();
+        let database = GraphDatabase::for_connection(context.graph().conn(), context.workspace())
+            .expect("should describe the graph database");
+
+        let first = database
+            .viewer_connection
+            .open()
+            .expect("should open a connection");
+        let second = database
+            .viewer_connection
+            .open()
+            .expect("should open another connection");
+        assert!(!Arc::ptr_eq(&first, &second));
     }
 }

@@ -257,6 +257,16 @@ In a live notebook, omitting both `rows` and `cols` makes the widget fill the av
 width and choose a height near a 16:9 aspect ratio. Passing either dimension keeps the specified
 viewport size fixed.
 
+`repo.plot_diff("HEAD")` displays the latest operation against its first parent.
+Pass an operation, hash or ref to inspect another commit. Use
+`repo.plot_diff("feature", "main")` to see changes on `feature` since the branches
+diverged. Page through the changed graphs with the widget controls.
+
+`graph.plot_diff("reference")` compares the graph with the graph of the same name in
+sample `reference` in the same collection. The legend uses the active theme’s Base16 insertion (+, base0B) and deletion (-, base08) colors.
+Use the page controls to move between disconnected regions. To display the first region
+as a static PNG, use `graph.plot_diff("reference", interactive=False, scale=2)`.
+
 `plot(go_to=target)` navigates before returning an interactive/text widget or static PNG,
 using the same target types as widget navigation.
 

@@ -1,106 +1,38 @@
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
-    io::Cursor,
+    collections::HashSet,
     path::PathBuf,
-    sync::{
-        Arc,
-        mpsc::{self, Receiver, Sender},
-    },
+    sync::mpsc::{self, Receiver, Sender},
     thread,
 };
 
-use gai::{IndexedSource, MatchMode};
-use gen_annotations::{
-    AnnotationTranslationContext, translate_bed_annotation, translate_gff_annotation,
-};
-use gen_core::{HashId, NodeIntervalBlock, Sha256Hash, Strand, Workspace, region::Region};
+use gen_core::{HashId, Workspace};
 #[cfg(test)]
 use gen_graph::GenGraph;
 #[cfg(test)]
-use gen_models::{annotations::add_annotation, sample::Sample};
 use gen_models::{
-    annotations::{Annotation, AnnotationExtra, GffAttribute},
-    block_group::BlockGroup,
-    db::GraphConnection,
-    file_types::FileTypes,
-    interval_tree::IntervalTreeSource as _,
-    reference_alias::ReferenceAlias,
-    region::{GenRegionError, ResolvedGenRegion, ResolvedRegionKind},
+    annotations::{Annotation, add_annotation},
+    sample::Sample,
 };
-use gen_tui::{LineStyle, highlight_style::PathStyle};
-use intervaltree::IntervalTree;
-use ratatui::style::Color;
+use gen_models::{block_group::BlockGroup, db::GraphConnection};
 
 #[cfg(test)]
 use crate::test_helpers::TestContext;
+pub(super) use crate::views::annotation_search::RegionSearchMatch;
 #[cfg(test)]
 use crate::views::graph_database::GraphDatabase;
 use crate::views::{
-    annotation_files::{AnnotationAssetEntry, AnnotationFileEntry},
-    annotation_track::{AnnotationSpan, annotation_span_from_resolved_region},
-    annotations::resolve_annotation_search_paths,
+    annotation_files::AnnotationFileEntry,
+    annotation_search::{
+        RegionSearchIndexCache, RegionSearchRequest, resolve_region_search_matches,
+        resolve_selected_search_match,
+    },
     gen_graph_controller::GenGraphController,
-    graph_overlay::{GraphOverlay, OverlayContent, OverlaySource},
     helpers::open_worker_connection,
+    region_match::activate_region,
 };
 #[cfg(test)]
 use crate::{imports::fasta::import_fasta, test_helpers::setup_gen_on_disk};
-
-#[derive(Clone, Debug)]
-pub(super) struct RegionSearchMatch {
-    pub(super) label: String,
-    target: RegionSearchTarget,
-}
-
-#[derive(Clone, Debug)]
-enum RegionSearchTarget {
-    Resolved(Box<ResolvedGenRegion>),
-    FileAnnotation {
-        region: Region,
-        records: Box<FileAnnotationRecords>,
-    },
-}
-
-pub(super) struct RegionSearchRequest<'a> {
-    pub(super) conn: &'a GraphConnection,
-    pub(super) workspace: &'a Workspace,
-    pub(super) collection_name: &'a str,
-    pub(super) sample_name: &'a str,
-    pub(super) block_group: &'a BlockGroup,
-    pub(super) history_ref: Option<&'a str>,
-    pub(super) annotation_files: &'a [AnnotationFileEntry],
-    pub(super) active_annotation_files: &'a HashSet<HashId>,
-    pub(super) index_cache: &'a RefCell<RegionSearchIndexCache>,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(super) struct IndexedAssetIdentity {
-    id: HashId,
-    checksum: Option<Sha256Hash>,
-    asset_uri: String,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(super) struct RegionSearchIndexIdentity {
-    source: IndexedAssetIdentity,
-    coordinate_index: IndexedAssetIdentity,
-    attribute_index: IndexedAssetIdentity,
-}
-
-pub(super) enum CachedIndexedSource {
-    Open(Box<IndexedSource>),
-    Failed(String),
-}
-
-pub(super) type RegionSearchIndexCache = HashMap<RegionSearchIndexIdentity, CachedIndexedSource>;
-
-#[derive(Clone, Debug)]
-struct FileAnnotationRecords {
-    entry: AnnotationFileEntry,
-    annotation_name: String,
-    raw_records: Vec<String>,
-}
 
 #[derive(Clone)]
 pub(super) struct RegionSearchContext {
@@ -148,6 +80,7 @@ impl RegionSearchContext {
             history_ref: self.history_ref.as_deref(),
             annotation_files: &self.annotation_files,
             active_annotation_files: &self.active_annotation_files,
+            hidden_annotation_groups: &[],
             index_cache,
         }
     }
@@ -285,554 +218,6 @@ impl RegionSearchWorker {
     }
 }
 
-fn resolved_match_label(query: &str, kind: ResolvedRegionKind) -> String {
-    let source = match kind {
-        ResolvedRegionKind::Path => "path",
-        ResolvedRegionKind::Annotation => "model annotation",
-        ResolvedRegionKind::Accession => "accession",
-        ResolvedRegionKind::BlockGroup => "block group",
-    };
-    format!("{query} ({source})")
-}
-
-fn translate_user_region(region: &Region) -> Region {
-    Region {
-        name: region.name.clone(),
-        start: region.start.map(|coordinate| {
-            if coordinate > 0 {
-                coordinate - 1
-            } else {
-                coordinate
-            }
-        }),
-        end: region.end,
-    }
-}
-
-pub(super) fn resolve_region_search_matches(
-    request: &RegionSearchRequest<'_>,
-    query: &str,
-) -> Result<Vec<RegionSearchMatch>, String> {
-    let reference_names = searchable_reference_names(request)?;
-    let mut index_cache = request.index_cache.borrow_mut();
-    let mut file_search_errors = Vec::new();
-    let literal_file_records = query_active_annotation_files(
-        request,
-        query,
-        &reference_names,
-        &mut index_cache,
-        &mut file_search_errors,
-    );
-
-    // GFF aliases such as `GeneID:123` are literal attribute values for file lookup. Keep the
-    // parsed model/path region separate so the query can also return coordinate matches.
-    let literal_colon_alias = query.contains(':')
-        && literal_file_records
-            .iter()
-            .any(|records| records.annotation_name.contains(':'));
-    let user_region = match Region::parse(query) {
-        Ok(region) => region,
-        Err(_error) if literal_colon_alias => Region {
-            name: query.to_string(),
-            start: None,
-            end: None,
-        },
-        Err(error) => {
-            return Err(file_search_errors.first().map_or_else(
-                || error.to_string(),
-                |file_error| format!("{error}; {file_error}"),
-            ));
-        }
-    };
-    let region = translate_user_region(&user_region);
-    let file_region = if literal_colon_alias {
-        Region {
-            name: query.to_string(),
-            start: None,
-            end: None,
-        }
-    } else {
-        region.clone()
-    };
-
-    let file_records = if file_region.start.is_some() || file_region.end.is_some() {
-        query_active_annotation_files(
-            request,
-            &file_region.name,
-            &reference_names,
-            &mut index_cache,
-            &mut file_search_errors,
-        )
-    } else {
-        literal_file_records
-    };
-    let resolved_regions = match gen_models::region::resolve_all(
-        &region,
-        request.conn,
-        request.collection_name,
-        request.sample_name,
-    ) {
-        Ok(resolved_regions) => resolved_regions,
-        Err(GenRegionError::NotFound(_)) => Vec::new(),
-        Err(error) => {
-            file_search_errors.push(error.to_string());
-            Vec::new()
-        }
-    };
-    let mut matches = resolved_regions
-        .into_iter()
-        .map(|region| RegionSearchMatch {
-            label: resolved_match_label(query, region.kind),
-            target: RegionSearchTarget::Resolved(Box::new(region)),
-        })
-        .collect::<Vec<_>>();
-
-    for file_records in file_records {
-        matches.push(RegionSearchMatch {
-            label: format!(
-                "{} (file annotation: {})",
-                file_records.annotation_name, file_records.entry.display_name
-            ),
-            target: RegionSearchTarget::FileAnnotation {
-                region: file_region.clone(),
-                records: Box::new(file_records),
-            },
-        });
-    }
-
-    if matches.is_empty() {
-        if let Some(error) = file_search_errors.first() {
-            return Err(error.clone());
-        }
-        return Err(format!("no region matched {query}"));
-    }
-
-    Ok(matches)
-}
-
-fn searchable_reference_names(
-    request: &RegionSearchRequest<'_>,
-) -> Result<HashSet<String>, String> {
-    let block_group_name = request.block_group.name.clone();
-    let references_by_alias = ReferenceAlias::get_references_by_alias(
-        request.conn,
-        vec![block_group_name.clone()],
-        request.history_ref,
-    )
-    .map_err(|error| error.to_string())?;
-    let mut reference_names = HashSet::from([block_group_name.clone()]);
-    reference_names.extend(
-        references_by_alias
-            .into_iter()
-            .filter_map(|(alias, reference)| (reference == block_group_name).then_some(alias)),
-    );
-    Ok(reference_names)
-}
-
-fn indexed_asset_identity(asset: &AnnotationAssetEntry) -> IndexedAssetIdentity {
-    IndexedAssetIdentity {
-        id: asset.id,
-        checksum: asset.checksum,
-        asset_uri: asset.asset_uri.clone(),
-    }
-}
-
-fn indexed_source_identity(entry: &AnnotationFileEntry) -> Option<RegionSearchIndexIdentity> {
-    Some(RegionSearchIndexIdentity {
-        source: indexed_asset_identity(&entry.file_addition),
-        coordinate_index: indexed_asset_identity(entry.index_file_addition.as_ref()?),
-        attribute_index: indexed_asset_identity(entry.attribute_index_file_addition.as_ref()?),
-    })
-}
-
-fn cached_indexed_source<'a>(
-    workspace: &Workspace,
-    entry: &AnnotationFileEntry,
-    cache: &'a mut RegionSearchIndexCache,
-) -> Result<&'a mut IndexedSource, String> {
-    let identity = indexed_source_identity(entry).ok_or_else(|| {
-        format!(
-            "{} has no recorded coordinate and attribute indexes",
-            entry.display_name
-        )
-    })?;
-    let cached = cache.entry(identity).or_insert_with(|| {
-        let result = resolve_annotation_search_paths(workspace, entry)
-            .map_err(|error| error.to_string())
-            .and_then(|paths| {
-                paths
-                    .ok_or_else(|| "recorded annotation search indexes are unavailable".to_string())
-            })
-            .and_then(|paths| {
-                IndexedSource::open(
-                    paths.source_path,
-                    paths.coordinate_index_path,
-                    paths.attribute_index_path,
-                )
-                .map_err(|error| error.to_string())
-            });
-        match result {
-            Ok(indexed_source) => CachedIndexedSource::Open(Box::new(indexed_source)),
-            Err(error) => CachedIndexedSource::Failed(error),
-        }
-    });
-    match cached {
-        CachedIndexedSource::Open(indexed_source) => Ok(indexed_source.as_mut()),
-        CachedIndexedSource::Failed(error) => Err(format!("{}: {error}", entry.display_name)),
-    }
-}
-
-fn query_active_annotation_files(
-    request: &RegionSearchRequest<'_>,
-    query: &str,
-    reference_names: &HashSet<String>,
-    cache: &mut RegionSearchIndexCache,
-    errors: &mut Vec<String>,
-) -> Vec<FileAnnotationRecords> {
-    let mut candidates = Vec::new();
-    for entry in request.annotation_files {
-        if !request
-            .active_annotation_files
-            .contains(&entry.file_addition.id)
-        {
-            continue;
-        }
-        if entry.index_file_addition.is_none() || entry.attribute_index_file_addition.is_none() {
-            continue;
-        }
-        if !matches!(
-            entry.file_addition.file_type,
-            FileTypes::Gff3 | FileTypes::Bed
-        ) {
-            continue;
-        }
-        match query_annotation_file(request.workspace, entry, query, reference_names, cache) {
-            Ok(file_candidates) => candidates.extend(file_candidates),
-            Err(error) => errors.push(error),
-        }
-    }
-    candidates
-}
-
-fn query_annotation_file(
-    workspace: &Workspace,
-    entry: &AnnotationFileEntry,
-    query: &str,
-    reference_names: &HashSet<String>,
-    cache: &mut RegionSearchIndexCache,
-) -> Result<Vec<FileAnnotationRecords>, String> {
-    let indexed_source = cached_indexed_source(workspace, entry, cache)?;
-    let configured_attributes = indexed_source.metadata().attributes.clone();
-    let indexed_references = reference_names
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    let records = indexed_source
-        .query_on_contigs_with_mode(query, &indexed_references, MatchMode::Contains)
-        .map_err(|error| format!("{}: {error}", entry.display_name))?;
-    let query = query.to_lowercase();
-    let configured_attributes = configured_attributes
-        .into_iter()
-        .map(|attribute| attribute.to_lowercase())
-        .collect::<HashSet<_>>();
-    let mut grouped_records = BTreeMap::<String, (String, Vec<String>, HashSet<String>)>::new();
-    for record in records {
-        let annotation_names = record
-            .attributes
-            .iter()
-            .filter(|(attribute, _)| {
-                let attribute = attribute.to_lowercase();
-                attribute != "id" && configured_attributes.contains(&attribute)
-            })
-            .flat_map(|(_, values)| values)
-            .filter(|value| value.to_lowercase().contains(&query))
-            .filter(|value| !value.trim().is_empty())
-            .cloned()
-            .collect::<HashSet<_>>();
-        if annotation_names.is_empty() {
-            continue;
-        }
-
-        let raw_record = match entry.file_addition.file_type {
-            FileTypes::Bed => pad_bed_record(&record.raw_line),
-            FileTypes::Gff3 => record.raw_line,
-            _ => continue,
-        };
-        for annotation_name in annotation_names {
-            let key = annotation_name.to_lowercase();
-            let (_, raw_records, distinct_records) = grouped_records
-                .entry(key)
-                .or_insert_with(|| (annotation_name.clone(), Vec::new(), HashSet::new()));
-            if distinct_records.insert(raw_record.clone()) {
-                raw_records.push(raw_record.clone());
-            }
-        }
-    }
-
-    Ok(grouped_records
-        .into_values()
-        .map(|(annotation_name, raw_records, _)| FileAnnotationRecords {
-            entry: entry.clone(),
-            annotation_name,
-            raw_records,
-        })
-        .collect())
-}
-
-fn pad_bed_record(raw_record: &str) -> String {
-    let mut fields = raw_record.split('\t').collect::<Vec<_>>();
-    while fields.len() < 6 {
-        fields.push(match fields.len() {
-            4 => "0",
-            5 => ".",
-            _ => "",
-        });
-    }
-    fields.join("\t")
-}
-
-fn selected_annotation_records(raw_records: &[String]) -> Vec<u8> {
-    let mut input = Vec::new();
-    for raw_record in raw_records {
-        input.extend_from_slice(raw_record.as_bytes());
-        input.push(b'\n');
-    }
-    input
-}
-
-fn combine_file_annotation_records(
-    name: &str,
-    file_type: FileTypes,
-    mut records: Vec<Annotation>,
-) -> Result<Annotation, String> {
-    if records.len() == 1 {
-        let mut annotation = records
-            .pop()
-            .ok_or_else(|| "annotation has no translated records".to_string())?;
-        annotation.name = name.to_string();
-        return Ok(annotation);
-    }
-
-    let mut annotation = records
-        .first()
-        .cloned()
-        .ok_or_else(|| "annotation has no translated records".to_string())?;
-    let accession = annotation
-        .cached_accession
-        .snapshot()
-        .ok_or_else(|| "translated annotation has no cached accession".to_string())?;
-    let feature_strand = annotation
-        .cached_interval_tree
-        .as_ref()
-        .and_then(|tree| tree.iter_sorted().next())
-        .map(|element| element.value.strand)
-        .unwrap_or(Strand::Unknown);
-
-    if file_type == FileTypes::Gff3 {
-        let attributes = records
-            .iter()
-            .filter_map(|record| record.extra.as_ref())
-            .filter_map(|extra| extra.gff.as_ref())
-            .flat_map(|extra| extra.attributes.iter().cloned())
-            .collect::<Vec<GffAttribute>>();
-        let gff_extra = annotation
-            .extra
-            .get_or_insert_with(AnnotationExtra::default)
-            .gff
-            .get_or_insert_with(Default::default);
-        gff_extra.attributes = attributes;
-    }
-
-    if feature_strand == Strand::Reverse {
-        records.reverse();
-    }
-
-    let mut position = 0_i64;
-    let mut intervals = Vec::new();
-    for record in &records {
-        let interval_tree = record
-            .cached_interval_tree
-            .as_ref()
-            .ok_or_else(|| "translated annotation has no cached intervals".to_string())?;
-        let record_length = interval_tree
-            .iter_sorted()
-            .map(|element| element.range.end)
-            .max()
-            .unwrap_or_default();
-        for element in interval_tree.iter_sorted() {
-            let start = position.saturating_add(element.range.start);
-            let end = position.saturating_add(element.range.end);
-            let mut block = element.value;
-            block.start = start;
-            block.end = end;
-            intervals.push((start..end, block));
-        }
-        position = position.saturating_add(record_length);
-    }
-
-    if intervals.is_empty() {
-        return Err("annotation has no translated intervals".to_string());
-    }
-
-    let interval_tree = Arc::new(
-        intervals
-            .into_iter()
-            .collect::<IntervalTree<i64, NodeIntervalBlock>>(),
-    );
-    let identifier = HashId::convert_str(name);
-    annotation.id = identifier;
-    annotation.name = name.to_string();
-    annotation.accession_id = identifier;
-    annotation.set_cached_interval_tree(Some(Arc::clone(&interval_tree)));
-
-    let mut accession = accession.as_ref().clone();
-    accession.id = identifier;
-    accession.name = name.to_string();
-    accession.set_cached_interval_tree(Some(interval_tree));
-    annotation.set_accession(Arc::new(accession));
-    Ok(annotation)
-}
-
-fn resolve_file_annotation_match(
-    request: &RegionSearchRequest<'_>,
-    region: &Region,
-    file_records: FileAnnotationRecords,
-) -> Result<RegionSearchMatch, String> {
-    let mut translation_context = AnnotationTranslationContext::new(
-        request.conn,
-        request.workspace,
-        request.collection_name,
-        request.sample_name,
-        request.history_ref,
-    )
-    .map_err(|error| error.to_string())?;
-    let input = selected_annotation_records(&file_records.raw_records);
-    let translated_records = match file_records.entry.file_addition.file_type {
-        FileTypes::Gff3 => translate_gff_annotation(&mut translation_context, Cursor::new(input))
-            .collect::<Result<Vec<_>, _>>(),
-        FileTypes::Bed => translate_bed_annotation(&mut translation_context, Cursor::new(input))
-            .collect::<Result<Vec<_>, _>>(),
-        file_type => return Err(format!("unsupported annotation file type: {file_type:?}")),
-    }
-    .map_err(|error| error.to_string())?;
-    let annotation = combine_file_annotation_records(
-        &file_records.annotation_name,
-        file_records.entry.file_addition.file_type,
-        translated_records,
-    )?;
-    let annotation_length = annotation
-        .length(request.conn)
-        .map_err(|error| error.to_string())?;
-    let (start, end) = match (region.start, region.end) {
-        (None, None) => (0, annotation_length),
-        (Some(start), None) => (start, annotation_length),
-        (Some(start), Some(end)) => (start, end),
-        (None, Some(_)) => return Err("invalid relative annotation range".to_string()),
-    };
-    let mut resolved_region =
-        ResolvedGenRegion::from_annotation(request.conn, &annotation, start, end)
-            .map_err(|error| error.to_string())?;
-    resolved_region.block_group = request.block_group.clone();
-    Ok(RegionSearchMatch {
-        label: format!(
-            "{} (file annotation: {})",
-            file_records.annotation_name, file_records.entry.display_name
-        ),
-        target: RegionSearchTarget::Resolved(Box::new(resolved_region)),
-    })
-}
-
-fn resolve_selected_search_match(
-    request: &RegionSearchRequest<'_>,
-    search_match: RegionSearchMatch,
-) -> Result<RegionSearchMatch, String> {
-    let RegionSearchMatch { label, target } = search_match;
-    match target {
-        RegionSearchTarget::Resolved(region) => Ok(RegionSearchMatch {
-            label,
-            target: RegionSearchTarget::Resolved(region),
-        }),
-        RegionSearchTarget::FileAnnotation { region, records } => {
-            resolve_file_annotation_match(request, &region, *records)
-        }
-    }
-}
-
-impl RegionSearchMatch {
-    pub(super) fn needs_selection_resolution(&self) -> bool {
-        matches!(&self.target, RegionSearchTarget::FileAnnotation { .. })
-    }
-
-    fn resolved_region(&self) -> Result<&ResolvedGenRegion, String> {
-        match &self.target {
-            RegionSearchTarget::Resolved(region) => Ok(region.as_ref()),
-            RegionSearchTarget::FileAnnotation { .. } => {
-                Err("file annotation must be resolved before activation".to_string())
-            }
-        }
-    }
-}
-
-pub(super) fn replace_search_overlay(overlays: &mut Vec<GraphOverlay>, span: AnnotationSpan) {
-    remove_search_overlay(overlays);
-    overlays.push(GraphOverlay {
-        content: OverlayContent::Span(span),
-        source: OverlaySource::Search,
-        style: PathStyle::new(Color::LightYellow)
-            .with_line_style(LineStyle::Bold)
-            .with_merge_glyphs(true),
-    });
-}
-
-pub(super) fn remove_search_overlay(overlays: &mut Vec<GraphOverlay>) {
-    overlays.retain(|overlay| !matches!(&overlay.source, OverlaySource::Search));
-}
-
-/// A zero-width region has no span to take a midpoint of, so it resolves to the backing-node
-/// coordinate where the region would sit.
-fn fallback_position_for_empty_span(
-    region: &ResolvedGenRegion,
-    conn: &GraphConnection,
-    workspace: &Workspace,
-) -> Result<(HashId, i64), String> {
-    let midpoint = region
-        .start
-        .saturating_add(region.end.saturating_sub(region.start) / 2);
-    let offset = midpoint.saturating_sub(region.start);
-    let positioned = region
-        .find_graph_positions(conn, workspace, offset, 0)
-        .map_err(|error| format!("failed to locate region on graph: {error}"))?;
-    let position = positioned
-        .start_anchors
-        .and_then(|positions| positions.into_iter().next())
-        .ok_or_else(|| "region did not map to a graph position".to_string())?;
-    Ok((position.graph_node.node_id, position.coordinate()))
-}
-
-/// The base halfway through the span in reading order, as a backing-node coordinate. A reverse
-/// segment counts down from its end, matching `GraphLocus::midpoint`.
-fn span_midpoint(span: &AnnotationSpan) -> Option<(HashId, i64)> {
-    let length: i64 = span
-        .segments
-        .iter()
-        .map(|segment| segment.range.end - segment.range.start)
-        .sum();
-    let mut offset = length / 2;
-    for segment in &span.segments {
-        let width = segment.range.end - segment.range.start;
-        if offset < width {
-            let coordinate = if segment.strand == Strand::Reverse {
-                segment.range.end - 1 - offset
-            } else {
-                segment.range.start + offset
-            };
-            return Some((segment.node_id, coordinate));
-        }
-        offset -= width;
-    }
-    None
-}
-
 /// Move the viewer to a search match and highlight it. The target is a backing-node coordinate,
 /// so the controller locates it itself and a match in a batch the crawl has not reached opens
 /// that batch. The zoom level is left as the user set it.
@@ -842,18 +227,7 @@ pub(super) fn activate_search_match(
     conn: &GraphConnection,
     workspace: &Workspace,
 ) -> Result<(), String> {
-    let region = search_match.resolved_region()?;
-    let span = annotation_span_from_resolved_region(conn, workspace, region)?;
-    let (node_id, coordinate) = if span.segments.is_empty() {
-        fallback_position_for_empty_span(region, conn, workspace)?
-    } else {
-        span_midpoint(&span).ok_or_else(|| "region did not map to a graph position".to_string())?
-    };
-    controller
-        .go_to_coordinate(node_id, coordinate, true)
-        .map_err(|error| format!("region did not map to a graph position: {error}"))?;
-    replace_search_overlay(controller.overlays_mut(), span);
-    Ok(())
+    activate_region(controller, search_match.resolved_region()?, conn, workspace)
 }
 
 #[cfg(test)]
@@ -878,6 +252,7 @@ impl RegionSearchFixture {
             history_ref: None,
             annotation_files: &self.annotation_files,
             active_annotation_files: &self.active_annotation_files,
+            hidden_annotation_groups: &[],
             index_cache: &self.index_cache,
         }
     }
@@ -953,26 +328,21 @@ pub(super) fn search_request_fixture() -> RegionSearchFixture {
 mod tests {
     use std::{collections::HashSet, fs, path::PathBuf};
 
-    use gen_annotations::projection::AnnotationSegment;
-    use gen_core::{HashId, Strand, range::Range, region::Region};
+    use gen_core::{HashId, Strand};
     use gen_models::annotations::AnnotationFileChecksumOverrides;
-    use gen_tui::{highlight_style::PathStyle, layout::VisualDetail};
-    use ratatui::{
-        buffer::Buffer,
-        layout::Rect,
-        style::{Color, Style},
-    };
+    use gen_tui::layout::VisualDetail;
+    use ratatui::{buffer::Buffer, layout::Rect, style::Style};
     use tempfile::tempdir;
 
-    use super::{
-        RegionSearchFixture, RegionSearchMatch, activate_search_match, query_annotation_file,
-        remove_search_overlay, resolve_region_search_matches, resolve_selected_search_match,
-        search_request_fixture, span_midpoint, translate_user_region,
-    };
+    use super::{RegionSearchFixture, activate_search_match, search_request_fixture};
     use crate::views::{
+        annotation_search::{
+            CachedFileIndexes, NameMatch, RegionSearchMatch, indexed_source_identity,
+            query_annotation_file, resolve_region_search_matches, resolve_selected_search_match,
+        },
         annotation_track::{AnnotationSpan, annotation_span_from_resolved_region},
         gen_graph_controller::GenGraphController,
-        graph_overlay::{GraphOverlay, OverlayContent, OverlaySource, PathMembership},
+        graph_overlay::{OverlayContent, OverlaySource},
     };
 
     fn match_for_query(fixture: &RegionSearchFixture, query: &str) -> RegionSearchMatch {
@@ -1233,76 +603,6 @@ mod tests {
             &negative_view_state.overlays()[0].content,
             OverlayContent::Span(span) if span.segments.is_empty()
         ));
-    }
-
-    #[test]
-    fn test_user_region_coordinates_translate_to_zero_based_half_open() {
-        assert_eq!(
-            translate_user_region(&Region::parse("foo:5-10").expect("should parse range")),
-            Region {
-                name: "foo".to_string(),
-                start: Some(4),
-                end: Some(10),
-            }
-        );
-        assert_eq!(
-            translate_user_region(&Region::parse("foo:5-5").expect("should parse single base")),
-            Region {
-                name: "foo".to_string(),
-                start: Some(4),
-                end: Some(5),
-            }
-        );
-        assert_eq!(
-            translate_user_region(&Region::parse("foo:5").expect("should parse point")),
-            Region {
-                name: "foo".to_string(),
-                start: Some(4),
-                end: Some(5),
-            }
-        );
-        assert_eq!(
-            translate_user_region(&Region::parse("foo:5..").expect("should parse open range")),
-            Region {
-                name: "foo".to_string(),
-                start: Some(4),
-                end: None,
-            }
-        );
-        assert_eq!(
-            translate_user_region(&Region::parse("foo").expect("should parse name")),
-            Region {
-                name: "foo".to_string(),
-                start: None,
-                end: None,
-            }
-        );
-        assert_eq!(
-            translate_user_region(&Region::parse("foo:0").expect("should parse zero")),
-            Region {
-                name: "foo".to_string(),
-                start: Some(0),
-                end: Some(0),
-            }
-        );
-        assert_eq!(
-            translate_user_region(&Region::parse("foo:0-5").expect("should parse mixed range")),
-            Region {
-                name: "foo".to_string(),
-                start: Some(0),
-                end: Some(5),
-            }
-        );
-        assert_eq!(
-            translate_user_region(
-                &Region::parse("foo:-5--1").expect("should parse negative range")
-            ),
-            Region {
-                name: "foo".to_string(),
-                start: Some(-5),
-                end: Some(-1),
-            }
-        );
     }
 
     #[test]
@@ -1665,14 +965,14 @@ mod tests {
             .iter()
             .find(|entry| entry.file_addition.id == active_id)
             .expect("should find active annotation file");
-        let active_identity = super::indexed_source_identity(active_entry)
+        let active_identity = indexed_source_identity(active_entry)
             .expect("active file should have recorded indexes");
         let inactive_entry = fixture
             .annotation_files
             .iter()
             .find(|entry| entry.display_name == "inactive.gff3")
             .expect("should find inactive annotation file");
-        let inactive_identity = super::indexed_source_identity(inactive_entry)
+        let inactive_identity = indexed_source_identity(inactive_entry)
             .expect("inactive file should have recorded indexes");
         assert!(fixture.index_cache.borrow().contains_key(&active_identity));
         assert!(
@@ -1711,7 +1011,7 @@ mod tests {
                 .index_cache
                 .borrow()
                 .values()
-                .any(|source| matches!(source, super::CachedIndexedSource::Failed(_)))
+                .any(|source| matches!(source, CachedFileIndexes::Failed(_)))
         );
 
         let active_entry = fixture
@@ -1751,7 +1051,7 @@ mod tests {
         let candidates = query_annotation_file(
             fixture.workspace(),
             entry,
-            "case-contig-marker",
+            ("case-contig-marker", NameMatch::Contains),
             &reference_names,
             &mut cache,
         )
@@ -1788,108 +1088,5 @@ mod tests {
             (span.segments[0].range.start, span.segments[0].range.end),
             (4, 20)
         );
-    }
-
-    #[test]
-    fn test_remove_search_overlay_preserves_path_and_track_overlays() {
-        let span = AnnotationSpan {
-            id: gen_core::HashId::convert_str("overlay-span"),
-            name: "overlay".to_string(),
-            segments: vec![],
-        };
-        let mut overlays = vec![
-            GraphOverlay {
-                content: OverlayContent::Span(span.clone()),
-                source: OverlaySource::Track("gff".to_string()),
-                style: PathStyle::new(Color::Cyan),
-            },
-            GraphOverlay {
-                content: OverlayContent::Path(PathMembership::default()),
-                source: OverlaySource::Path,
-                style: PathStyle::new(Color::Blue),
-            },
-            GraphOverlay {
-                content: OverlayContent::Span(span),
-                source: OverlaySource::Adhoc,
-                style: PathStyle::new(Color::Yellow),
-            },
-            GraphOverlay {
-                content: OverlayContent::Span(AnnotationSpan {
-                    id: gen_core::HashId::convert_str("search-span"),
-                    name: "search".to_string(),
-                    segments: vec![],
-                }),
-                source: OverlaySource::Search,
-                style: PathStyle::new(Color::LightYellow),
-            },
-        ];
-
-        remove_search_overlay(&mut overlays);
-
-        assert_eq!(overlays.len(), 3);
-        assert!(
-            overlays
-                .iter()
-                .any(|overlay| matches!(overlay.source, OverlaySource::Track(_)))
-        );
-        assert!(
-            overlays
-                .iter()
-                .any(|overlay| matches!(overlay.source, OverlaySource::Path))
-        );
-        assert!(
-            overlays
-                .iter()
-                .any(|overlay| matches!(overlay.source, OverlaySource::Adhoc))
-        );
-        assert!(
-            !overlays
-                .iter()
-                .any(|overlay| matches!(overlay.source, OverlaySource::Search))
-        );
-    }
-
-    fn span_of(segments: Vec<(&str, i64, i64, Strand)>) -> AnnotationSpan {
-        AnnotationSpan {
-            id: HashId::convert_str("span"),
-            name: String::new(),
-            segments: segments
-                .into_iter()
-                .map(|(label, start, end, strand)| AnnotationSegment {
-                    node_id: HashId::convert_str(label),
-                    range: Range { start, end },
-                    strand,
-                })
-                .collect(),
-        }
-    }
-
-    #[test]
-    fn test_span_midpoint_counts_down_from_the_end_of_a_reverse_segment() {
-        let forward = span_of(vec![("a", 4, 10, Strand::Forward)]);
-        let reverse = span_of(vec![("a", 4, 10, Strand::Reverse)]);
-        let odd_reverse = span_of(vec![("a", 4, 9, Strand::Reverse)]);
-
-        assert_eq!(span_midpoint(&forward), Some((HashId::convert_str("a"), 7)));
-        assert_eq!(span_midpoint(&reverse), Some((HashId::convert_str("a"), 6)));
-        assert_eq!(
-            span_midpoint(&odd_reverse),
-            Some((HashId::convert_str("a"), 6))
-        );
-    }
-
-    #[test]
-    fn test_span_midpoint_walks_segments_in_reading_order() {
-        let span = span_of(vec![
-            ("a", 0, 3, Strand::Forward),
-            ("b", 10, 15, Strand::Forward),
-        ]);
-
-        assert_eq!(span_midpoint(&span), Some((HashId::convert_str("b"), 11)));
-    }
-
-    #[test]
-    fn test_span_midpoint_is_none_for_an_empty_span() {
-        assert_eq!(span_midpoint(&span_of(Vec::new())), None);
     }
 }

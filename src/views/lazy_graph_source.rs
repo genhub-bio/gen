@@ -251,7 +251,10 @@ impl ProjectedGraphSource {
                 .viewer_connection
                 .open()
                 .map_err(|error| error.to_string())?;
-            self.is_circular = Some(block_group_is_circular(&connection, &self.block_group_id));
+            self.is_circular = Some(block_group_is_circular(
+                &connection.lock(),
+                &self.block_group_id,
+            ));
             for node in graph.nodes() {
                 self.raw_graph.add_node(node);
             }
@@ -265,7 +268,7 @@ impl ProjectedGraphSource {
                         .collect(),
                 );
             }
-            self.port_source = Some(PortGraphSource::new(
+            self.port_source = Some(PortGraphSource::with_shared_connection(
                 connection,
                 self.block_group_id,
                 self.prune,

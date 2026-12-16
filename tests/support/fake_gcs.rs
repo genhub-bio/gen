@@ -36,6 +36,7 @@ struct ObjectStore {
 pub struct FakeGcsServer {
     endpoint: String,
     stopped: Arc<AtomicBool>,
+    #[cfg(test)]
     store: Arc<Mutex<ObjectStore>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -82,6 +83,7 @@ impl FakeGcsServer {
         Self {
             endpoint: format!("http://{address}"),
             stopped,
+            #[cfg(test)]
             store,
             worker: Some(worker),
         }
@@ -97,6 +99,7 @@ impl FakeGcsServer {
             prefix,
             project: project.to_string(),
             endpoint: self.endpoint.clone(),
+            #[cfg(test)]
             store: Arc::clone(&self.store),
         };
         database.initialize_container();
@@ -110,10 +113,12 @@ pub struct FakeGcsDatabase {
     prefix: String,
     project: String,
     endpoint: String,
+    #[cfg(test)]
     store: Arc<Mutex<ObjectStore>>,
 }
 
 impl FakeGcsDatabase {
+    #[cfg(test)]
     pub fn write_request_count(&self) -> u64 {
         self.store
             .lock()
@@ -121,6 +126,7 @@ impl FakeGcsDatabase {
             .write_request_count
     }
 
+    #[cfg(test)]
     pub fn set_writes_denied(&self, denied: bool) {
         self.store
             .lock()
@@ -128,6 +134,7 @@ impl FakeGcsDatabase {
             .writes_denied = denied;
     }
 
+    #[cfg(test)]
     pub fn storage(&self) -> Storage {
         Storage::google_json_with_endpoint(
             &self.project,

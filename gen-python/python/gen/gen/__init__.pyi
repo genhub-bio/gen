@@ -133,8 +133,8 @@ class Asset:
     def logical_path(self) -> typing.Optional[builtins.str]:
         r"""
         Repository-relative path used for this asset in the materialized workspace, including
-        parent directories. Unlike `name`, it identifies the checked-out file in the workspace;
-        `path` continues to identify the archived copy inside `.gen`.
+        parent directories. Unlike `name`, it identifies the checked-out file in the
+        workspace; `path` continues to identify the archived copy inside ``.gen``.
         """
     @property
     def size(self) -> typing.Optional[builtins.int]:
@@ -734,7 +734,7 @@ class Repository:
         Resolves a Dolt ref, including a remote-tracking ref, to its immutable commit hash.
 
         Remote-tracking refs are not returned by `get_branches()`. Use the fully qualified form,
-        such as `refs/remotes/origin/main`, to distinguish one from a local branch with the same
+        such as ``refs/remotes/origin/main``, to distinguish one from a local branch with the same
         shorthand name. The returned hash stays fixed even when the ref later advances.
 
         # Errors
@@ -895,7 +895,7 @@ class Repository:
         The file is kept as it is, not imported as sequence data. Use it for notes, protocols, plate
         maps or any other file that belongs with the sequences. `Asset.save_as` writes a readable
         copy under a name you choose. Adding an unchanged file again fails unless
-        `allow_no_changes=True`, which returns the existing asset.
+        ``allow_no_changes=True``, which returns the existing asset.
 
         Parameters
         ----------
@@ -975,6 +975,21 @@ class Repository:
         >>> before = repo.get_operations(limit=1)[0]
         >>> graph.delete("demo:4-8")
         >>> repo.reset(before)  # the deletion is gone
+        """
+    def plot_diff(
+        self,
+        query: str | HashId | Operation,
+        base: str | HashId | Operation | None = None,
+        *,
+        rows: typing.Optional[builtins.int] = None,
+        cols: typing.Optional[builtins.int] = None,
+        interactive: builtins.bool = True,
+        scale: builtins.int = 2,
+    ) -> typing.Any:
+        r"""
+        Plot changes introduced by a committed operation relative to its first parent.
+        Pass a base ref to show the changes since the merge base of the two revisions.
+        Page through changed graphs or use ``interactive=False`` for the first page as a PNG.
         """
     def import_annotations(
         self,
@@ -1327,13 +1342,13 @@ class Repository:
         r"""
         Opens a GenHub graph directly through a scoped read capability, without cloning it.
 
-        `path` holds local Gen configuration and the credential-free name of the registered graph
+        ``path`` holds local Gen configuration and the credential-free name of the registered graph
         VFS. The graph's bearer URL stays inside its connection owner for the lifetime of this
         repository. This entry point is available to the browser-cloud build.
 
         # Errors
 
-        Raises `ValueError` if the workspace already contains a `.gen` directory, or
+        Raises `ValueError` if the workspace already contains a ``.gen`` directory, or
         `RuntimeError` if capability acquisition, graph opening, or branch selection fails.
         """
     def set_browser_asset_source(
@@ -2381,7 +2396,11 @@ class SequenceGraph:
         >>> graph.locus(4, 8).sequence
         'CCCC'
         """
-    def region(self, region: builtins.str) -> Locus:
+    def region(
+        self,
+        region: builtins.str,
+        annotation_files: typing.Optional[typing.Sequence[builtins.str]] = None,
+    ) -> Locus:
         r"""
         The `Locus` a region string names, without editing anything.
 
@@ -2389,10 +2408,18 @@ class SequenceGraph:
         half-open interval along its current path. Use the result to read ``.sequence``, to pass to
         an editing method, or to move a widget with ``go_to()``.
 
+        Names are looked up in the database. To also find a name from an imported GFF3 or BED
+        file, list the file in ``annotation_files``. A file says which sequence its coordinates are
+        on but not which sample, so listing it asserts that it fits this sequence graph. The name
+        must match exactly, and coordinates after it (``"thrA:0-10"``) count from the start of the
+        annotation.
+
         Parameters
         ----------
         region : str
-            The region, such as ``"chr1:100-110"``.
+            The region, such as ``"chr1:100-110"`` or ``"thrA"``.
+        annotation_files : list of str, optional
+            Imported annotation files to search by name, under the names they were imported as.
 
         Returns
         -------
@@ -2518,6 +2545,22 @@ class SequenceGraph:
         >>> nx_graph = graph.to_networkx()
         >>> networkx.is_directed_acyclic_graph(nx_graph)
         True
+        """
+    def plot_diff(
+        self,
+        base_sample: builtins.str,
+        *,
+        rows: typing.Optional[builtins.int] = None,
+        cols: typing.Optional[builtins.int] = None,
+        interactive: builtins.bool = True,
+        scale: builtins.int = 2,
+    ) -> typing.Any:
+        r"""
+        Compare this graph with the same graph in another sample of its collection.
+        The insertion accent (+) marks elements unique to this sample. The deletion
+        accent (-) marks those unique to
+        ``base_sample``. Disconnected regions appear on separate pages.
+        Pass ``interactive=False`` to return a PNG of the first page.
         """
     def export_fasta(
         self, filename: builtins.str, all_sequences: builtins.bool = False

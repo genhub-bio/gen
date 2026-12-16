@@ -1486,6 +1486,7 @@ dependencies = [
  "md-5 0.10.6",
  "noodles",
  "once_cell",
+ "parking_lot",
  "petgraph 0.6.5",
  "png",
  "postcard",

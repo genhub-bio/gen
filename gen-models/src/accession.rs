@@ -715,12 +715,24 @@ impl AccessionNode {
         conn: &GraphConnection,
         accession_ids: &[HashId],
     ) -> Result<HashMap<HashId, Vec<AccessionNode>>, ModelSelectError> {
+        Self::query_accessions_at(conn, accession_ids, None)
+    }
+
+    /// The nodes of every listed accession in one query, each in path order, as of `history_ref`.
+    /// A viewer loading a whole annotation group uses this instead of a query per accession,
+    /// which is costly on a graph read through the cloud.
+    pub fn query_accessions_at(
+        conn: &GraphConnection,
+        accession_ids: &[HashId],
+        history_ref: Option<&str>,
+    ) -> Result<HashMap<HashId, Vec<AccessionNode>>, ModelSelectError> {
         if accession_ids.is_empty() {
             return Ok(HashMap::new());
         }
 
         let nodes = AccessionNode::select(conn)
             .accession_id_in(accession_ids.iter().copied())
+            .with_ref(history_ref)
             .order_by(AccessionNodeSelect::AccessionId, Direction::Asc)
             .order_by(AccessionNodeSelect::IndexInPath, Direction::Asc)
             .load()?;
@@ -934,6 +946,36 @@ mod tests {
 
         let deserialized = AccessionNode::read_capnp(root.into_reader());
         assert_eq!(accession_node, deserialized);
+    }
+
+    #[test]
+    fn test_query_accessions_at_loads_each_accession_in_path_order() {
+        let conn = &get_connection(None).unwrap();
+        let (_bg, path) = setup_block_group(conn);
+        let first = BlockGroup::add_accession(conn, &path, "first", 5, 15).unwrap();
+        let second = BlockGroup::add_accession(conn, &path, "second", 0, 10).unwrap();
+        let missing = HashId::convert_str("missing accession");
+
+        let nodes = AccessionNode::query_accessions_at(conn, &[first.id, second.id, missing], None)
+            .expect("should load the accession nodes");
+
+        assert_eq!(nodes.len(), 2);
+        for accession in [&first, &second] {
+            let batched = &nodes[&accession.id];
+            let single = Accession::get_nodes_by_id(conn, &accession.id, None);
+            assert_eq!(batched, &single);
+            assert!(!batched.is_empty());
+            assert!(
+                batched
+                    .windows(2)
+                    .all(|pair| pair[0].index_in_path < pair[1].index_in_path)
+            );
+        }
+        assert!(
+            AccessionNode::query_accessions_at(conn, &[], None)
+                .expect("should accept no accessions")
+                .is_empty()
+        );
     }
 
     #[test]

@@ -4413,8 +4413,8 @@ mod tests {
         match error {
             SqlError::SqliteFailure(sqlite_error, _) => assert_eq!(
                 sqlite_error.extended_code,
-                rusqlite::ffi::SQLITE_ERROR,
-                "Dolt currently collapses the staged GCS authorization failure"
+                rusqlite::ffi::SQLITE_IOERR_AUTH,
+                "denied staged GCS writes should retain their authorization error code"
             ),
             other => panic!("expected a failed Dolt commit, got {other:?}"),
         }

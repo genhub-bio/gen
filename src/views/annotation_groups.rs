@@ -133,6 +133,49 @@ pub fn annotation_group_names(
         .collect()
 }
 
+/// One side of a comparison: the block group whose annotation groups, inherited ones
+/// included, a diff page shows, and the revision the side is read at.
+#[derive(Clone, Debug)]
+pub struct DiffAnnotationSource {
+    pub block_group: BlockGroup,
+    pub history_ref: Option<String>,
+}
+
+/// The annotation groups of every side of a comparison, each with the revision its
+/// annotations are read at. Annotations are stored on nodes, so a group projects onto the
+/// diff graph's nodes whichever side drew them, the other side's own nodes included.
+#[derive(Clone, Debug, Default)]
+pub struct DiffAnnotationGroups {
+    pub entries: Vec<AnnotationGroupEntry>,
+    /// The revision to read each entry's annotations at, by entry id.
+    pub history_refs: HashMap<String, Option<String>>,
+}
+
+impl DiffAnnotationGroups {
+    /// Load the groups of `sources` in order. A group both sides list is read at the first
+    /// side's revision, so callers put the side the diff is drawn for first.
+    pub fn load(conn: &GraphConnection, sources: &[DiffAnnotationSource]) -> Self {
+        let mut groups = Self::default();
+        for source in sources {
+            let entries = load_annotation_group_entries(
+                conn,
+                &source.block_group,
+                source.history_ref.as_deref(),
+            );
+            for entry in entries {
+                if groups.history_refs.contains_key(&entry.id) {
+                    continue;
+                }
+                groups
+                    .history_refs
+                    .insert(entry.id.clone(), source.history_ref.clone());
+                groups.entries.push(entry);
+            }
+        }
+        groups
+    }
+}
+
 fn origin_rank(origin: AnnotationGroupOrigin) -> usize {
     match origin {
         AnnotationGroupOrigin::CurrentSample => 0,

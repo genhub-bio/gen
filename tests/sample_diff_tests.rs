@@ -11,7 +11,7 @@ use gen_diff::{
     sample::{SampleDiff, build_sample_diff},
 };
 use gen_models::{db::DbContext, node::Node};
-use ratatui::style::Color;
+use gen_tui::theme::current_theme;
 
 fn simple_vcf_sample_diff(query_name: &str, base_name: &str) -> (TestContext, SampleDiff) {
     let context = setup_gen();
@@ -168,8 +168,8 @@ fn test_query_foo_base_unknown_marks_unknown_insertion_removed() {
         component
             .highlighted_nodes
             .iter()
-            .any(|(_, color)| *color == Color::Red),
-        "removed base-only sequence should use the existing red diff highlight"
+            .any(|(_, color)| *color == current_theme()[0x08]),
+        "removed base-only sequence should use the theme’s removal accent"
     );
     assert!(
         !component.highlighted_edges.iter().any(|(edge, _)| {
@@ -201,7 +201,7 @@ fn test_reversing_query_and_base_marks_unknown_insertion_added() {
 }
 
 /// Every edge that touches a node only one side has must be lit like that node, so a removed
-/// node is flanked by red edges and an added node by green ones.
+/// node and an added node are flanked by edges in their respective theme colors.
 fn assert_edges_flanking_changed_nodes_match(diff: &SampleDiff, expected_changed: usize) {
     let component = build_diff_graph_component(&diff.graph, String::new());
     let mut checked = 0;
@@ -209,8 +209,8 @@ fn assert_edges_flanking_changed_nodes_match(diff: &SampleDiff, expected_changed
         let expected = [source.change.kind, target.change.kind]
             .into_iter()
             .find_map(|kind| match kind {
-                DiffChangeKind::Added => Some(Color::Green),
-                DiffChangeKind::Removed => Some(Color::Red),
+                DiffChangeKind::Added => Some(current_theme()[0x0B]),
+                DiffChangeKind::Removed => Some(current_theme()[0x08]),
                 _ => None,
             });
         let Some(expected) = expected else {

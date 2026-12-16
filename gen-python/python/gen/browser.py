@@ -13,7 +13,7 @@ import tempfile
 import unicodedata
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 from urllib.parse import unquote, urljoin, urlsplit
 
@@ -39,6 +39,17 @@ _CONTROL_COMM_TARGET = "genhub.notebook.control"
 _CONTENTS_RESERVED_COMPONENTS = {".git"}
 _CONTENTS_DATABASE_NAMES = {"default.db", "gen.db"}
 _CONTENTS_OUTSIDE_ROOT_COMPONENTS = (".gen", "outside_root")
+
+
+def _clear_browser_asset_source(repository: Any | None) -> None:
+    if repository is None:
+        return
+    try:
+        clear_asset_source = getattr(repository, "clear_browser_asset_source", None)
+        if callable(clear_asset_source):
+            clear_asset_source()
+    except Exception:
+        pass
 
 
 def _parse_contents_timestamp(value: Any) -> datetime | None:
@@ -123,6 +134,14 @@ def _safe_contents_name(value: Any) -> bool:
     except NotebookSessionError:
         return False
     return True
+
+
+def _is_within_directory(path: PurePath, directory: PurePath) -> bool:
+    if path.is_relative_to(directory):
+        return True
+
+    # Windows may spell the same directory with an 8.3 alias or verbatim prefix.
+    return any(os.path.samefile(parent, directory) for parent in path.parents)
 
 
 def _asset_identity(asset: Any) -> str:
@@ -488,19 +507,16 @@ class NotebookSession:
                 stream.close_local()
         else:
             for stream in tuple(self._active_streams):
-                loop.create_task(stream.close())
+                if stream._local_stream is not None:
+                    stream.close_local()
+                else:
+                    loop.create_task(stream.close())
         self._file_catalog.clear()
         self._file_refs_hash = None
         self._manifest_loaded_hash = None
         self._published_file_metadata.clear()
-        clear_asset_source = getattr(
-            self.repository, "clear_browser_asset_source", None
-        )
-        if callable(clear_asset_source):
-            try:
-                clear_asset_source()
-            except Exception:
-                pass
+        _clear_browser_asset_source(self.repository)
+        self.repository = None
         self._asset_source_ref = None
         for session_comm in (comm, control_comm):
             if session_comm is None:
@@ -1089,7 +1105,9 @@ class NotebookSession:
                 return None
             assets_root = (Path(self.repository.gen_dir) / "assets").resolve()
             resolved = local_path.resolve(strict=True)
-            if not resolved.is_file() or not resolved.is_relative_to(assets_root):
+            if not resolved.is_file() or not _is_within_directory(
+                resolved, assets_root
+            ):
                 raise NotebookSessionError(
                     "Local asset path is outside repository storage"
                 )
@@ -1385,6 +1403,8 @@ class NotebookSession:
         if notebook_path is not None:
             notebook_path = _validate_notebook_path(notebook_path)
         temporary_directory = tempfile.TemporaryDirectory(prefix="gen-notebook-")
+        repository = None
+        session = None
         try:
             from . import Repository
 
@@ -1414,10 +1434,16 @@ class NotebookSession:
                 temporary_directory,
                 notebook_path,
             )
+            repository = None
             session._record_published_ref(base_commit, source_branch)
             return session
         except Exception as error:
-            temporary_directory.cleanup()
+            if session is not None:
+                session.close()
+            else:
+                _clear_browser_asset_source(repository)
+                repository = None
+                temporary_directory.cleanup()
             if isinstance(error, NotebookSessionError):
                 raise
             raise NotebookSessionError(
