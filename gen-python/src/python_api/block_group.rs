@@ -865,11 +865,11 @@ impl PySequenceGraph {
     ///
     /// The reference keeps its original coordinates even after edits retire its route.
     fn export_reference_fasta(&self, filename: String) -> PyResult<()> {
-        let ctx = self.require_context("export_reference_fasta()")?;
-        let conn = ctx.graph().conn();
+        let context = self.require_context("export_reference_fasta()")?;
+        let connection = context.graph().conn();
         export_fasta(
-            conn,
-            ctx.workspace(),
+            connection,
+            context.workspace(),
             &self.collection_name,
             Some(&self.sample_name),
             &PathBuf::from(&filename),
@@ -1213,24 +1213,24 @@ impl PySequenceGraph {
             .collect();
         dict.set_item("nodes", nodes)?;
         let edges = PyDict::new(py);
-        for (src, dst, edge_weights) in graph.all_edges() {
+        for (source, target, edge_weights) in graph.all_edges() {
             let weights: PyResult<Vec<_>> = edge_weights
                 .iter()
-                .map(|w| {
-                    let d = PyDict::new(py);
-                    d.set_item("edge_id", PyHashId::new(w.edge_id))?;
-                    d.set_item("source_strand", w.source_strand.to_string())?;
-                    d.set_item("target_strand", w.target_strand.to_string())?;
-                    d.set_item("chromosome_index", w.chromosome_index)?;
-                    d.set_item("phased", w.phased)?;
-                    Ok(d)
+                .map(|weight| {
+                    let dictionary = PyDict::new(py);
+                    dictionary.set_item("edge_id", PyHashId::new(weight.edge_id))?;
+                    dictionary.set_item("source_strand", weight.source_strand.to_string())?;
+                    dictionary.set_item("target_strand", weight.target_strand.to_string())?;
+                    dictionary.set_item("chromosome_index", weight.chromosome_index)?;
+                    dictionary.set_item("phased", weight.phased)?;
+                    Ok(dictionary)
                 })
                 .collect();
             edges.set_item(
                 (
-                    PyGraphNode::new(src.node_id, src.sequence_start, src.sequence_end)
+                    PyGraphNode::new(source.node_id, source.sequence_start, source.sequence_end)
                         .with_context(self.context.clone()),
-                    PyGraphNode::new(dst.node_id, dst.sequence_start, dst.sequence_end)
+                    PyGraphNode::new(target.node_id, target.sequence_start, target.sequence_end)
                         .with_context(self.context.clone()),
                 ),
                 weights?,

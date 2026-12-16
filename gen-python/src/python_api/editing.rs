@@ -2387,13 +2387,21 @@ assert len(repo.get_operations()) == count
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["AAATTGGCCC"]));
-            assert_eq!(fixture.path_sequence(), "AAACCC");
+            assert_eq!(
+                fixture.path_sequence(),
+                "AAACCC",
+                "the edit should preserve the imported reference sequence"
+            );
 
             fixture
                 .edit(second, EditKind::Replace, "CA")
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             assert_eq!(fixture.sequences(), strings(&["AAACAGGCCC"]));
-            assert_eq!(fixture.path_sequence(), "AAACCC");
+            assert_eq!(
+                fixture.path_sequence(),
+                "AAACCC",
+                "the edit should preserve the imported reference sequence"
+            );
         }
 
         #[test]
@@ -2408,7 +2416,11 @@ assert len(repo.get_operations()) == count
                 .unwrap_or_else(|error| panic!("{}", error_message(error)))
                 .expect("should return the replacement");
             assert_eq!(fixture.sequences(), strings(&["AAATTCCC"]));
-            assert_eq!(fixture.path_sequence(), "AAACCC");
+            assert_eq!(
+                fixture.path_sequence(),
+                "AAACCC",
+                "the edit should preserve the imported reference sequence"
+            );
 
             fixture
                 .edit(replacement, EditKind::Delete, "")
@@ -2442,7 +2454,11 @@ assert len(repo.get_operations()) == count
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["AAAGCTCCC"]));
-            assert_eq!(fixture.path_sequence(), "AAACCC");
+            assert_eq!(
+                fixture.path_sequence(),
+                "AAACCC",
+                "the edit should preserve the imported reference sequence"
+            );
         }
 
         #[test]
@@ -2457,7 +2473,11 @@ assert len(repo.get_operations()) == count
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["AATTCC"]));
-            assert_eq!(fixture.path_sequence(), "AAACCC");
+            assert_eq!(
+                fixture.path_sequence(),
+                "AAACCC",
+                "the edit should preserve the imported reference sequence"
+            );
         }
 
         #[test]
@@ -2558,7 +2578,11 @@ assert len(repo.get_operations()) == count
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["ABCDXYIJKL"]));
-            assert_eq!(fixture.path_sequence(), "ABCDEFGHIJKL");
+            assert_eq!(
+                fixture.path_sequence(),
+                "ABCDEFGHIJKL",
+                "the edit should preserve the imported reference sequence"
+            );
         }
 
         /// A stacked alternative is a node of its own, so the base in front of its start is
@@ -2767,13 +2791,25 @@ assert len(repo.get_operations()) == count
                     false,
                 )
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
-            assert_eq!(path_count(&fixture), before);
-            assert_eq!(fixture.path_sequence(), "ABCDEFGHMNOP");
+            assert_eq!(
+                path_count(&fixture),
+                before,
+                "the edit should preserve the number of stored paths"
+            );
+            assert_eq!(
+                fixture.path_sequence(),
+                "ABCDEFGHMNOP",
+                "the edit should preserve the imported reference sequence"
+            );
 
             fixture
                 .edit(inserted, EditKind::Delete, "")
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
-            assert_eq!(path_count(&fixture), before);
+            assert_eq!(
+                path_count(&fixture),
+                before,
+                "the edit should preserve the number of stored paths"
+            );
             assert_eq!(fixture.path_sequence(), "ABCDEFGHMNOP");
         }
 
@@ -2818,9 +2854,19 @@ assert len(repo.get_operations()) == count
             let final_edge_ids = Path::edge_ids_for_path(conn, &final_path.id, None);
 
             assert_eq!(first_edge_ids, final_edge_ids);
-            assert_eq!(first_path.id, final_path.id);
-            assert_eq!(intermediate_path.id, final_path.id);
-            assert_eq!(fixture.path_sequence(), "ABCDEFGHMNOP");
+            assert_eq!(
+                first_path.id, final_path.id,
+                "repeated edits should preserve the reference path ID"
+            );
+            assert_eq!(
+                intermediate_path.id, final_path.id,
+                "repeated edits should preserve the reference path ID"
+            );
+            assert_eq!(
+                fixture.path_sequence(),
+                "ABCDEFGHMNOP",
+                "the edit should preserve the imported reference sequence"
+            );
         }
 
         #[test]
@@ -2863,7 +2909,11 @@ assert len(repo.get_operations()) == count
 
             let conn = fixture.context.graph().conn();
             let paths = Path::query_for_collection_and_sample(conn, "collection", "sample");
-            assert_eq!(paths.len(), 1);
+            assert_eq!(
+                paths.len(),
+                1,
+                "the edit should preserve the number of stored paths"
+            );
             for path in paths {
                 let edge_ids = Path::edge_ids_for_path(conn, &path.id, None);
                 Path::validate_edges(conn, &edge_ids, &fixture.graph.id)
@@ -3030,7 +3080,11 @@ assert len(repo.get_operations()) == count
                 fixture.sequences(),
                 strings(&["ABCDXYEFGHMNOP", "ABCDXYIJKLMNOP"])
             );
-            assert_eq!(fixture.path_sequence(), "ABCDEFGHMNOP");
+            assert_eq!(
+                fixture.path_sequence(),
+                "ABCDEFGHMNOP",
+                "the edit should preserve the imported reference sequence"
+            );
         }
 
         #[test]
@@ -3056,8 +3110,16 @@ assert len(repo.get_operations()) == count
             let expected = strings(&["ABCDEFGHXYMNOP", "ABCDIJKLXYMNOP"]);
             assert_eq!(before.sequences(), expected);
             assert_eq!(after.sequences(), expected);
-            assert_eq!(before.path_sequence(), "ABCDEFGHMNOP");
-            assert_eq!(after.path_sequence(), "ABCDEFGHMNOP");
+            assert_eq!(
+                before.path_sequence(),
+                "ABCDEFGHMNOP",
+                "the edit should preserve the imported reference sequence"
+            );
+            assert_eq!(
+                after.path_sequence(),
+                "ABCDEFGHMNOP",
+                "the edit should preserve the imported reference sequence"
+            );
         }
 
         #[test]
@@ -3076,7 +3138,11 @@ assert len(repo.get_operations()) == count
                 fixture.sequences(),
                 strings(&["ABXYCDEFGHMNOP", "ABXYCDIJKLMNOP"])
             );
-            assert_eq!(fixture.path_sequence(), "ABCDEFGHMNOP");
+            assert_eq!(
+                fixture.path_sequence(),
+                "ABCDEFGHMNOP",
+                "the edit should preserve the imported reference sequence"
+            );
         }
 
         /// `ABCD` reads into `MNOP` directly as well as through `EFGH`, as after a deletion.
@@ -3105,7 +3171,11 @@ assert len(repo.get_operations()) == count
                 fixture.sequences(),
                 strings(&["ABCDXYEFGHMNOP", "ABCDXYMNOP"])
             );
-            assert_eq!(fixture.path_sequence(), "ABCDEFGHMNOP");
+            assert_eq!(
+                fixture.path_sequence(),
+                "ABCDEFGHMNOP",
+                "the edit should preserve the imported reference sequence"
+            );
         }
 
         #[test]
@@ -3159,7 +3229,11 @@ assert len(repo.get_operations()) == count
                 HashSet::from([INDETERMINATE_CHROMOSOME_INDEX])
             );
             assert_eq!(fixture.sequences(), strings(&["ABCDXYEFGH"]));
-            assert_eq!(fixture.path_sequence(), "ABCDEFGH");
+            assert_eq!(
+                fixture.path_sequence(),
+                "ABCDEFGH",
+                "the edit should preserve the imported reference sequence"
+            );
         }
 
         /// One inserted node shared by parts that never meet lets each part's start read into the
@@ -3180,7 +3254,11 @@ assert len(repo.get_operations()) == count
                 fixture.sequences(),
                 strings(&["ABCDXYEFGH", "ABCDXYMNOP", "IJKLXYEFGH", "IJKLXYMNOP"])
             );
-            assert_eq!(fixture.path_sequence(), "ABCDEFGH");
+            assert_eq!(
+                fixture.path_sequence(),
+                "ABCDEFGH",
+                "the edit should preserve the imported reference sequence"
+            );
         }
 
         #[test]
@@ -3199,7 +3277,11 @@ assert len(repo.get_operations()) == count
                 fixture.sequences(),
                 strings(&["ABCDXYEFGHMNOP", "ABCDIJKLMNOP"])
             );
-            assert_eq!(fixture.path_sequence(), "ABCDEFGHMNOP");
+            assert_eq!(
+                fixture.path_sequence(),
+                "ABCDEFGHMNOP",
+                "the edit should preserve the imported reference sequence"
+            );
         }
 
         #[test]
@@ -3392,7 +3474,11 @@ assert len(repo.get_operations()) == count
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["XYABCDEFGHWZ"]));
-            assert_eq!(fixture.path_sequence(), "ABCDEFGH");
+            assert_eq!(
+                fixture.path_sequence(),
+                "ABCDEFGH",
+                "the edit should preserve the imported reference sequence"
+            );
         }
 
         #[test]
@@ -3415,7 +3501,11 @@ assert len(repo.get_operations()) == count
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["ABCDWZXYEFGH"]));
-            assert_eq!(fixture.path_sequence(), "ABCDEFGH");
+            assert_eq!(
+                fixture.path_sequence(),
+                "ABCDEFGH",
+                "the edit should preserve the imported reference sequence"
+            );
         }
 
         #[test]
@@ -3440,7 +3530,11 @@ assert len(repo.get_operations()) == count
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["ABCDXYWZEFGH"]));
-            assert_eq!(fixture.path_sequence(), "ABCDEFGH");
+            assert_eq!(
+                fixture.path_sequence(),
+                "ABCDEFGH",
+                "the edit should preserve the imported reference sequence"
+            );
         }
 
         #[test]
@@ -3640,7 +3734,11 @@ assert len(repo.get_operations()) == count
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["ABCDXYIJKL"]));
-            assert_eq!(fixture.path_sequence(), "ABCDEFGHIJKL");
+            assert_eq!(
+                fixture.path_sequence(),
+                "ABCDEFGHIJKL",
+                "the edit should preserve the imported reference sequence"
+            );
             let graph = current_graph(&fixture.context, &fixture.graph.id)
                 .expect("should read the edited graph");
             let inserted_block = graph
@@ -3676,7 +3774,11 @@ assert len(repo.get_operations()) == count
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["GTAAAGTC"]));
-            assert_eq!(fixture.path_sequence(), "AAAC");
+            assert_eq!(
+                fixture.path_sequence(),
+                "AAAC",
+                "the edit should preserve the imported reference sequence"
+            );
             // The reverse strand reads G (the last position), AC, TTT, AC.
             assert_eq!(reverse_complement(b"GTAAAGTC"), b"GACTTTAC");
             assert_eq!(inserted.slices[0].strand, Strand::Reverse);

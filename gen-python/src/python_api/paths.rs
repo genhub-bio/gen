@@ -68,12 +68,15 @@ fn store_history(
     // cut port even when both terminal edges are shared with the selection.
     let mut spans = HashMap::new();
     for pair in backbone.windows(2) {
-        let into = &available[&pair[0]];
-        let out = &available[&pair[1]];
+        let incoming_edge = &available[&pair[0]];
+        let outgoing_edge = &available[&pair[1]];
         spans
-            .entry(into.target_node_id)
+            .entry(incoming_edge.target_node_id)
             .or_insert_with(Vec::new)
-            .push((into.target_coordinate, out.source_coordinate));
+            .push((
+                incoming_edge.target_coordinate,
+                outgoing_edge.source_coordinate,
+            ));
     }
     let mut markers = HashSet::new();
     for id in ids {
@@ -180,6 +183,7 @@ impl PySequenceGraph {
             .collect())
     }
 
+    #[tracing::instrument(skip_all, fields(path_count = paths.len()))]
     fn _materialize_paths(
         &self,
         paths: Vec<(String, Vec<PyHashId>, String)>,
