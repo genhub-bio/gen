@@ -133,8 +133,8 @@ class Asset:
     def logical_path(self) -> typing.Optional[builtins.str]:
         r"""
         Repository-relative path used for this asset in the materialized workspace, including
-        parent directories. Unlike `name`, it identifies the checked-out file in the workspace;
-        `path` continues to identify the archived copy inside `.gen`.
+        parent directories. Unlike `name`, it identifies the checked-out file in the
+        workspace; `path` continues to identify the archived copy inside ``.gen``.
         """
     @property
     def size(self) -> typing.Optional[builtins.int]:
@@ -734,7 +734,7 @@ class Repository:
         Resolves a Dolt ref, including a remote-tracking ref, to its immutable commit hash.
 
         Remote-tracking refs are not returned by `get_branches()`. Use the fully qualified form,
-        such as `refs/remotes/origin/main`, to distinguish one from a local branch with the same
+        such as ``refs/remotes/origin/main``, to distinguish one from a local branch with the same
         shorthand name. The returned hash stays fixed even when the ref later advances.
 
         # Errors
@@ -895,7 +895,7 @@ class Repository:
         The file is kept as it is, not imported as sequence data. Use it for notes, protocols, plate
         maps or any other file that belongs with the sequences. `Asset.save_as` writes a readable
         copy under a name you choose. Adding an unchanged file again fails unless
-        `allow_no_changes=True`, which returns the existing asset.
+        ``allow_no_changes=True``, which returns the existing asset.
 
         Parameters
         ----------
@@ -1342,13 +1342,13 @@ class Repository:
         r"""
         Opens a GenHub graph directly through a scoped read capability, without cloning it.
 
-        `path` holds local Gen configuration and the credential-free name of the registered graph
+        ``path`` holds local Gen configuration and the credential-free name of the registered graph
         VFS. The graph's bearer URL stays inside its connection owner for the lifetime of this
         repository. This entry point is available to the browser-cloud build.
 
         # Errors
 
-        Raises `ValueError` if the workspace already contains a `.gen` directory, or
+        Raises `ValueError` if the workspace already contains a ``.gen`` directory, or
         `RuntimeError` if capability acquisition, graph opening, or branch selection fails.
         """
     def set_browser_asset_source(

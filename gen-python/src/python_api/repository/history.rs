@@ -412,7 +412,7 @@ impl PyAsset {
 
     /// Repository-relative path used for this asset in the materialized workspace, including
     /// parent directories. Unlike `name`, it identifies the checked-out file in the
-    /// workspace; `path` continues to identify the archived copy inside `.gen`.
+    /// workspace; `path` continues to identify the archived copy inside ``.gen``.
     #[getter]
     fn logical_path(&self) -> Option<&str> {
         self.asset.logical_path.as_deref()
@@ -625,7 +625,7 @@ impl PyRepository {
     /// Resolves a Dolt ref, including a remote-tracking ref, to its immutable commit hash.
     ///
     /// Remote-tracking refs are not returned by `get_branches()`. Use the fully qualified form,
-    /// such as `refs/remotes/origin/main`, to distinguish one from a local branch with the same
+    /// such as ``refs/remotes/origin/main``, to distinguish one from a local branch with the same
     /// shorthand name. The returned hash stays fixed even when the ref later advances.
     ///
     /// # Errors
@@ -942,7 +942,7 @@ impl PyRepository {
     /// The file is kept as it is, not imported as sequence data. Use it for notes, protocols, plate
     /// maps or any other file that belongs with the sequences. `Asset.save_as` writes a readable
     /// copy under a name you choose. Adding an unchanged file again fails unless
-    /// `allow_no_changes=true`, which returns the existing asset.
+    /// ``allow_no_changes=True``, which returns the existing asset.
     ///
     /// Parameters
     /// ----------

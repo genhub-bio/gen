@@ -429,13 +429,13 @@ impl PyRepository {
 
     /// Opens a GenHub graph directly through a scoped read capability, without cloning it.
     ///
-    /// `path` holds local Gen configuration and the credential-free name of the registered graph
+    /// ``path`` holds local Gen configuration and the credential-free name of the registered graph
     /// VFS. The graph's bearer URL stays inside its connection owner for the lifetime of this
     /// repository. This entry point is available to the browser-cloud build.
     ///
     /// # Errors
     ///
-    /// Raises `ValueError` if the workspace already contains a `.gen` directory, or
+    /// Raises `ValueError` if the workspace already contains a ``.gen`` directory, or
     /// `RuntimeError` if capability acquisition, graph opening, or branch selection fails.
     #[cfg(feature = "remote")]
     #[staticmethod]
