@@ -12,7 +12,8 @@ python -c "import gen" || python -m pip install gen     # same interpreter you w
 ```
 
 Use `python -m pip`, not bare `pip`, so the package lands in the interpreter that runs your
-code. The `gen[jupyter]` extra is only for notebooks. If Gen cannot be installed (no network
+code. Use `gen[jupyter]` for interactive notebook widgets and `gen[protein]` for DNA Chisel
+backtranslation. If Gen cannot be installed (no network
 or no permission), tell the user. Do not reimplement its operations with Biopython, `sed` or
 string slicing.
 
@@ -45,6 +46,7 @@ names, argument names or return types.
 |---|---|
 | load or save sequence files (FASTA, GenBank, GFA, VCF, GFF/BED, library CSV), or keep a non-sequence file | [references/files.md](references/files.md) |
 | edit sequence, apply variants, search, cut out or join pieces, translate, annotate, build a combinatorial library | [references/design.md](references/design.md) |
+| backtranslate a protein graph, choose codon optimization rules or interpret the validation report | [references/codon-optimization.md](references/codon-optimization.md) |
 | branch, merge, undo, inspect history, clone, push or pull | [references/version-control.md](references/version-control.md) |
 | show or inspect a graph, or give the user a picture of one | [references/visualize.md](references/visualize.md) |
 | run `gen` shell commands, or do something only the CLI offers | [references/cli.md](references/cli.md) |

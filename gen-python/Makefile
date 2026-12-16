@@ -69,6 +69,7 @@ docs-pdf:
 
 api-test:
 	$(MAKE) -C .. python
+	$(VENV_PYTHON) -m pip install dnachisel
 	$(VENV_PYTHON) -m unittest discover -s tests -v
 
 notebook-clear-output:
@@ -76,6 +77,7 @@ notebook-clear-output:
 
 notebook-test:
 	$(MAKE) -C .. python
+	$(VENV_PYTHON) -m pip install dnachisel
 	$(VENV_PYTEST) --nbmake --nbmake-timeout=120 examples/
 
 # Execute example notebooks with text graph output. Pass NOTEBOOKS to select files.

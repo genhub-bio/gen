@@ -96,6 +96,6 @@ jobs:
           "$VENV_BIN/python" -m pip install maturin
           "$VENV_BIN/maturin" develop
       - name: Install notebook test dependencies
-        run: $VENV_BIN/python -m pip install pytest nbmake anywidget traitlets
+        run: $VENV_BIN/python -m pip install pytest nbmake anywidget traitlets dnachisel
       - name: Test notebooks
         run: $VENV_BIN/pytest --nbmake --nbmake-timeout=120 .

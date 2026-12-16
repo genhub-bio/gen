@@ -12,6 +12,7 @@ pub mod locus;
 mod paths;
 pub mod position;
 pub mod repository;
+mod reverse_translation;
 pub mod sample;
 pub mod sequence;
 pub(crate) mod subgraph;

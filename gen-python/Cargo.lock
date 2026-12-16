@@ -1641,10 +1641,12 @@ dependencies = [
  "pyo3-build-config",
  "pyo3-stub-gen",
  "ratatui",
+ "regex",
  "rusqdoltlite",
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.18",
  "tracing",
 ]
 

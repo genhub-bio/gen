@@ -1,3 +1,5 @@
+extern crate alloc;
+
 use std::path::Path;
 
 use pyo3_stub_gen::{Result, StubInfo};

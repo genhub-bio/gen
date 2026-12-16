@@ -56,6 +56,7 @@ use super::{
     locus::GraphLocusExt as _,
     position::{PyPosition, positions_of},
     repository::{history::PyTransaction, run_context_operation_write},
+    reverse_translation::{ReverseTranslationOptions, backtranslate},
     sample::PySample,
     sequence::PySequence,
     subgraph::derive_subgraph_between,
@@ -1068,6 +1069,56 @@ impl PySequenceGraph {
         )
     }
 
+    /// Backtranslate a protein sequence graph into DNA using DNA Chisel.
+    ///
+    /// Install DNA Chisel with ``pip install "gen[protein]"``. Pass native DNA Chisel
+    /// specifications in ``constraints`` and ``objectives``, including ``CodonOptimize``
+    /// with its native ``codon_usage_table`` for custom usage. ``kazusa`` optionally
+    /// supplies Kazusa table text. It restricts choices to listed positive-frequency
+    /// codons and adds a codon usage objective. ``codon_table`` selects the NCBI code.
+    ///
+    /// The current path is optimized first. For graphs without a stored path,
+    /// the reference favors chromosome-zero edges, then fewer edges. Shared
+    /// residues keep their codons as representative variant paths are optimized.
+    /// Explicit specification locations use DNA coordinates on each path.
+    ///
+    /// Returns the DNA graph and a dictionary with ``graph_wide`` and
+    /// ``representative_paths`` lists of checked constraint labels, plus
+    /// ``representative_path_count`` (including the reference). Whole-sequence
+    /// AvoidPattern constraints with built-in fixed-width patterns are checked
+    /// across all routes, including junctions. A failed check raises before the
+    /// output graph is written.
+    ///
+    /// The output defaults to this collection and the name ``"<source> (DNA)"``.
+    #[pyo3(signature = (*, constraints=None, objectives=None, kazusa=None, codon_table=1, output_collection=None, name=None))]
+    fn reverse_translate<'py>(
+        slf: PyRef<'py, Self>,
+        #[gen_stub(override_type(type_repr = "collections.abc.Iterable[typing.Any] | None", imports = ("collections.abc", "typing")))]
+        constraints: Option<Bound<'py, PyAny>>,
+        #[gen_stub(override_type(type_repr = "collections.abc.Iterable[typing.Any] | None", imports = ("collections.abc", "typing")))]
+        objectives: Option<Bound<'py, PyAny>>,
+        kazusa: Option<&str>,
+        codon_table: u8,
+        output_collection: Option<&str>,
+        name: Option<&str>,
+    ) -> PyResult<(PySequenceGraph, Bound<'py, PyDict>)> {
+        let context = slf.require_context("reverse_translate()")?;
+        let (graph, report) = backtranslate(
+            slf.py(),
+            context,
+            &slf.id,
+            ReverseTranslationOptions {
+                constraints,
+                objectives,
+                kazusa,
+                codon_table,
+                output_collection: output_collection.unwrap_or(&slf.collection_name),
+                name,
+            },
+        )?;
+        Ok((slf.to_py_block_group(graph), report))
+    }
+
     /// Translate a coding sequence into a new protein sequence graph.
     ///
     /// Translation starts at ``start``, or at the start of ``region``, and reads codon by codon to
@@ -1703,6 +1754,7 @@ mod tests {
         path::Path,
         sequence::Sequence,
     };
+    use pyo3::Python;
 
     use super::PySequenceGraph;
     use crate::python_api::locus::GraphLocusExt as _;
@@ -1797,6 +1849,7 @@ mod tests {
 
     #[test]
     fn test_region_outside_sequence_graph_is_a_value_error() {
+        Python::initialize();
         let context = setup_gen_on_disk();
         let conn = context.graph().conn();
         let (block_group_id, _path) = setup_block_group(conn);

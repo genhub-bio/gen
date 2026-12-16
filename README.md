@@ -33,6 +33,13 @@ pip install gen[jupyter]
 Without the extra, Python plot calls fall back to a readable textual graph
 rendering and explain how to install the widget.
 
+Install the `protein` extra to backtranslate protein sequence graphs with
+DNA Chisel. Install both extras with `pip install "gen[all]"`.
+
+```sh
+pip install "gen[protein]"
+```
+
 **R package**: Install on macOS (Apple silicon) using the `remotes` package:
 ```r
 install.packages("remotes")

@@ -70,3 +70,7 @@ jobs:
       - name: Test
         working-directory: gen-python
         run: cargo test
+      - name: Install Python package with protein support
+        run: python -m pip install ".[protein]"
+      - name: Test graph backtranslation
+        run: python -m unittest discover -s gen-python/tests -p test_reverse_translation_graph.py

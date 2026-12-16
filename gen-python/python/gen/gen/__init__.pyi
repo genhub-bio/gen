@@ -2,6 +2,7 @@
 # ruff: noqa: E501, F401, F403, F405
 
 import builtins
+import collections.abc
 import os
 import pathlib
 import typing
@@ -2494,6 +2495,39 @@ class SequenceGraph:
         Examples
         --------
         >>> promoter = graph.add_annotation(graph.locus(0, 35), "promoter", track="parts")
+        """
+    def reverse_translate(
+        self,
+        *,
+        constraints: collections.abc.Iterable[typing.Any] | None = None,
+        objectives: collections.abc.Iterable[typing.Any] | None = None,
+        kazusa: typing.Optional[builtins.str] = None,
+        codon_table: builtins.int = 1,
+        output_collection: typing.Optional[builtins.str] = None,
+        name: typing.Optional[builtins.str] = None,
+    ) -> tuple[SequenceGraph, dict]:
+        r"""
+        Backtranslate a protein sequence graph into DNA using DNA Chisel.
+
+        Install DNA Chisel with ``pip install "gen[protein]"``. Pass native DNA Chisel
+        specifications in ``constraints`` and ``objectives``, including ``CodonOptimize``
+        with its native ``codon_usage_table`` for custom usage. ``kazusa`` optionally
+        supplies Kazusa table text. It restricts choices to listed positive-frequency
+        codons and adds a codon usage objective. ``codon_table`` selects the NCBI code.
+
+        The current path is optimized first. For graphs without a stored path,
+        the reference favors chromosome-zero edges, then fewer edges. Shared
+        residues keep their codons as representative variant paths are optimized.
+        Explicit specification locations use DNA coordinates on each path.
+
+        Returns the DNA graph and a dictionary with ``graph_wide`` and
+        ``representative_paths`` lists of checked constraint labels, plus
+        ``representative_path_count`` (including the reference). Whole-sequence
+        AvoidPattern constraints with built-in fixed-width patterns are checked
+        across all routes, including junctions. A failed check raises before the
+        output graph is written.
+
+        The output defaults to this collection and the name ``"<source> (DNA)"``.
         """
     def translate_annotation(
         self,

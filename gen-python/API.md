@@ -156,6 +156,7 @@ complete forward traversal raises `gen.PathNotFoundError`. Multiple matches rais
 
 ```python
 proteins = paths.translate(name="selected proteins")
+dna, report = proteins.reverse_translate(name="backtranslated")
 samples = paths.materialize()
 restored = gen.PathSet.from_samples(graph, samples)
 ```
@@ -164,7 +165,8 @@ Translation creates a full output graph in the repository and keeps the selected
 local. Forward translation reads from the first base through the first in-frame stop.
 Use `paths.translate_to(existing_protein_graph)` for read-only projection. When several
 protein routes spell the same sequence, projection chooses one deterministically by edge
-ID. Direct sequence lookup still requires a unique traversal. Equal output sequences
+ID. Direct sequence lookup still requires a unique traversal. Reverse translation follows the
+graph's edge mapping and can choose different synonymous codons. Equal output sequences
 keep the first name and record the original names in `result.provenance`.
 
 Materialization creates one new sample per name in a single operation. Each sample has
@@ -230,6 +232,51 @@ to a widget; use `graph.add_annotation()` to persist it.
 codon_table=1, start=None)` translates the whole graph or a named path/annotation into a protein
 graph in the same sample. The region can be a name or an `Annotation`; strand, reading frame,
 codon table, output collection, and start coordinate control translation.
+
+Run `pip install "gen[protein]"` to derive a DNA graph from a protein graph.
+Import specifications from `gen.codon_optimization`. These are native DNA Chisel
+objects, so existing specifications work too. Catch `gen.codon_optimization.NoSolutionError`
+when the solver cannot satisfy a path's constraints. Invalid inputs and Gen's
+separate graph-wide checks can raise `ValueError`.
+
+For example, this design
+avoids an EcoRI site and uses a custom table for a peptide containing
+methionine and lysine.
+
+```python
+from gen.codon_optimization import AvoidPattern, CodonOptimize
+
+dna, checks = protein.reverse_translate(
+    constraints=[AvoidPattern("EcoRI_site")],
+    objectives=[CodonOptimize(codon_usage_table={
+        "M": {"ATG": 1.0},
+        "K": {"AAA": 0.3, "AAG": 0.7},
+        "*": {"TAA": 0.8, "TAG": 0.1, "TGA": 0.1},
+    })],
+)
+```
+
+The current path is optimized first, and its codons are locked when optimizing
+variant paths. For a graph without a stored path, Gen chooses a reference that
+favors chromosome-zero edges, then fewer total edges. Representatives favor routes with fewer off-reference edges,
+then fewer total edges, and include deletion routes. The optional `kazusa`
+keyword accepts Kazusa table text. It adds a usage objective and makes absent
+and zero-frequency codons ineligible. A native custom table on a DNA Chisel
+objective follows that specification's own rules.
+
+`checks["graph_wide"]` lists whole-sequence `AvoidPattern` constraints checked
+across assembled routes. The graph check supports DNA notation, restriction
+sites, homopolymers, and repeated k-mers. Other
+constraints, including location-specific or regex patterns, are validated on
+the reference and representative routes and listed in
+`checks["representative_paths"]`. `checks["representative_path_count"]` is the
+number of distinct residue paths checked, including the reference. If a
+combination of variants fails the graph-wide check, the method raises before
+writing the result.
+
+The [protein backtranslation notebook](examples/protein_backtranslation.ipynb)
+shows protein and DNA graph plots for a two-site mutational library and combines
+BsaI site avoidance with a local GC constraint.
 
 ## 6. Derive and assemble graphs
 
