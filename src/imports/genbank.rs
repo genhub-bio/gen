@@ -8,7 +8,7 @@ use std::{
 use gb_io::reader;
 use gen_annotations::projection::AnnotationSegment;
 use gen_core::{
-    HashId, PATH_END_NODE_ID, PATH_START_NODE_ID, PathBlock, Strand,
+    HashId, NO_CHROMOSOME_INDEX, PATH_END_NODE_ID, PATH_START_NODE_ID, PathBlock, Strand,
     range::{Range, merge_ordered_items},
 };
 use gen_models::{
@@ -561,6 +561,37 @@ where
                         },
                     ],
                 );
+                if locus.circular {
+                    let closure = Edge::create(
+                        conn,
+                        wt_node_id,
+                        sequence.length,
+                        Strand::Forward,
+                        wt_node_id,
+                        0,
+                        Strand::Forward,
+                    )?;
+                    // Match the GFA marker the viewer uses to hide sentinel attachments.
+                    let marker = Edge::create(
+                        conn,
+                        PATH_END_NODE_ID,
+                        0,
+                        Strand::Forward,
+                        PATH_START_NODE_ID,
+                        0,
+                        Strand::Forward,
+                    )?;
+                    // Keep the closure from competing with the path exit during pruning.
+                    BlockGroupEdge::bulk_create(
+                        conn,
+                        &[closure.id, marker.id].map(|edge_id| BlockGroupEdgeData {
+                            block_group_id: block_group.id,
+                            edge_id,
+                            chromosome_index: NO_CHROMOSOME_INDEX,
+                            phased: 0,
+                        }),
+                    );
+                }
                 let mut path = Path::create(
                     conn,
                     &locus.name,
@@ -1074,6 +1105,52 @@ mod tests {
             Sample::get_by_name(conn, "new-sample").unwrap().name,
             "new-sample"
         );
+    }
+
+    #[test]
+    fn test_only_circular_genbank_records_close_the_sequence_node() {
+        let context = setup_gen();
+        for topology in ["linear", "circular"] {
+            let record = format!(
+                "LOCUS       example                    4 bp    DNA     {topology:<8} SYN 15-DEC-2025\nORIGIN\n        1 acgt\n//\n"
+            );
+            import_genbank(
+                &context,
+                record.as_bytes(),
+                Some("fixtures"),
+                topology,
+                OperationInfo {
+                    files: vec![],
+                    description: "test".to_string(),
+                },
+                GenBankImportOptions::default(),
+            )
+            .expect("should import GenBank record");
+            let id = BlockGroup::get_id("fixtures", topology, "example", None);
+            let edges = BlockGroupEdge::edges_for_block_group(context.graph().conn(), &id, None);
+            assert_eq!(edges.len(), if topology == "circular" { 4 } else { 2 });
+            assert_eq!(
+                edges.iter().any(|entry| {
+                    let edge = &entry.edge;
+                    edge.source_node_id == PATH_END_NODE_ID
+                        && edge.source_coordinate == 0
+                        && edge.target_node_id == PATH_START_NODE_ID
+                        && edge.target_coordinate == 0
+                }),
+                topology == "circular"
+            );
+            assert_eq!(
+                edges.iter().any(|entry| {
+                    let edge = &entry.edge;
+                    edge.source_node_id == edge.target_node_id
+                        && edge.source_coordinate == 4
+                        && edge.target_coordinate == 0
+                        && edge.source_strand == Strand::Forward
+                        && edge.target_strand == Strand::Forward
+                }),
+                topology == "circular"
+            );
+        }
     }
 
     #[test]
