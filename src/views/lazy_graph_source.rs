@@ -76,7 +76,7 @@ fn end_sentinel() -> GraphNode {
     }
 }
 
-fn start_sentinel() -> GraphNode {
+pub(super) fn start_sentinel() -> GraphNode {
     GraphNode {
         node_id: PATH_START_NODE_ID,
         sequence_start: 0,
@@ -278,7 +278,7 @@ impl ProjectedGraphSource {
         let mut projection = project_junctions(&self.raw_graph);
         if self.is_circular == Some(true) {
             discard_circular_marker_and_sentinels(&mut projection.graph);
-            discard_circular_marker_and_sentinels(&mut projection.surviving_routes);
+            // Dimming still needs the surviving start attachment of a single-node circle.
         }
         self.surviving_routes = projection.surviving_routes;
         *graph = projection.graph;
