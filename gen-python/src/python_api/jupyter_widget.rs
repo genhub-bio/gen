@@ -752,7 +752,7 @@ impl PyGraphController {
 /// image is cropped to its content afterwards: the extra cells capture more of the
 /// graph without adding blank margins.
 const STATIC_COLS: u32 = 400;
-const STATIC_ROWS: u32 = 24;
+const STATIC_ROWS: u32 = 48;
 
 /// Resolve the canvas for a static PNG, keeping any dimension the caller chose.
 fn static_viewport(rows: Option<u32>, cols: Option<u32>) -> (u32, u32) {

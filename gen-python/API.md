@@ -340,7 +340,7 @@ and notebooks and the interactive widget show it at its logical size, which is s
 high-density screens.
 `plot(interactive=False)` instead returns a displayable PNG in memory without writing a
 file, using the plot dimensions as its render canvas and the same trimming. When `cols` or `rows`
-is omitted it defaults to a 400x24-cell canvas (the interactive widget defaults to 60x12): the
+is omitted it defaults to a 400x48-cell canvas (the interactive widget defaults to 60x12): the
 wider canvas captures more graph, and trimming removes the unused margin. For a sample, it
 renders the first sequence graph.
 

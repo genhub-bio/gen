@@ -1958,7 +1958,7 @@ class Sample:
         Parameters
         ----------
         rows : int, optional
-            Height of the view in text rows. Defaults to 12 for a widget and 24 for a static PNG.
+            Height of the view in text rows. Defaults to 12 for a widget and 48 for a static PNG.
         cols : int, optional
             Width of the view in text columns. Defaults to 60 for a widget and 400 for a static PNG.
         colors : callable or dict or list, optional
@@ -2221,7 +2221,7 @@ class SequenceGraph:
         Parameters
         ----------
         rows : int, optional
-            Height of the view in text rows. Defaults to 12 for a widget and 24 for a static PNG.
+            Height of the view in text rows. Defaults to 12 for a widget and 48 for a static PNG.
         cols : int, optional
             Width of the view in text columns. Defaults to 60 for a widget and 400 for a static PNG.
             A static PNG is cropped to its content, so the wider default captures more of the graph
