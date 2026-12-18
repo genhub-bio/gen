@@ -497,7 +497,7 @@ fn annotation_file_load_spec(
 /// Files are activated fresh whenever the viewer opens, the collection or block group changes, or
 /// the file list changes, so every listed file is offered to the next activation pass.
 fn annotation_file_ids(entries: &[AnnotationFileEntry]) -> Vec<HashId> {
-    entries.iter().map(|entry| entry.file_addition.id).collect()
+    entries.iter().map(|entry| entry.id).collect()
 }
 
 fn auto_activate_annotation_files_for_viewport(
@@ -508,7 +508,7 @@ fn auto_activate_annotation_files_for_viewport(
     annotation_loads: &mut AnnotationLoadCoordinator,
 ) {
     for entry in entries {
-        let id = entry.file_addition.id;
+        let id = entry.id;
         let active = explorer_state.is_annotation_file_active(&id);
         if !active {
             explorer_state.active_annotation_files.insert(id);
@@ -577,7 +577,7 @@ fn apply_annotation_load_result(
     view: AnnotationLoadView<'_>,
     state: AnnotationLoadUiState<'_>,
 ) {
-    let file_id = result.identity.entry.file_addition.id;
+    let file_id = result.identity.entry.id;
     if !annotation_loads.is_current(&result.identity)
         || !state.explorer_state.is_annotation_file_active(&file_id)
         || !annotation_file_result_matches_view(
@@ -1419,7 +1419,7 @@ pub fn view_block_group<'a>(
         // queued window instead of building a backlog. The neighborhood's window and node ids
         // are only worth computing while an indexed file is active.
         let has_indexed_annotation_file = explorer.data.annotation_files.iter().any(|entry| {
-            let id = entry.file_addition.id;
+            let id = entry.id;
             explorer_state.is_annotation_file_active(&id)
                 && annotation_file_index_available
                     .get(&id)
@@ -1434,7 +1434,7 @@ pub fn view_block_group<'a>(
             let query_window = expand_query_window(visible_window);
             let node_filter = active_neighborhood_node_ids(controller.engine());
             for entry in &explorer.data.annotation_files {
-                let id = entry.file_addition.id;
+                let id = entry.id;
                 if !explorer_state.is_annotation_file_active(&id) {
                     continue;
                 }
@@ -1492,7 +1492,7 @@ pub fn view_block_group<'a>(
                 query_window,
             };
             for entry in &explorer.data.annotation_files {
-                let id = entry.file_addition.id;
+                let id = entry.id;
                 if explorer_state.is_annotation_file_active(&id) {
                     annotation_file_loaded_windows.remove(&id);
                     annotation_loads.queue_reload(annotation_file_load_spec(&context, entry));
@@ -2105,7 +2105,7 @@ pub fn view_block_group<'a>(
                 .annotation_files
                 .iter()
                 .filter(|entry| {
-                    let id = entry.file_addition.id;
+                    let id = entry.id;
                     pending_annotation_file_loads.contains(&id)
                 })
                 .cloned()
