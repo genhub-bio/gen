@@ -406,7 +406,9 @@ class SubgraphAndCoordinateTests(RepositoryTestCase):
             self.graph.subgraph("sub", "seq:2-10")
 
     def test_chunks_come_back_in_order_along_the_graph(self):
-        chunks = self.graph.chunks("pieces", chunk_size=1)
+        chunks = self.graph.chunks(
+            range(1, 16), new_sample="pieces", new_name=[f"part.{i}" for i in range(16)]
+        )
 
         self.assertEqual(len(chunks), 16)
         self.assertEqual(

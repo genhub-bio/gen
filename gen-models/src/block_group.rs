@@ -1283,7 +1283,7 @@ impl BlockGroup {
 
         let mut all_edges = subgraph_edge_inputs.clone();
 
-        if create_terminal_edges {
+        if create_terminal_edges && !is_start_node(start.block.node_id) {
             let new_start_edge = Edge::create(
                 conn,
                 PATH_START_NODE_ID,
@@ -1299,6 +1299,9 @@ impl BlockGroup {
                 chromosome_index: 0,
                 phased: 0,
             };
+            all_edges.push(new_start_edge_data);
+        }
+        if create_terminal_edges && !is_end_node(end.block.node_id) {
             let new_end_edge = Edge::create(
                 conn,
                 end.block.node_id,
@@ -1315,7 +1318,6 @@ impl BlockGroup {
                 phased: 0,
             };
 
-            all_edges.push(new_start_edge_data);
             all_edges.push(new_end_edge_data);
         }
 
@@ -4021,6 +4023,64 @@ mod tests {
             sequence::Sequence,
             test_helpers::{get_connection, setup_block_group},
         };
+
+        #[test]
+        fn test_derive_subgraph_prefix_and_suffix_skip_terminal_self_loops() {
+            let conn = &get_connection(None).expect("should open test database");
+            let (source_id, path) = setup_block_group(conn);
+            let intervals = path.intervaltree(conn).expect("should index the path");
+            // Cut halfway through the second node, at path coordinate 15.
+            let cut = intervals
+                .query_point(15)
+                .next()
+                .expect("should find the cut")
+                .value;
+            let terminal = |node_id| NodeIntervalBlock {
+                node_id,
+                start: 0,
+                end: 0,
+                sequence_start: 0,
+                sequence_end: 0,
+                strand: Strand::Forward,
+            };
+            let start = terminal(PATH_START_NODE_ID);
+            let end = terminal(PATH_END_NODE_ID);
+
+            for (name, left, right, expected) in [
+                ("prefix", (&start, 0), (&cut, 5), "AAAAAAAAAATTTTT"),
+                ("suffix", (&cut, 5), (&end, 0), "TTTTTCCCCCCCCCCGGGGGGGGGG"),
+            ] {
+                let child = create_bg(conn, "test", "test", name);
+                BlockGroup::derive_subgraph(
+                    conn,
+                    test_workspace(),
+                    &source_id,
+                    SubgraphBoundary {
+                        block: left.0,
+                        sequence_coordinate: left.1,
+                    },
+                    SubgraphBoundary {
+                        block: right.0,
+                        sequence_coordinate: right.1,
+                    },
+                    &child.id,
+                    true,
+                )
+                .expect("should derive a partial graph");
+
+                let edges = BlockGroupEdge::edges_for_block_group(conn, &child.id, None);
+                assert!(
+                    edges
+                        .iter()
+                        .all(|edge| edge.edge.source_node_id != edge.edge.target_node_id),
+                    "{name} should have no self-loops"
+                );
+                let sequences =
+                    BlockGroup::get_all_sequences(conn, test_workspace(), &child.id, false)
+                        .expect("should traverse the derived graph");
+                assert_eq!(sequences, HashSet::from([expected.to_owned()]), "{name}");
+            }
+        }
 
         #[test]
         fn test_derive_subgraph_one_insertion() {

@@ -341,6 +341,15 @@ class Node:
     Nodes are the keys of `SequenceGraph.to_dict` and the ``node`` of a `Position`. Two nodes are
     equal when they cover the same stored sequence, so they work as dict keys. The start and end of
     a graph are nodes without sequence.
+
+    ``node[i]`` is the `Position` of base ``i`` of the node and ``node[i:j]`` the `Locus` of those
+    bases, both read on the forward strand, so a node can name where to cut or edit. Negative
+    indices count from the end, as for Python lists.
+
+    Examples
+    --------
+    >>> node = graph.mandatory_nodes()[0]
+    >>> part = graph.subgraph("from-third-base", node[2], node[-1])
     """
     @property
     def sequence(self) -> builtins.str:
@@ -356,6 +365,24 @@ class Node:
     def __str__(self) -> builtins.str: ...
     def __hash__(self) -> builtins.int: ...
     def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __getitem__(self, key: typing.Any) -> Position | Locus:
+        r"""
+        The `Position` of one base, or a `Locus` for a slice, on the forward strand.
+
+        A node indexes like the `Locus` that covers all of it. Negative indices and open slice
+        bounds work as for Python lists.
+
+        Raises
+        ------
+        IndexError
+            If the index is out of range or the slice is empty.
+        ValueError
+            If the slice has a step other than 1.
+        """
+    def __len__(self) -> builtins.int:
+        r"""
+        Number of bases in this node.
+        """
 
 @typing.final
 class Operation:
@@ -417,7 +444,7 @@ class Position:
 
     A position is a node, an offset in it and a strand. Get one from a `Locus`: ``locus.start()``
     and ``locus.end()`` are its first and last base in reading order, and ``locus[i]`` is base
-    ``i``. Positions name places for `SequenceGraph.insert` and for a widget's ``go_to()``.
+    ``i``. ``node[i]`` is base ``i`` of a `Node`. Positions name places for `SequenceGraph.insert` and for a widget's ``go_to()``.
 
     A position keeps naming the same base after edits elsewhere split its node, and two positions
     are equal when they name the same base on the same strand.
@@ -436,6 +463,16 @@ class Position:
     >>> (first + 1).offset
     5
     """
+    @property
+    def is_start(self) -> builtins.bool:
+        r"""
+        Whether this is the zero-width graph start.
+        """
+    @property
+    def is_end(self) -> builtins.bool:
+        r"""
+        Whether this is the zero-width graph end.
+        """
     @property
     def node(self) -> Node:
         r"""
@@ -483,15 +520,14 @@ class Position:
         The position ``delta`` bases further along this position's strand, or back for a negative
         ``delta``.
 
-        Returns a `Position` while the step lands on one base and a `SuperPosition` when it lands
-        after a fork.
+        Returns a `Position` for one distinct endpoint and a `SuperPosition` for several.
 
         Raises
         ------
         ValueError
             If this position is not attached to a sequence graph.
         IndexError
-            If the step leaves the sequence graph.
+            If any route leaves the sequence graph.
         """
     def __sub__(self, delta: builtins.int) -> typing.Any:
         r"""
@@ -2252,7 +2288,7 @@ class SequenceGraph:
         >>> [hit.sequence for hit in graph.search("gaNttc", sequence_kind="ssdna")]
         ['GAATTC']
         """
-    def locus(self, start: builtins.int, end: builtins.int) -> Locus:
+    def locus(self, start: int | Position, end: int | Position) -> Locus:
         r"""
         The `Locus` between two coordinates of the current path.
 
@@ -2260,12 +2296,17 @@ class SequenceGraph:
         current path. ``graph.locus(100, 110)`` is the same as ``graph.region("name:100-110")``
         without building the string.
 
+        Two `Position` arguments name the span by its first and last base, both included, so
+        ``graph.locus(locus.start(), locus.end())`` gives back ``locus``. Both positions must lie
+        on the current path, read on its strand, and the start must not come after the end.
+
         Parameters
         ----------
-        start : int
+        start : int or Position
             First base of the span.
-        end : int
-            Base just past the end of the span.
+        end : int or Position
+            Base just past the end of the span for an int, or the last base of the span for a
+            `Position`. Pass two ints or two positions, not a mix.
 
         Returns
         -------
@@ -2276,12 +2317,18 @@ class SequenceGraph:
         Raises
         ------
         ValueError
-            If the span is empty, lies outside the current path, or covers more than one route.
+            If the span is empty, lies outside the current path, or covers more than one route, or
+            a position is not on the current path or comes after the end position.
+        TypeError
+            If the arguments are not two ints or two positions.
 
         Examples
         --------
         >>> graph = repo.import_sequence("AAAACCCCGGGGTTTT", name="demo")
         >>> graph.locus(4, 8).sequence
+        'CCCC'
+        >>> first = graph.locus(4, 5).start()
+        >>> graph.locus(first, first + 3).sequence
         'CCCC'
         """
     def region(self, region: builtins.str) -> Locus:
@@ -2380,6 +2427,47 @@ class SequenceGraph:
         >>> graph_dict = graph.to_dict()
         >>> for (source, target), connections in graph_dict["edges"].items():
         ...     print(source.sequence, "->", target.sequence, len(connections))
+        """
+    def mandatory_nodes(
+        self,
+        start: typing.Optional[Position] = None,
+        end: typing.Optional[Position] = None,
+    ) -> builtins.list[Node]:
+        r"""
+        The nodes that every path from ``start`` to ``end`` goes through, in path order.
+
+        These are the *dominators* of ``end``: a node ``d`` dominates a node ``n`` when every path
+        from the source to ``n`` goes through ``d``. A node on one branch of a fork is not on the
+        list, because another branch avoids it.
+
+        Paths follow the direction of the graph's connections and cover the routes that sequence
+        reading sees, so a route removed by an edit does not count, while an alternative kept with
+        ``stack=True`` does. Each position stands for the whole node it is on, whatever its strand.
+        Neither end node is listed, nor are nodes without sequence.
+
+        Parameters
+        ----------
+        start : Position, optional
+            A position on the node the paths leave. Defaults to the start of the graph.
+        end : Position, optional
+            A position on the node the paths arrive at. Defaults to the end of the graph.
+
+        Returns
+        -------
+        list of Node
+            The nodes, nearest to ``start`` first. Empty if there are none or if ``end`` cannot be
+            reached from ``start``.
+
+        Raises
+        ------
+        ValueError
+            If this graph does not hold the base at a given position.
+
+        Examples
+        --------
+        >>> [node.sequence for node in graph.mandatory_nodes()]
+        >>> left, right = graph.search("GAATTC")[0], graph.search("GGATCC")[0]
+        >>> shared = graph.mandatory_nodes(start=left.end(), end=right.start())
         """
     def to_rustworkx(self) -> typing.Any:
         r"""
@@ -2548,8 +2636,42 @@ class SequenceGraph:
         >>> protein.all_sequences()[0].sequence[:10]
         'MSIQHFRVAL'
         """
+    def start(self) -> Position:
+        r"""
+        Return the zero-width position before every route's first base.
+        """
+    def end(self) -> Position:
+        r"""
+        Return the zero-width position after every route's last base.
+        """
+    def chunks(
+        self,
+        breakpoints: typing.Sequence[int]
+        | typing.Sequence[Position]
+        | typing.Sequence[Locus],
+        *,
+        new_sample: str | typing.Sequence[str] | None = None,
+        new_name: typing.Sequence[str] | None = None,
+    ) -> list[SequenceGraph]:
+        r"""
+        Split a graph into ordered pieces in one transaction.
+
+        Supply one kind of breakpoint in traversal order. Integers cut at zero-based
+        current-path offsets. Forward positions cut before the given base. Each
+        forward locus specifies an unbranched overlap shared by two adjacent pieces.
+        Overlapping pieces require distinct samples. An empty list gives one piece.
+
+        Pass a string for a shared new_sample or one sample per piece. Supply
+        new_name for multiple pieces in one sample. Omitting new_sample uses
+        the source sample. Each list must have one entry per piece. Pieces that
+        keep the graph name inherit annotations. Renamed pieces copy intersecting
+        database annotations.
+        """
     def subgraph(
-        self, new_sample: builtins.str, start: Position | int, end: Position | int
+        self,
+        new_sample: builtins.str,
+        start: Position | int | None,
+        end: Position | int | None,
     ) -> SequenceGraph:
         r"""
         Copy the part of this graph between two points into a new sample.
@@ -2562,12 +2684,13 @@ class SequenceGraph:
         ----------
         new_sample : str
             Name of the sample to create for the copy.
-        start : Position or int
+        start : Position, int or None
             The first base to include, as a `Position` such as ``locus.start()``, or a 0-based
             coordinate along the current path.
-        end : Position or int
+        end : Position, int or None
             The last base to include, as a `Position` such as ``locus.end()``, or the coordinate
-            just past it along the current path, like a Python slice.
+            just past it along the current path, like a Python slice. With Position bounds,
+            None at either end uses the corresponding graph sentinel.
 
         Returns
         -------
@@ -2585,36 +2708,6 @@ class SequenceGraph:
         >>> mcs = graph.subgraph("mcs", 390, 460)
         >>> hit = graph.search("GAATTC")[0]
         >>> site = graph.subgraph("ecori-site", hit.start(), hit.end())
-        """
-    def chunks(
-        self,
-        new_sample: builtins.str,
-        breakpoints: typing.Optional[typing.Sequence[builtins.int]] = None,
-        chunk_size: typing.Optional[builtins.int] = None,
-    ) -> builtins.list[SequenceGraph]:
-        r"""
-        Split this graph into consecutive pieces, each a new sequence graph.
-
-        Give either ``breakpoints`` or ``chunk_size``. Coordinates count along the current path, and
-        each piece keeps every variant route inside it.
-
-        Parameters
-        ----------
-        new_sample : str
-            Name of the sample to create for the pieces.
-        breakpoints : list of int, optional
-            Coordinates at which to split.
-        chunk_size : int, optional
-            Split into pieces of this many bases; the last piece may be shorter.
-
-        Returns
-        -------
-        list of SequenceGraph
-            The pieces in order along the graph, so ``repo.stitch(pieces, ...)`` joins them back.
-
-        Examples
-        --------
-        >>> pieces = graph.chunks("pieces", chunk_size=1000)
         """
     def replace(
         self,
@@ -2697,6 +2790,41 @@ class SequenceGraph:
         ...     if annotation.name.startswith("repeat"):
         ...         graph.delete(annotation)
         """
+    def splice(
+        self,
+        insert: SequenceGraph,
+        *,
+        before: Position | SuperPosition | None = None,
+        after: Position | SuperPosition | None = None,
+        stack: builtins.bool = False,
+        update_path: builtins.bool = False,
+    ) -> None:
+        r"""
+        Insert or substitute all routes of another graph at forward positions.
+
+        Give ``before`` or ``after`` for an insertion. Give both to replace the interval
+        strictly between the two positions, retaining both flanks. For example,
+        ``graph.splice(fragment, after=left, before=right)`` replaces every route
+        between the flanks. Adjacent flanks give an insertion. Use the start and
+        end sentinels to include the first or last base in a replacement.
+
+        A `SuperPosition` connects all selected routes through a single insert,
+        as in `insert`. Set ``stack=True`` to keep the original routes alongside it.
+        Every selected left flank must reach every selected right flank. Without
+        stacking, the boundaries must enclose all affected routes.
+
+        Splicing reuses existing nodes. If the graphs share any nodes, every join
+        between sequence flanks must connect consecutive bases of the same node.
+        Every shared node must participate in such a join. Other collisions raise
+        ``ValueError``. To rejoin consecutive pieces from `chunks` without overlap,
+        use ``left.splice(right, before=left.end(), update_path=True)``.
+
+        Both graphs must belong to the same repository. Database annotations are copied.
+        File annotations stay on the original reference.
+        By default the destination keeps its reference coordinates. Set ``update_path=True``
+        to splice the insert's current path into the destination's. Both paths must exist
+        and each supplied side must select exactly one site on the destination path.
+        """
     def insert(
         self,
         sequence: builtins.str,
@@ -2777,9 +2905,9 @@ class SuperPosition:
     library column. Build one with ``SuperPosition(a, b, ...)`` or ``a | b``, or get one by stepping
     a `Position` past a fork.
 
-    ``superposition + n`` and ``superposition - n`` step a single position along its strand,
-    splitting it into one position per route at a fork. A superposition that already covers several
-    positions does not step, so a walk splits only on its last step.
+    ``superposition + n`` and ``superposition - n`` move every position along its strand.
+    A fork adds each possible next base. Routes reaching the same position on the same
+    step merge. The result remains a `SuperPosition` even when only one position remains.
 
     Stepping needs a sequence graph. Positions taken from loci of one sequence graph are attached to
     it already, and ``superposition.on(graph)`` attaches them to another graph that holds the same
@@ -2841,10 +2969,9 @@ class SuperPosition:
         Raises
         ------
         ValueError
-            If the superposition covers more than one position, which it does once a step has passed
-            a fork.
+            If the superposition is not attached to a sequence graph.
         IndexError
-            If the step leaves the sequence graph.
+            If any route leaves the sequence graph.
         """
     def __sub__(self, delta: builtins.int) -> SuperPosition:
         r"""

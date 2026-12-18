@@ -60,6 +60,9 @@ use super::{
     utils::block_group_err_to_pyerr,
 };
 
+mod splice;
+pub(crate) use splice::{SpliceSite, copy_annotations, splice_graph};
+
 /// The chromosome indexes an edge is recorded under. Edits never write phases.
 type Rows = BTreeSet<i64>;
 
@@ -346,6 +349,20 @@ fn write_edit(
     plan: &EditPlan,
     allele: Option<(HashId, i64)>,
 ) -> PyResult<()> {
+    let additions = plan
+        .edges(allele)
+        .into_iter()
+        .flat_map(|(edge, rows)| rows.into_iter().map(move |index| (edge, index, 0)));
+    write_edges(conn, block_group_id, plan, allele, additions)
+}
+
+fn write_edges(
+    conn: &GraphConnection,
+    block_group_id: &HashId,
+    plan: &EditPlan,
+    allele: Option<(HashId, i64)>,
+    additions: impl IntoIterator<Item = (EdgeData, i64, i64)>,
+) -> PyResult<()> {
     let existing = BlockGroupEdge::edges_for_block_group(conn, block_group_id, None);
     let new_row = |edge: &EdgeData, chromosome_index: i64| BlockGroupEdgeData {
         block_group_id: *block_group_id,
@@ -356,6 +373,14 @@ fn write_edit(
     let mut doomed = BTreeSet::<BlockGroupEdgeData>::new();
     let mut created = BTreeSet::<BlockGroupEdgeData>::new();
     let mut new_edges = BTreeSet::<EdgeData>::new();
+
+    for (edge, chromosome_index, phased) in additions {
+        new_edges.insert(edge);
+        created.insert(BlockGroupEdgeData {
+            phased,
+            ..new_row(&edge, chromosome_index)
+        });
+    }
 
     for existing_row in &existing {
         let superseded = existing_row.chromosome_index != PRESERVE_EDIT_SITE_CHROMOSOME_INDEX
@@ -368,8 +393,9 @@ fn write_edit(
                 existing_row.edge.source_node_id == node_id
                     && existing_row.edge.target_node_id == node_id
             });
-        if superseded || inside_allele {
-            doomed.insert(row_data(block_group_id, existing_row));
+        let data = row_data(block_group_id, existing_row);
+        if superseded || inside_allele || created.contains(&data) {
+            doomed.insert(data);
         }
     }
 
@@ -397,20 +423,6 @@ fn write_edit(
             if !retired {
                 created.insert(new_row(&marker, PRESERVE_EDIT_SITE_CHROMOSOME_INDEX));
             }
-        }
-    }
-
-    for (edge, rows) in plan.edges(allele) {
-        new_edges.insert(edge);
-        for chromosome_index in rows {
-            let data = new_row(&edge, chromosome_index);
-            if existing
-                .iter()
-                .any(|existing_row| row_data(block_group_id, existing_row) == data)
-            {
-                doomed.insert(data.clone());
-            }
-            created.insert(data);
         }
     }
 
@@ -701,10 +713,16 @@ fn position_connections(
     toward_node_end: bool,
 ) -> PyResult<Vec<(Anchor, Anchor)>> {
     let block = require_blocks(graph, &[*position])?[0];
+    if position.points_outside(toward_node_end) {
+        return Err(PyValueError::new_err(
+            "cannot insert before the graph start or after the graph end",
+        ));
+    }
     if toward_node_end {
         let this = Anchor {
             block,
-            coordinate: position.coordinate + 1,
+            // A zero-width start already sits at the outgoing port.
+            coordinate: (position.coordinate + 1).min(block.sequence_end),
         };
         if this.coordinate < block.sequence_end {
             return Ok(vec![(this, this)]);
@@ -1501,7 +1519,8 @@ mod tests {
     use crate::python_api::{
         block_group::PySequenceGraph,
         editing::{
-            EditKind, EditMode, EditRequest, InsertSite, edit_sequence_graph, insert_at_positions,
+            EditKind, EditMode, EditRequest, InsertSite, SpliceSite, edit_sequence_graph,
+            insert_at_positions, splice_graph,
         },
         graph_search::PyGraphLocus,
         position::Position,
@@ -1754,6 +1773,57 @@ mod tests {
             ],
             &["ABCD", "EFGH", "MNOP"],
         )
+    }
+
+    #[test]
+    fn test_substitution_boundary_indexes() {
+        for stack in [false, true] {
+            let fixture = bubble();
+            let graph = &fixture.graph;
+            let stored = || {
+                BlockGroupEdge::edges_for_block_group(
+                    fixture.context.graph().conn(),
+                    &graph.id,
+                    None,
+                )
+            };
+            let original = stored();
+            let left = fixture.position("ABCD", 3);
+            let right = fixture.position("MNOP", 0);
+            let site = SpliceSite::Between {
+                after: &[left],
+                before: &[right],
+            };
+            let insert = build_graph(
+                &fixture.context,
+                "insert",
+                &[(START, "TT", 0), ("TT", END, 0)],
+                &["TT"],
+            );
+            splice_graph(graph, &insert.graph, &site, EditMode { stack }, false)
+                .expect("should splice across the bubble");
+            let rows = stored();
+            let mut junctions = 0;
+            let mut boundaries = 0;
+            for row in rows {
+                let edge = &row.edge;
+                if edge.source_node_id != left.node_id && edge.target_node_id != right.node_id {
+                    continue;
+                }
+                if let Some(previous) = original.iter().find(|old| old.edge.id == edge.id) {
+                    boundaries += 1;
+                    assert_eq!(
+                        row.chromosome_index,
+                        if stack { previous.chromosome_index } else { -2 }
+                    );
+                } else {
+                    assert_eq!(row.chromosome_index, -3);
+                    junctions += 1;
+                }
+            }
+            assert_eq!(junctions, 2);
+            assert_eq!(boundaries, 4);
+        }
     }
 
     /// The bubble in DNA, for tests that read the reverse strand: `AACC` forks into `GGGA` and
@@ -2526,7 +2596,7 @@ assert len(repo.get_operations()) == count
         use super::{END, Fixture, START, bubble, error_message, fixture, strings};
         use crate::python_api::{
             editing::{EditKind, EditMode, InsertSite},
-            position::{Neighbor, Position, neighbors, step},
+            position::{Position, step},
         };
 
         /// `sequence[start..end]` of a node named by its sequence.
@@ -2896,15 +2966,15 @@ assert len(repo.get_operations()) == count
                 strand: Strand::Forward,
             };
 
-            let found = neighbors(&graph, &position, true)
+            let found = step(&graph, &position, true)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(
                 found,
-                vec![Neighbor::Position(Position {
+                vec![Position {
                     coordinate: 6,
                     ..position
-                })]
+                }]
             );
         }
     }
@@ -3239,8 +3309,10 @@ assert len(repo.get_operations()) == count
             let graph = current_graph(&fixture.context, &fixture.graph.id)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
-            let Err(error) = step(&graph, &fixture.position("MNOP", 3), true) else {
-                panic!("stepping off the last position must fail");
+            let end = step(&graph, &fixture.position("MNOP", 3), true)
+                .expect("should reach graph end")[0];
+            let Err(error) = step(&graph, &end, true) else {
+                panic!("stepping past the graph end must fail");
             };
 
             assert!(error_message(error).contains("past the end"));
@@ -3983,13 +4055,8 @@ assert last + 1 == last.on(graph) + 1
 last = last.on(graph)
 fork = last + 1
 assert len(fork) == 2
-for walk, *arguments in [(fork.__add__, 1), (fork.__sub__, 1), (last.__add__, 2)]:
-    try:
-        walk(*arguments)
-    except ValueError as error:
-        assert 'cannot step' in str(error)
-    else:
-        assert False, 'a superposition covering several positions must not step'
+assert fork + 1 == last + 2
+assert fork - 1 == last
 [efgh] = graph.search('EFGH', sequence_kind='exact')
 [ijkl] = graph.search('IJKL', sequence_kind='exact')
 assert SuperPosition(efgh.start()).on(graph) + 3 == SuperPosition(efgh.end())
@@ -4002,11 +4069,15 @@ assert arm_ends == SuperPosition(efgh.end()) | SuperPosition(ijkl.end())
 assert arm_ends == efgh.end() | ijkl.end()
 assert efgh.end() + 1 == ijkl.end() + 1
 assert join - 1 == arm_ends
+assert fork + 3 == arm_ends
+assert fork + 4 == join
+assert join - 5 == last
+assert abcd.end() + 5 == efgh.end() + 1
 assert len(fork | join) == 3
 [mnop_start] = join.positions
 assert mnop_start.offset == 0 and mnop_start.strand == '+'
 try:
-    join + 4
+    join + 5
 except IndexError:
     pass
 else:

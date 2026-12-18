@@ -13,7 +13,7 @@ coordinates by hand. Both operate on the same `.gen` workspace.
 | `gen import ...` | `repo.import_fasta/genbank/gfa/sequence/library*` |
 | `gen update ...` | `repo.update_with_*`, `graph.replace/insert/delete` |
 | `gen export ...` | `graph.export_fasta/genbank/gfa` |
-| `gen derive subgraph` / `chunks` | `graph.subgraph()` / `graph.chunks()` |
+| `gen derive subgraph` / `chunks` | `graph.subgraph()` / `graph.chunks()` (CLI supports fixed sizes and automatic numbering. For sample lineage or named copies use [Python](assembly.md).) |
 | `gen make-stitch` | `repo.stitch()` |
 | `gen add-annotation` / `add-annotation-file` | `graph.add_annotation()` / `repo.import_annotations()` |
 | `gen add-reference-aliases` | `repo.add_reference_alias()` |

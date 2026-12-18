@@ -1,19 +1,20 @@
-# Designing sequences: edit, locate, cut and join, annotate, libraries
+# Designing sequences
+
 
 Signatures were checked against `gen-python/src/python_api/` and the stub
 `gen-python/python/gen/gen/__init__.pyi`, which has every signature and docstring. Check
 `help()` in the actual interpreter when using a different release.
 
-Contents: workflow; copy and edit; loci and positions; search and reading sequence;
-annotations; cutting out and joining pieces; translation; combinatorial libraries; mistakes
-to avoid.
+Before editing, read this page and [Graph positions and search](positions.md) in full.
+For extraction, chunking, stitching or splicing, also read [Splitting and joining graphs](assembly.md).
 
 ## Workflow
 
-1. Import the starting sequence (`files.md`) and, on a branch if the change is an experiment
-   (`version-control.md`).
+1. Import the starting sequence (`files.md`). For an experiment, create a branch (`version-control.md`).
 2. `sample.copy("design")` so the parent stays intact, then take the graph: `design[0]`.
-3. Find the target: `graph.region("vector:4-8")`, `graph.search("GAATTC")`, or an annotation.
+3. Locate the target with a region, search or annotation. Check which routes share it.
+   At a fork, choose a shared position to affect all routes or a branch-specific position
+   to edit one alternative.
 4. Edit with `replace`, `insert`, `delete`. Keep the returned `Locus` as the target for the
    next edit; do not recompute coordinates by hand.
 5. Read back as strings (`locus.sequence`, `graph.region(...).sequence`,
@@ -65,12 +66,13 @@ Which method for which intent:
 | keep the original and add an option | any of the above with `stack=True` |
 | apply many changes from a file | `update_with_*` in `files.md` |
 
-`before` and `after` are keyword-only and each accepts `Position` or `SuperPosition`; pass
+For `graph.insert()`, `before` and `after` are keyword-only and each accepts `Position` or `SuperPosition`; pass
 exactly one (both raise `TypeError`). The insertion connects to all current neighbors on the
 other side. For example, at a fork, insertion after the shared upstream base affects all
 outgoing alternatives, while insertion before one downstream option affects only that option.
 Combine positions with `|` to choose several routes at once. One call adds one shared piece;
-use separate calls to keep independent routes separate.
+use separate calls to keep independent routes separate. To prepend or append across all
+routes, use `after=graph.start()` or `before=graph.end()`, respectively.
 
 Every route that reaches a node coordinate reads every route that leaves it. An insertion
 that would split such a shared coordinate, such as before the first or after the last base of
@@ -85,94 +87,12 @@ node splitting but does not make deleted bases valid targets. Re-query current s
 necessary.
 
 `stack=True` retains original routes and adds the edit as an alternative. It leaves the
-current named path unchanged. Default edits supersede targeted routes and update affected
-current paths. Use all-path reads/exports to inspect stacked alternatives; default FASTA
+current named path unchanged. By default, insert, replace and delete supersede targeted routes and
+update affected current paths. `splice()` keeps the reference path unless given
+`update_path=True`. Use all-path reads/exports to inspect stacked alternatives; default FASTA
 alone will still show the original path. Use `stack=True` when the user wants to compare
 variants or pool options in one graph, and the default when they want the edit to become the
 sequence.
-
-## Loci and positions
-
-```python
-locus = graph.region("vector:4-8")
-graph.locus(4, 8)             # same span from path coordinates, no region string
-len(locus)
-locus.sequence
-locus.strand
-locus.start()
-locus.end()
-locus[0]
-locus[-1]
-locus[1:3]
-locus.slice(1, 3)
-locus.reverse_complement()
-position = locus.start()
-position.node
-position.offset
-position.strand
-position.graph
-position + 1
-position - 1
-position.on(other_graph)
-combined = position | locus.end()
-gen.SuperPosition(position, locus.end())
-combined.positions
-combined.graph
-combined.on(other_graph)
-combined + 1
-```
-
-Region coordinates are 0-based and half-open along a named graph/path or annotation.
-`graph.region()` rejects regions resolved to another graph, ambiguous routes, empty
-intervals, and out-of-range spans. Graph-name regions use the current path when available.
-Locus offsets count bases in reading order, including across nodes and on the reverse
-strand. `start()`/`end()` are the first/last **included base**, not interval boundary
-coordinates. `graph.locus(start, end)` takes 0-based half-open path coordinates.
-
-Integer indexing returns a `Position`; unit-step slicing returns a `Locus`. Python slicing
-supports omitted/negative/clipped bounds; explicit `slice(start, end)` requires an in-range
-nonempty span. Empty slices raise `IndexError` and steps other than one fail. Reverse
-complement changes strand and reading order; use `reverse_complement()`, not `[::-1]`.
-
-A `Node` is a stretch of stored sequence: `.sequence` (its bases) and `.length`.
-`Position.offset` is relative to its node, not a path coordinate. Use typed endpoints rather
-than reconstructing targets from offsets.
-
-Positions from search, regions, edits, and annotation loci carry graph context. Arithmetic
-walks the current graph in reading order; a fork can turn a `Position` into `SuperPosition`.
-Superpositions retain alternative endpoints; stepping beyond a terminal fails. `.on(graph)`
-attaches the same address to another graph (for example a sample copy); it does not
-translate path coordinates. Unions reject attached positions from different graphs.
-
-## Search and reading sequence
-
-```python
-graph.search(query, sequence_kind="dna")
-repo.search(query, sgs=None, sequence_kind="dna")
-graph.build_index(sequence_kind="dna", k=16)
-repo.build_index(sequence_kind="dna", k=16)         # every sequence graph
-graph.clear_index()
-repo.clear_index(sgs=None)
-graph.all_sequences()
-graph.to_dict()
-graph.to_networkx()
-graph.to_rustworkx()
-```
-
-Graph search returns `list[Locus]`; repository search returns
-`list[(SequenceGraph, list[Locus])]`. `sgs` is a list of graph objects to restrict the search to. Kinds: `"exact"`,
-`"dna"`, `"ssdna"`, `"protein"`. Exact is case-sensitive raw-byte matching without IUPAC
-expansion or reverse-complement search; DNA matches both strands with IUPAC support. Check
-result count and strand before choosing a target; a restriction site such as `GAATTC` can
-match more than once. Build an index for repeated large-graph searches.
-
-`locus.sequence` is a string in reading order; `str(locus)` also reads sequence.
-`all_sequences()` is a list of distinct `Sequence` objects, one per different spelling of the
-graph's paths, sorted by bases (`str(sequence)` is the bases; they also compare, hash and slice
-like that string). It is built in full, and combinatorial enumeration can be exponential. `node.sequence` reads a `Node`'s bases.
-Repository and graph handles cannot cross threads; open a repository in the worker and
-retrieve the graph by its typed id instead. NetworkX/rustworkx conversions need their
-optional packages and return `DiGraph`/`PyDiGraph`, respectively.
 
 ## Annotations
 
@@ -196,39 +116,6 @@ the annotation or its locus as a direct edit target:
 promoter = next(a for a in graph.annotations if a.name == "promoter")
 print(promoter.locus.sequence)
 graph.replace(promoter, "TTGACA")        # edit the feature by name, not by coordinates
-```
-
-## Cutting out and joining pieces
-
-```python
-graph.subgraph(new_sample, locus.start(), locus.end())   # two Positions
-graph.subgraph(new_sample, start, end)                    # integer path coordinates
-graph.chunks(new_sample, breakpoints=None, chunk_size=None)
-repo.stitch(parts, new_sample, new_region)
-```
-
-`graph.subgraph()` takes two forward-strand `Position`s (the first and last base to include,
-so for a `Locus` pass `locus.start()` and `locus.end()`; the locus itself is rejected) or two
-integer path coordinates (0-based, end exclusive), keeps every variant route between the ends, and returns a `SequenceGraph` in
-`new_sample` (with a current path when this graph's path runs from start to end);
-`graph.chunks()` returns `list[SequenceGraph]`. Breakpoints are a list of integer
-coordinates. Use `subgraph` to extract a part (an insert, a cassette) and `chunks` to split
-a long sequence into pieces of fixed size or at chosen breakpoints.
-
-`repo.stitch(parts, new_sample, new_region)` joins `SequenceGraph` and `Locus` parts end to
-end into a new `SequenceGraph`, e.g. `repo.stitch([a.region("a:0-100"), b], "asm",
-"construct")`. A `Locus` is linear, but the subgraph of **every variant** between its first
-and last positions is stitched, so no subgraph needs deriving first. Parts must share a
-collection, be forward-strand (reverse loci are rejected) and not overlap, since that would
-make the result cyclic. A `SequenceGraph` part must have a current path; a subgraph taken
-between positions off the current path may not, so stitch a `Locus` of it instead (a `Locus`
-part needs no path).
-
-```python
-construct = repo.stitch(
-    [vector.region("vector:0-100"), insert, vector.region("vector:150-400")],
-    new_sample="assembly", new_region="construct",
-)
 ```
 
 ## Translation
@@ -278,7 +165,7 @@ enumerating `all_sequences()`.
 - Editing a string copy of the sequence and importing it back as a new sample. Edit the graph.
 - Recomputing coordinates after an edit by hand. Use the `Locus` the edit returned, or
   re-query with `graph.region()`/`graph.search()`.
-- Passing both `before=` and `after=`, or inserting at the end points of a stacked edit
+- Passing both `before=` and `after=` to `insert()`, or inserting at the end points of a stacked edit
   (`ValueError`); replace the span between positions instead.
 - Forgetting `sample.copy()` and editing the parent sample in place.
 - Treating `locus.end()` as an exclusive coordinate. It is the last included base.

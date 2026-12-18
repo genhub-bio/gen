@@ -2,12 +2,10 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
+    rc::Rc,
 };
 
 use r#gen::{
-    commands::graph_operations::{
-        derive_chunks::derive_chunks_operation, derive_subgraph::derive_subgraph_operation,
-    },
     core::HashId,
     exports::{fasta::export_fasta, genbank::export_genbank, gfa::export_gfa},
     graphs::{
@@ -24,7 +22,7 @@ use r#gen::{
     },
 };
 use gen_annotations::projection::annotation_segments;
-use gen_core::{Strand, is_end_node, is_start_node};
+use gen_core::{PATH_END_NODE_ID, PATH_START_NODE_ID, Strand, is_end_node, is_start_node};
 use gen_graph::GraphNode;
 use gen_models::{
     accession::{Accession, AccessionSpan, NewAccession},
@@ -33,8 +31,9 @@ use gen_models::{
     db::DbContext,
     locus::GraphLocus,
     operations::{OperationInfo, OperationSummary},
-    sample::Sample,
+    region::Region,
 };
+use petgraph::algo::dominators::simple_fast;
 use pyo3::{
     exceptions::{PyRuntimeError, PyTypeError, PyValueError},
     prelude::*,
@@ -45,19 +44,23 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use super::{
     annotation::PyAnnotation,
     editing::{
-        EditKind, EditMode, EditRequest, InsertSite, edit_sequence_graph, insert_at_positions,
+        EditKind, EditMode, EditRequest, InsertSite, SpliceSite, copy_annotations,
+        edit_sequence_graph, insert_at_positions, splice_graph,
     },
     graph_node::PyGraphNode,
-    graph_read::{current_graph, locus_from_region, shortest_route},
+    graph_read::{
+        LocusTarget, current_graph, locus_from_coordinates, locus_from_region, path_coordinate,
+        shortest_route,
+    },
     graph_search::PyGraphLocus,
     hash_id::PyHashId,
     jupyter_widget::{PlotOptions, PyGraphController, WidgetOptions, build_widget},
     locus::GraphLocusExt as _,
-    position::{PyPosition, positions_of},
+    position::{PyPosition, adjacent_blocks, positions_of, require_blocks},
     repository::{history::PyTransaction, run_context_operation_write},
     sample::PySample,
     sequence::PySequence,
-    subgraph::derive_subgraph_between,
+    subgraph::{create_piece, derive_subgraph_between},
     translation::build_translation_params,
     utils::{block_group_err_to_pyerr, distinct_sequences, export_all_sequences_fasta},
 };
@@ -149,12 +152,53 @@ pub struct PySequenceGraph {
 }
 
 impl PySequenceGraph {
+    fn coordinate_locus(&self, start: i64, end: i64) -> PyResult<PyGraphLocus> {
+        // GFA graphs can have an empty name, which a region string cannot express.
+        let region = Region {
+            name: self.name.clone(),
+            start: Some(start),
+            end: Some(end),
+        };
+        let context = self.require_context("locus()")?;
+        let target =
+            locus_from_coordinates(context, &region, &self.collection_name, &self.sample_name)?;
+        self.attach_locus(context, target)
+    }
+
+    fn attach_locus(&self, context: &DbContext, target: LocusTarget) -> PyResult<PyGraphLocus> {
+        if let Some(block_group_id) = target.block_group_id
+            && block_group_id != self.id
+        {
+            return Err(PyValueError::new_err(format!(
+                "region resolves outside sequence graph '{}'",
+                self.name
+            )));
+        }
+        Ok(
+            PyGraphLocus::with_context(target.locus, Some(context.clone()))
+                .attached_to(Some(Rc::new(self.clone()))),
+        )
+    }
+
+    fn boundary(&self, node_id: HashId) -> PyResult<PyPosition> {
+        let graph = current_graph(self.require_context("graph boundary")?, &self.id)?;
+        let mut blocks = graph.nodes().filter(|block| block.node_id == node_id);
+        let (Some(block), None) = (blocks.next(), blocks.next()) else {
+            return Err(PyValueError::new_err("expected a unique graph sentinel"));
+        };
+        Ok(
+            PyPosition::in_block(block, 0, Strand::Forward)
+                .attached_to(Some(Rc::new(self.clone()))),
+        )
+    }
+
     /// Features of every annotation file in the repository that land on this graph.
     ///
     /// Unlike the widget, which reads indexed files a viewport at a time, this reads each file
     /// across the whole graph so callers can filter by name. A file that can't be read is
     /// skipped so one missing file doesn't hide the database annotations.
     fn file_annotations(&self, context: &DbContext) -> PyResult<Vec<PyAnnotation>> {
+        let sequence_graph = Rc::new(self.clone());
         let conn = context.graph().conn();
         let graph = BlockGroup::get_graph(conn, context.workspace(), &self.id, None)
             .map_err(block_group_err_to_pyerr)?;
@@ -192,13 +236,9 @@ impl PySequenceGraph {
             }) else {
                 continue;
             };
-            annotations.extend(
-                loaded
-                    .track
-                    .annotations
-                    .iter()
-                    .map(|span| PyAnnotation::from_file_span(span, &entry.display_name, self)),
-            );
+            annotations.extend(loaded.track.annotations.iter().map(|span| {
+                PyAnnotation::from_file_span(span, &entry.display_name, &sequence_graph)
+            }));
         }
         Ok(annotations)
     }
@@ -474,11 +514,12 @@ impl PySequenceGraph {
                 hits.push(locus);
             }
         }
+        let sequence_graph = Rc::new(self.clone());
         Ok(hits
             .into_iter()
             .map(|locus| {
                 PyGraphLocus::with_context(locus, Some(context.clone()))
-                    .attached_to(Some(self.clone()))
+                    .attached_to(Some(Rc::clone(&sequence_graph)))
             })
             .collect())
     }
@@ -489,12 +530,17 @@ impl PySequenceGraph {
     /// current path. ``graph.locus(100, 110)`` is the same as ``graph.region("name:100-110")``
     /// without building the string.
     ///
+    /// Two `Position` arguments name the span by its first and last base, both included, so
+    /// ``graph.locus(locus.start(), locus.end())`` gives back ``locus``. Both positions must lie
+    /// on the current path, read on its strand, and the start must not come after the end.
+    ///
     /// Parameters
     /// ----------
-    /// start : int
+    /// start : int or Position
     ///     First base of the span.
-    /// end : int
-    ///     Base just past the end of the span.
+    /// end : int or Position
+    ///     Base just past the end of the span for an int, or the last base of the span for a
+    ///     `Position`. Pass two ints or two positions, not a mix.
     ///
     /// Returns
     /// -------
@@ -505,22 +551,57 @@ impl PySequenceGraph {
     /// Raises
     /// ------
     /// ValueError
-    ///     If the span is empty, lies outside the current path, or covers more than one route.
+    ///     If the span is empty, lies outside the current path, or covers more than one route, or
+    ///     a position is not on the current path or comes after the end position.
+    /// TypeError
+    ///     If the arguments are not two ints or two positions.
     ///
     /// Examples
     /// --------
     /// >>> graph = repo.import_sequence("AAAACCCCGGGGTTTT", name="demo")
     /// >>> graph.locus(4, 8).sequence
     /// 'CCCC'
+    /// >>> first = graph.locus(4, 5).start()
+    /// >>> graph.locus(first, first + 3).sequence
+    /// 'CCCC'
     // A `backbone` argument naming another path to count along belongs here once named paths are
     // supported; until then coordinates always follow the current path.
-    pub fn locus(&self, start: i64, end: i64) -> PyResult<PyGraphLocus> {
+    pub fn locus(
+        &self,
+        #[gen_stub(override_type(type_repr = "int | Position", imports = ()))] start: &Bound<
+            '_,
+            PyAny,
+        >,
+        #[gen_stub(override_type(type_repr = "int | Position", imports = ()))] end: &Bound<
+            '_,
+            PyAny,
+        >,
+    ) -> PyResult<PyGraphLocus> {
+        if let (Ok(first), Ok(last)) = (
+            start.extract::<PyRef<PyPosition>>(),
+            end.extract::<PyRef<PyPosition>>(),
+        ) {
+            let context = self.require_context("locus()")?;
+            let first = path_coordinate(context, &self.id, &first.position)?;
+            let last = path_coordinate(context, &self.id, &last.position)?;
+            if last < first {
+                return Err(PyValueError::new_err(
+                    "locus needs the start position to come before the end position on the current path",
+                ));
+            }
+            return self.coordinate_locus(first, last + 1);
+        }
+        let (Ok(start), Ok(end)) = (start.extract::<i64>(), end.extract::<i64>()) else {
+            return Err(PyTypeError::new_err(
+                "locus needs two integers or two Positions",
+            ));
+        };
         if start < 0 || end <= start {
             return Err(PyValueError::new_err(format!(
                 "locus needs 0 <= start < end, got start={start}, end={end}"
             )));
         }
-        self.region(&format!("{}:{start}-{end}", self.name))
+        self.coordinate_locus(start, end)
     }
 
     /// The `Locus` a region string names, without editing anything.
@@ -551,18 +632,7 @@ impl PySequenceGraph {
     pub fn region(&self, region: &str) -> PyResult<PyGraphLocus> {
         let context = self.require_context("region()")?;
         let target = locus_from_region(context, region, &self.collection_name, &self.sample_name)?;
-        if let Some(block_group_id) = target.block_group_id
-            && block_group_id != self.id
-        {
-            return Err(PyValueError::new_err(format!(
-                "region resolves outside sequence graph '{}'",
-                self.name
-            )));
-        }
-        Ok(
-            PyGraphLocus::with_context(target.locus, Some(context.clone()))
-                .attached_to(Some(self.clone())),
-        )
+        self.attach_locus(context, target)
     }
 
     /// Every distinct sequence that a route through the graph spells.
@@ -688,11 +758,12 @@ impl PySequenceGraph {
         let graph = BlockGroup::get_graph(conn, context.workspace(), &self.id, None)
             .map_err(block_group_err_to_pyerr)?;
         let dict = PyDict::new(py);
+        let sequence_graph = Rc::new(self.clone());
         let nodes: Vec<PyGraphNode> = graph
             .nodes()
             .map(|node| {
                 PyGraphNode::new(node.node_id, node.sequence_start, node.sequence_end)
-                    .with_context(self.context.clone())
+                    .attached_to(Some(Rc::clone(&sequence_graph)))
             })
             .collect();
         dict.set_item("nodes", nodes)?;
@@ -713,15 +784,87 @@ impl PySequenceGraph {
             edges.set_item(
                 (
                     PyGraphNode::new(src.node_id, src.sequence_start, src.sequence_end)
-                        .with_context(self.context.clone()),
+                        .attached_to(Some(Rc::clone(&sequence_graph))),
                     PyGraphNode::new(dst.node_id, dst.sequence_start, dst.sequence_end)
-                        .with_context(self.context.clone()),
+                        .attached_to(Some(Rc::clone(&sequence_graph))),
                 ),
                 weights?,
             )?;
         }
         dict.set_item("edges", edges)?;
         Ok(dict.into_pyobject(py)?.into_any().unbind())
+    }
+
+    /// The nodes that every path from ``start`` to ``end`` goes through, in path order.
+    ///
+    /// These are the *dominators* of ``end``: a node ``d`` dominates a node ``n`` when every path
+    /// from the source to ``n`` goes through ``d``. A node on one branch of a fork is not on the
+    /// list, because another branch avoids it.
+    ///
+    /// Paths follow the direction of the graph's connections and cover the routes that sequence
+    /// reading sees, so a route removed by an edit does not count, while an alternative kept with
+    /// ``stack=True`` does. Each position stands for the whole node it is on, whatever its strand.
+    /// Neither end node is listed, nor are nodes without sequence.
+    ///
+    /// Parameters
+    /// ----------
+    /// start : Position, optional
+    ///     A position on the node the paths leave. Defaults to the start of the graph.
+    /// end : Position, optional
+    ///     A position on the node the paths arrive at. Defaults to the end of the graph.
+    ///
+    /// Returns
+    /// -------
+    /// list of Node
+    ///     The nodes, nearest to ``start`` first. Empty if there are none or if ``end`` cannot be
+    ///     reached from ``start``.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If this graph does not hold the base at a given position.
+    ///
+    /// Examples
+    /// --------
+    /// >>> [node.sequence for node in graph.mandatory_nodes()]
+    /// >>> left, right = graph.search("GAATTC")[0], graph.search("GGATCC")[0]
+    /// >>> shared = graph.mandatory_nodes(start=left.end(), end=right.start())
+    #[pyo3(signature = (start=None, end=None))]
+    fn mandatory_nodes(
+        &self,
+        start: Option<PyRef<'_, PyPosition>>,
+        end: Option<PyRef<'_, PyPosition>>,
+    ) -> PyResult<Vec<PyGraphNode>> {
+        let context = self.require_context("mandatory_nodes()")?;
+        let graph = current_graph(context, &self.id)?;
+        let endpoint = |position: Option<PyRef<'_, PyPosition>>,
+                        is_sentinel: fn(HashId) -> bool| {
+            match position {
+                Some(position) => require_blocks(&graph, &[position.position])
+                    .map(|blocks| blocks.first().copied()),
+                None => Ok(graph.nodes().find(|block| is_sentinel(block.node_id))),
+            }
+        };
+        let (Some(source), Some(target)) =
+            (endpoint(start, is_start_node)?, endpoint(end, is_end_node)?)
+        else {
+            return Ok(vec![]);
+        };
+        // Petgraph walks from the target back to the source, and yields nothing when the target
+        // is unreachable.
+        let sequence_graph = Rc::new(self.clone());
+        let mut mandatory = simple_fast(&graph, source)
+            .dominators(target)
+            .into_iter()
+            .flatten()
+            .filter(|&node| node != source && node != target && node.length() > 0)
+            .map(|node| {
+                PyGraphNode::new(node.node_id, node.sequence_start, node.sequence_end)
+                    .attached_to(Some(Rc::clone(&sequence_graph)))
+            })
+            .collect::<Vec<_>>();
+        mandatory.reverse();
+        Ok(mandatory)
     }
 
     /// The graph as a `rustworkx.PyDiGraph`.
@@ -750,13 +893,14 @@ impl PySequenceGraph {
                 )
             })?;
             let py_digraph = rustworkx.getattr("PyDiGraph")?.call0()?;
+            let sequence_graph = Rc::new(self.clone());
             let mut node_map: HashMap<GraphNode, usize> = HashMap::new();
             for node in graph.nodes() {
                 let node_data = PyDict::new(py);
                 node_data.set_item(
                     "key",
                     PyGraphNode::new(node.node_id, node.sequence_start, node.sequence_end)
-                        .with_context(self.context.clone()),
+                        .attached_to(Some(Rc::clone(&sequence_graph))),
                 )?;
                 let index: usize = py_digraph
                     .call_method1("add_node", (node_data,))?
@@ -815,12 +959,13 @@ impl PySequenceGraph {
                 )
             })?;
             let nx_digraph = networkx.getattr("DiGraph")?.call0()?;
+            let sequence_graph = Rc::new(self.clone());
             for node in graph.nodes() {
                 nx_digraph.call_method(
                     "add_node",
                     (
                         PyGraphNode::new(node.node_id, node.sequence_start, node.sequence_end)
-                            .with_context(self.context.clone()),
+                            .attached_to(Some(Rc::clone(&sequence_graph))),
                     ),
                     None,
                 )?;
@@ -844,9 +989,9 @@ impl PySequenceGraph {
                     "add_edge",
                     (
                         PyGraphNode::new(src.node_id, src.sequence_start, src.sequence_end)
-                            .with_context(self.context.clone()),
+                            .attached_to(Some(Rc::clone(&sequence_graph))),
                         PyGraphNode::new(dst.node_id, dst.sequence_start, dst.sequence_end)
-                            .with_context(self.context.clone()),
+                            .attached_to(Some(Rc::clone(&sequence_graph))),
                     ),
                     Some(&kwargs),
                 )?;
@@ -975,6 +1120,7 @@ impl PySequenceGraph {
             &self.name,
         )
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let sequence_graph = Rc::new(self.clone());
         let mut result: Vec<PyAnnotation> = annotations
             .into_iter()
             .map(|a| PyAnnotation {
@@ -983,9 +1129,30 @@ impl PySequenceGraph {
                 context: Some(ctx.clone()),
                 source_block_group_id: Some(bg_id),
                 locus: None,
-                sequence_graph: Some(self.clone()),
+                sequence_graph: Some(Rc::clone(&sequence_graph)),
             })
             .collect();
+        // Lineage selects by graph name, so it also finds annotations wholly
+        // outside a derived piece. Compare node-local slices before exposing them.
+        if !result.is_empty() {
+            let graph = current_graph(ctx, &self.id)?;
+            let mut ranges = HashMap::new();
+            for block in graph.nodes() {
+                ranges
+                    .entry(block.node_id)
+                    .or_insert_with(Vec::new)
+                    .push(block.sequence_start..block.sequence_end);
+            }
+            result.retain(|annotation| {
+                annotation.ann_segments.iter().any(|segment| {
+                    ranges.get(&segment.node_id).is_some_and(|slices| {
+                        slices.iter().any(|slice| {
+                            slice.start < segment.range.end && segment.range.start < slice.end
+                        })
+                    })
+                })
+            });
+        }
         result.extend(self.file_annotations(ctx)?);
         Ok(result)
     }
@@ -1066,7 +1233,7 @@ impl PySequenceGraph {
                     ann_segments: annotation_segments.clone(),
                     source_block_group_id: Some(self.id),
                     locus: Some(target_locus),
-                    sequence_graph: Some(self.clone()),
+                    sequence_graph: Some(Rc::new(self.clone())),
                 };
                 Ok((
                     result,
@@ -1217,92 +1384,68 @@ impl PySequenceGraph {
 }
 
 impl PySequenceGraph {
-    /// `subgraph()` for integer path coordinates.
-    fn subgraph_by_coordinates(
-        &self,
-        ctx: &DbContext,
-        new_sample: String,
-        start: i64,
-        end: i64,
-    ) -> PyResult<PySequenceGraph> {
-        let region = format!("{}:{}-{}", self.name, start, end);
-        derive_subgraph_operation(
-            ctx,
-            Some(self.collection_name.clone()),
-            self.sample_name.clone(),
-            new_sample.clone(),
-            region,
-            None,
-        )
-        .map_err(|e| PyRuntimeError::new_err(format!("Error deriving subgraph: {e}")))?;
-        let conn = ctx.graph().conn();
-        let child_id = BlockGroup::get_id(
-            &self.collection_name,
-            &new_sample,
-            &self.name,
-            Some(&self.id),
-        );
-        let found = BlockGroup::get_by_id(conn, &child_id, None)
-            .map_err(|e| PyRuntimeError::new_err(format!("Subgraph created but not found: {e}")))?;
-        Ok(self.to_py_block_group(found))
-    }
-
     /// The node points bounding a first and last `Position` in this graph. The end point is just
     /// past the last base, as the last position names an included base.
     fn subgraph_points(
         &self,
         ctx: &DbContext,
         start: &Bound<'_, PyAny>,
-        end: Option<&Bound<'_, PyAny>>,
+        end: &Bound<'_, PyAny>,
     ) -> PyResult<(NodePoint, NodePoint)> {
-        let (first, last) = if let (Ok(first), Some(Ok(last))) = (
-            start.extract::<PyRef<PyPosition>>(),
-            end.map(|end| end.extract::<PyRef<PyPosition>>()),
-        ) {
-            if first.strand() != "+" || last.strand() != "+" {
+        let graph = current_graph(ctx, &self.id)?;
+        let locate = |value: &Bound<'_, PyAny>, sentinel, which: &str| {
+            if value.is_none() {
+                let block = graph
+                    .nodes()
+                    .find(|block| block.node_id == sentinel)
+                    .ok_or_else(|| PyValueError::new_err("missing graph sentinel"))?;
+                return Ok((
+                    block,
+                    NodePoint {
+                        id: sentinel,
+                        coordinate: 0,
+                        strand: Strand::Forward,
+                    },
+                ));
+            }
+            let point = value.extract::<PyRef<PyPosition>>().map_err(|_| {
+                PyTypeError::new_err("subgraph() takes two Positions or two integer coordinates")
+            })?;
+            if point.strand() != "+" {
                 return Err(PyValueError::new_err(
                     "subgraph() takes forward-strand positions",
                 ));
             }
-            (first.clone(), last.clone())
-        } else {
-            return Err(PyTypeError::new_err(
-                "subgraph() takes two Positions or two integer coordinates",
-            ));
-        };
-
-        let graph = current_graph(ctx, &self.id)?;
-        let locate = |position: &PyPosition, which: &str| {
-            PyPosition::located(&graph, position.position).map_err(|_| {
+            let located = PyPosition::located(&graph, point.position).map_err(|_| {
                 PyValueError::new_err(format!(
                     "the {which} position is not in this sequence graph"
                 ))
-            })
+            })?;
+            Ok((
+                located.block,
+                NodePoint {
+                    id: point.position.node_id,
+                    coordinate: point.position.coordinate,
+                    strand: Strand::Forward,
+                },
+            ))
         };
-        let first = locate(&first, "start")?;
-        let last = locate(&last, "end")?;
-        let reaches = if first.block == last.block {
-            first.position.coordinate <= last.position.coordinate
+        let (first_block, first) = locate(start, PATH_START_NODE_ID, "start")?;
+        let (last_block, mut last) = locate(end, PATH_END_NODE_ID, "end")?;
+        let reaches = if first_block == last_block {
+            first.coordinate <= last.coordinate
         } else {
-            shortest_route(&graph, first.block, last.block).is_some()
+            shortest_route(&graph, first_block, last_block).is_some()
         };
         if !reaches {
             return Err(PyValueError::new_err(
                 "the end position cannot be reached from the start position in this sequence graph",
             ));
         }
-        Ok((
-            NodePoint {
-                id: first.position.node_id,
-                coordinate: first.position.coordinate,
-                strand: Strand::Forward,
-            },
-            NodePoint {
-                id: last.position.node_id,
-                coordinate: last.position.coordinate + 1,
-                strand: Strand::Forward,
-            },
-        ))
+        if !is_end_node(last.id) {
+            last.coordinate += 1;
+        }
+        Ok((first, last))
     }
 
     pub(crate) fn require_context(&self, method: &str) -> PyResult<&DbContext> {
@@ -1328,6 +1471,43 @@ impl PySequenceGraph {
 #[gen_stub_pymethods]
 #[pymethods]
 impl PySequenceGraph {
+    /// Return the zero-width position before every route's first base.
+    fn start(&self) -> PyResult<PyPosition> {
+        self.boundary(PATH_START_NODE_ID)
+    }
+
+    /// Return the zero-width position after every route's last base.
+    fn end(&self) -> PyResult<PyPosition> {
+        self.boundary(PATH_END_NODE_ID)
+    }
+
+    /// Split a graph into ordered pieces in one transaction.
+    ///
+    /// Supply one kind of breakpoint in traversal order. Integers cut at zero-based
+    /// current-path offsets. Forward positions cut before the given base. Each
+    /// forward locus specifies an unbranched overlap shared by two adjacent pieces.
+    /// Overlapping pieces require distinct samples. An empty list gives one piece.
+    ///
+    /// Pass a string for a shared new_sample or one sample per piece. Supply
+    /// new_name for multiple pieces in one sample. Omitting new_sample uses
+    /// the source sample. Each list must have one entry per piece. Pieces that
+    /// keep the graph name inherit annotations. Renamed pieces copy intersecting
+    /// database annotations.
+    #[pyo3(signature = (breakpoints, *, new_sample=None, new_name=None))]
+    #[gen_stub(override_return_type(type_repr = "list[SequenceGraph]", imports = ()))]
+    fn chunks<'py>(
+        slf: &Bound<'py, PySequenceGraph>,
+        #[gen_stub(override_type(type_repr = "typing.Sequence[int] | typing.Sequence[Position] | typing.Sequence[Locus]", imports = ("typing")))]
+        breakpoints: &Bound<'py, PyAny>,
+        #[gen_stub(override_type(type_repr = "str | typing.Sequence[str] | None", imports = ("typing")))]
+        new_sample: Option<&Bound<'py, PyAny>>,
+        #[gen_stub(override_type(type_repr = "typing.Sequence[str] | None", imports = ("typing")))]
+        new_name: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        PyModule::import(slf.py(), "gen._chunks")?
+            .call_method1("chunks", (slf, breakpoints, new_sample, new_name))
+    }
+
     /// Copy the part of this graph between two points into a new sample.
     ///
     /// Every variant route between the two points is kept, not only the current path. The new
@@ -1338,12 +1518,13 @@ impl PySequenceGraph {
     /// ----------
     /// new_sample : str
     ///     Name of the sample to create for the copy.
-    /// start : Position or int
+    /// start : Position, int or None
     ///     The first base to include, as a `Position` such as ``locus.start()``, or a 0-based
     ///     coordinate along the current path.
-    /// end : Position or int
+    /// end : Position, int or None
     ///     The last base to include, as a `Position` such as ``locus.end()``, or the coordinate
-    ///     just past it along the current path, like a Python slice.
+    ///     just past it along the current path, like a Python slice. With Position bounds,
+    ///     None at either end uses the corresponding graph sentinel.
     ///
     /// Returns
     /// -------
@@ -1367,28 +1548,44 @@ impl PySequenceGraph {
     fn subgraph(
         &self,
         new_sample: String,
-        #[gen_stub(override_type(type_repr = "Position | int", imports = ()))] start: &Bound<
+        #[gen_stub(override_type(type_repr = "Position | int | None", imports = ()))] start: &Bound<
             '_,
             PyAny,
         >,
-        #[gen_stub(override_type(type_repr = "Position | int", imports = ()))] end: &Bound<
+        #[gen_stub(override_type(type_repr = "Position | int | None", imports = ()))] end: &Bound<
             '_,
             PyAny,
         >,
     ) -> PyResult<PySequenceGraph> {
-        let ctx = self.require_context("subgraph()")?;
-        if let (Ok(start), Ok(end)) = (start.extract::<i64>(), end.extract::<i64>()) {
-            return self.subgraph_by_coordinates(ctx, new_sample, start, end);
+        if start.extract::<i64>().is_ok() && end.extract::<i64>().is_ok() {
+            let locus = self.locus(start, end)?;
+            let first = Bound::new(start.py(), locus.start()?)?;
+            let last = Bound::new(end.py(), locus.end()?)?;
+            return self._chunk(&new_sample, &self.name, first.as_any(), last.as_any());
         }
-        let (start_point, end_point) = self.subgraph_points(ctx, start, Some(end))?;
+        self._chunk(&new_sample, &self.name, start, end)
+    }
+
+    #[gen_stub(skip)]
+    fn _chunk(
+        &self,
+        new_sample: &str,
+        new_name: &str,
+        start: &Bound<'_, PyAny>,
+        end: &Bound<'_, PyAny>,
+    ) -> PyResult<PySequenceGraph> {
+        let ctx = self.require_context("chunks()")?;
+        let (start_point, end_point) = self.subgraph_points(ctx, start, end)?;
+        let source = BlockGroup::get_by_id(ctx.graph().conn(), &self.id, None)
+            .map_err(|e| PyRuntimeError::new_err(format!("Error deriving subgraph: {e}")))?;
         let child = run_context_operation_write(
             ctx,
             |context| {
-                let block_group =
-                    derive_subgraph_between(context, &self.id, &new_sample, start_point, end_point)
-                        .map_err(|e| {
-                            PyRuntimeError::new_err(format!("Error deriving subgraph: {e}"))
-                        })?;
+                let block_group = create_piece(context, &source, new_sample, new_name)?;
+                derive_subgraph_between(context, &self.id, &block_group.id, start_point, end_point)
+                    .map_err(|e| {
+                        PyRuntimeError::new_err(format!("Error deriving subgraph: {e}"))
+                    })?;
                 let summary = OperationSummary::new(
                     OperationInfo {
                         files: vec![],
@@ -1396,75 +1593,53 @@ impl PySequenceGraph {
                     },
                     format!(" {new_sample}: subgraph of {}", self.name),
                 );
-                Ok((block_group, summary))
+                let piece = self.to_py_block_group(block_group);
+                if piece.name != self.name {
+                    copy_annotations(context, &piece, self, &piece.id)?;
+                }
+                Ok((piece, summary))
             },
             |error| PyRuntimeError::new_err(format!("Error deriving subgraph: {error}")),
         )?;
-        Ok(self.to_py_block_group(child))
+        Ok(child)
     }
 
-    /// Split this graph into consecutive pieces, each a new sequence graph.
-    ///
-    /// Give either ``breakpoints`` or ``chunk_size``. Coordinates count along the current path, and
-    /// each piece keeps every variant route inside it.
-    ///
-    /// Parameters
-    /// ----------
-    /// new_sample : str
-    ///     Name of the sample to create for the pieces.
-    /// breakpoints : list of int, optional
-    ///     Coordinates at which to split.
-    /// chunk_size : int, optional
-    ///     Split into pieces of this many bases; the last piece may be shorter.
-    ///
-    /// Returns
-    /// -------
-    /// list of SequenceGraph
-    ///     The pieces in order along the graph, so ``repo.stitch(pieces, ...)`` joins them back.
-    ///
-    /// Examples
-    /// --------
-    /// >>> pieces = graph.chunks("pieces", chunk_size=1000)
-    // Coordinates follow the current path. A `backbone` argument naming another path to count
-    // along can be added once named paths are supported.
-    #[pyo3(signature = (new_sample, breakpoints=None, chunk_size=None))]
-    fn chunks(
+    // Checking adjacent blocks avoids walking every base of a long overlap.
+    #[gen_stub(skip)]
+    fn _check_overlap(
         &self,
-        new_sample: String,
-        breakpoints: Option<Vec<i64>>,
-        chunk_size: Option<i64>,
-    ) -> PyResult<Vec<PySequenceGraph>> {
-        let ctx = self.require_context("chunks()")?;
-        derive_chunks_operation(
-            ctx,
-            Some(self.collection_name.clone()),
-            self.sample_name.clone(),
-            new_sample.clone(),
-            self.name.clone(),
-            None,
-            breakpoints,
-            chunk_size,
-        )
-        .map_err(|e| PyRuntimeError::new_err(format!("Error deriving chunks: {e}")))?;
-        let conn = ctx.graph().conn();
-        let prefix = format!("{}.", self.name);
-        let mut chunks = Sample::get_block_groups(conn, &self.collection_name, &new_sample, None)
-            .into_iter()
-            .filter(|bg| bg.name == self.name || bg.name.starts_with(&prefix))
-            .collect::<Vec<_>>();
-        // Chunks are numbered along the graph, so list them in that order rather than by name,
-        // which puts `.10` before `.2`. Stitching the list then rebuilds the original order.
-        chunks.sort_by_key(|bg| {
-            let number = bg
-                .name
-                .strip_prefix(&prefix)
-                .and_then(|suffix| suffix.parse::<u64>().ok());
-            (number, bg.name.clone())
-        });
-        Ok(chunks
-            .into_iter()
-            .map(|bg| self.to_py_block_group(bg))
-            .collect())
+        start: &PyPosition,
+        end: &PyPosition,
+        previous: Option<&PyPosition>,
+    ) -> PyResult<()> {
+        let graph = current_graph(self.require_context("chunks()")?, &self.id)?;
+        let first = PyPosition::located(&graph, start.position)?.block;
+        let last = PyPosition::located(&graph, end.position)?.block;
+        if let Some(previous) = previous {
+            let block = PyPosition::located(&graph, previous.position)?.block;
+            if (block == first && previous.position.coordinate >= start.position.coordinate)
+                || shortest_route(&graph, block, first).is_none()
+            {
+                return Err(PyValueError::new_err(
+                    "overlaps must be disjoint and in traversal order",
+                ));
+            }
+        }
+        let route = shortest_route(&graph, first, last)
+            .ok_or_else(|| PyValueError::new_err("overlap endpoints must be in traversal order"))?;
+        if first == last && start.position.coordinate > end.position.coordinate {
+            return Err(PyValueError::new_err(
+                "overlap endpoints must be in traversal order",
+            ));
+        }
+        for pair in route.windows(2) {
+            if adjacent_blocks(&graph, pair[0], true)?.len() != 1
+                || adjacent_blocks(&graph, pair[1], false)?.len() != 1
+            {
+                return Err(PyValueError::new_err("overlap must be unbranched"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1529,7 +1704,7 @@ impl PySequenceGraph {
                 locus.expect("should return the replacement locus"),
                 self.context.clone(),
             )
-            .attached_to(Some(self.clone()))
+            .attached_to(Some(Rc::new(self.clone())))
         })
     }
 
@@ -1574,6 +1749,56 @@ impl PySequenceGraph {
             mode: EditMode { stack },
         };
         edit_sequence_graph(self, target, &request).map(|_| ())
+    }
+
+    /// Insert or substitute all routes of another graph at forward positions.
+    ///
+    /// Give ``before`` or ``after`` for an insertion. Give both to replace the interval
+    /// strictly between the two positions, retaining both flanks. For example,
+    /// ``graph.splice(fragment, after=left, before=right)`` replaces every route
+    /// between the flanks. Adjacent flanks give an insertion. Use the start and
+    /// end sentinels to include the first or last base in a replacement.
+    ///
+    /// A `SuperPosition` connects all selected routes through a single insert,
+    /// as in `insert`. Set ``stack=True`` to keep the original routes alongside it.
+    /// Every selected left flank must reach every selected right flank. Without
+    /// stacking, the boundaries must enclose all affected routes.
+    ///
+    /// Splicing reuses existing nodes. If the graphs share any nodes, every join
+    /// between sequence flanks must connect consecutive bases of the same node.
+    /// Every shared node must participate in such a join. Other collisions raise
+    /// ``ValueError``. To rejoin consecutive pieces from `chunks` without overlap,
+    /// use ``left.splice(right, before=left.end(), update_path=True)``.
+    ///
+    /// Both graphs must belong to the same repository. Database annotations are copied.
+    /// File annotations stay on the original reference.
+    /// By default the destination keeps its reference coordinates. Set ``update_path=True``
+    /// to splice the insert's current path into the destination's. Both paths must exist
+    /// and each supplied side must select exactly one site on the destination path.
+    #[pyo3(signature = (insert, *, before=None, after=None, stack=false, update_path=false))]
+    fn splice(
+        &self,
+        insert: &PySequenceGraph,
+        #[gen_stub(override_type(type_repr = "Position | SuperPosition | None", imports = ()))]
+        before: Option<&Bound<'_, PyAny>>,
+        #[gen_stub(override_type(type_repr = "Position | SuperPosition | None", imports = ()))]
+        after: Option<&Bound<'_, PyAny>>,
+        stack: bool,
+        update_path: bool,
+    ) -> PyResult<()> {
+        let before = before.map(positions_of).transpose()?;
+        let after = after.map(positions_of).transpose()?;
+        let site = match (after.as_deref(), before.as_deref()) {
+            (Some(after), Some(before)) => SpliceSite::Between { after, before },
+            (Some(after), None) => SpliceSite::At(InsertSite::After(after)),
+            (None, Some(before)) => SpliceSite::At(InsertSite::Before(before)),
+            (None, None) => {
+                return Err(PyTypeError::new_err(
+                    "splice() needs a position: pass after= or before=",
+                ));
+            }
+        };
+        splice_graph(self, insert, &site, EditMode { stack }, update_path)
     }
 
     /// Insert a sequence next to a position.
@@ -1665,7 +1890,8 @@ impl PySequenceGraph {
             }
         };
         insert_at_positions(self, &site, sequence, message, mode).map(|locus| {
-            PyGraphLocus::with_context(locus, self.context.clone()).attached_to(Some(self.clone()))
+            PyGraphLocus::with_context(locus, self.context.clone())
+                .attached_to(Some(Rc::new(self.clone())))
         })
     }
 }
@@ -1673,7 +1899,7 @@ impl PySequenceGraph {
 #[cfg(test)]
 mod tests {
     use r#gen::test_helpers::{create_bg, setup_block_group, setup_gen_on_disk};
-    use gen_core::{HashId, PATH_END_NODE_ID, PATH_START_NODE_ID, Strand};
+    use gen_core::{HashId, NO_CHROMOSOME_INDEX, PATH_END_NODE_ID, PATH_START_NODE_ID, Strand};
     use gen_models::{
         block_group::BlockGroup,
         block_group_edge::{BlockGroupEdge, BlockGroupEdgeData},
@@ -1683,6 +1909,7 @@ mod tests {
         path::Path,
         sequence::Sequence,
     };
+    use pyo3::{IntoPyObject as _, Py, Python, exceptions::PyTypeError};
 
     use super::PySequenceGraph;
     use crate::python_api::locus::GraphLocusExt as _;
@@ -1752,6 +1979,62 @@ mod tests {
     }
 
     #[test]
+    fn test_mandatory_nodes_with_cycles_self_loops_and_parallel_edges() {
+        let context = setup_gen_on_disk();
+        let conn = context.graph().conn();
+        // Creates the collection and sample the looping graph goes into.
+        setup_block_group(conn);
+        let block_group = create_bg(conn, "test", "test", "loops");
+        let [first, second, third] = ["AAAAA", "CCCCC", "GGGGG"].map(|bases| {
+            let sequence = Sequence::new()
+                .sequence_type("DNA")
+                .sequence(bases)
+                .save(conn)
+                .expect("should save sequence");
+            Node::create(conn, &sequence.hash, &HashId::convert_str(bases))
+                .expect("should create node")
+        });
+        let forward = Strand::Forward;
+        let edges = [
+            (PATH_START_NODE_ID, 0, first, forward),
+            (first, 5, second, forward),
+            (first, 5, second, Strand::Reverse),
+            (second, 5, second, forward),
+            (second, 5, third, forward),
+            (third, 5, second, forward),
+            (third, 5, PATH_END_NODE_ID, forward),
+        ]
+        .map(|(source, source_coordinate, target, target_strand)| {
+            let edge = Edge::create(
+                conn,
+                source,
+                source_coordinate,
+                forward,
+                target,
+                0,
+                target_strand,
+            )
+            .expect("should create edge");
+            BlockGroupEdgeData {
+                block_group_id: block_group.id,
+                edge_id: edge.id,
+                chromosome_index: NO_CHROMOSOME_INDEX,
+                phased: 0,
+            }
+        });
+        BlockGroupEdge::bulk_create(conn, &edges);
+        let graph = sequence_graph(&context, block_group.id, "loops");
+
+        let nodes = graph
+            .mandatory_nodes(None, None)
+            .expect("should find mandatory nodes");
+        assert_eq!(
+            nodes.iter().map(|node| node.node_id).collect::<Vec<_>>(),
+            vec![first, second, third]
+        );
+    }
+
+    #[test]
     fn test_region_resolves_locus_read_only() {
         let context = setup_gen_on_disk();
         let conn = context.graph().conn();
@@ -1793,5 +2076,45 @@ mod tests {
                 .contains("resolves outside sequence graph 'chr1'"),
             "unexpected error message: {error}"
         );
+    }
+
+    #[test]
+    fn test_locus_from_two_positions_includes_both_ends() {
+        let context = setup_gen_on_disk();
+        let conn = context.graph().conn();
+        let (block_group_id, _path) = setup_block_group(conn);
+        let graph = sequence_graph(&context, block_group_id, "chr1");
+
+        // The fixture path reads "AAAAAAAAAA" then "TTTTTTTTTT", so bases 8 and 12 are the
+        // last-but-one A and the third T.
+        let (first, last) = (
+            graph.region("chr1:8-9").expect("should resolve region"),
+            graph.region("chr1:12-13").expect("should resolve region"),
+        );
+        Python::initialize();
+        Python::attach(|python| {
+            let first = Py::new(python, first.start().expect("should have a start"))
+                .expect("should wrap position");
+            let last = Py::new(python, last.end().expect("should have an end"))
+                .expect("should wrap position");
+            let locus = graph
+                .locus(first.bind(python), last.bind(python))
+                .expect("should build a locus from two positions");
+            assert_eq!(
+                locus.graph_locus().sequence(conn, context.workspace()),
+                b"AATTT"
+            );
+
+            let Err(backwards) = graph.locus(last.bind(python), first.bind(python)) else {
+                panic!("a start after the end should fail");
+            };
+            assert!(backwards.to_string().contains("before the end position"));
+
+            let number = 12_i64.into_pyobject(python).expect("should convert an int");
+            let Err(mixed) = graph.locus(first.bind(python), number.as_any()) else {
+                panic!("mixing a position and an int should fail");
+            };
+            assert!(mixed.is_instance_of::<PyTypeError>(python));
+        });
     }
 }
