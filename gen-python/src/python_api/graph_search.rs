@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use gen_core::{HashId, Strand};
 use gen_graph::{GraphNode, GraphNodeSlice};
 use gen_models::{db::DbContext, locus::GraphLocus};
@@ -47,7 +49,7 @@ pub struct PyGraphLocus {
     context: Option<DbContext>,
     // The sequence graph this locus came from, which the positions it hands out step through.
     // `None` for loci built without one, such as an `Annotation` made from a locus.
-    sequence_graph: Option<PySequenceGraph>,
+    sequence_graph: Option<Rc<PySequenceGraph>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -91,12 +93,12 @@ impl PyGraphLocus {
     }
 
     /// The sequence graph this locus came from, if it has one.
-    pub(crate) fn sequence_graph(&self) -> Option<PySequenceGraph> {
+    pub(crate) fn sequence_graph(&self) -> Option<Rc<PySequenceGraph>> {
         self.sequence_graph.clone()
     }
 
     /// This locus attached to `sequence_graph`, so its positions can step through it.
-    pub(crate) fn attached_to(mut self, sequence_graph: Option<PySequenceGraph>) -> Self {
+    pub(crate) fn attached_to(mut self, sequence_graph: Option<Rc<PySequenceGraph>>) -> Self {
         self.sequence_graph = sequence_graph;
         self
     }

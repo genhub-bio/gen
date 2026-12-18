@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use r#gen::core::HashId;
 use gen_core::{Strand, is_terminal};
 use gen_graph::{GraphNode, GraphNodeSlice};
@@ -30,7 +32,7 @@ pub struct PyGraphNode {
     pub sequence_end: i64,
     // The graph the node was read from, whose database `.sequence` reads through and whose routes
     // the node's positions step along; `None` for nodes built without a Repository.
-    sequence_graph: Option<PySequenceGraph>,
+    sequence_graph: Option<Rc<PySequenceGraph>>,
 }
 
 impl PyGraphNode {
@@ -44,7 +46,7 @@ impl PyGraphNode {
     }
 
     /// This node attached to `sequence_graph`, so it can read its sequence and hand out positions.
-    pub(crate) fn attached_to(mut self, sequence_graph: Option<PySequenceGraph>) -> Self {
+    pub(crate) fn attached_to(mut self, sequence_graph: Option<Rc<PySequenceGraph>>) -> Self {
         self.sequence_graph = sequence_graph;
         self
     }

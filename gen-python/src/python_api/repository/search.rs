@@ -1,4 +1,4 @@
-use std::fs;
+use std::{fs, rc::Rc};
 
 use r#gen::graphs::graph_search::{GenGraphMatcher, SeedIndex, SequenceKind};
 use gen_models::block_group::BlockGroup;
@@ -145,11 +145,12 @@ impl PyRepository {
             };
 
             if !matches.is_empty() {
+                let shared_graph = Rc::new(sequence_graph.clone());
                 let loci = matches
                     .into_iter()
                     .map(|locus| {
                         PyGraphLocus::with_context(locus, Some(self.context.clone()))
-                            .attached_to(Some(sequence_graph.clone()))
+                            .attached_to(Some(Rc::clone(&shared_graph)))
                     })
                     .collect();
                 results.push((sequence_graph, loci));

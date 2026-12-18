@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
+    rc::Rc,
 };
 
 use r#gen::{
@@ -178,7 +179,7 @@ impl PySequenceGraph {
         }
         Ok(
             PyGraphLocus::with_context(target.locus, Some(context.clone()))
-                .attached_to(Some(self.clone())),
+                .attached_to(Some(Rc::new(self.clone()))),
         )
     }
 
@@ -188,7 +189,10 @@ impl PySequenceGraph {
         let (Some(block), None) = (blocks.next(), blocks.next()) else {
             return Err(PyValueError::new_err("expected a unique graph sentinel"));
         };
-        Ok(PyPosition::in_block(block, 0, Strand::Forward).attached_to(Some(self.clone())))
+        Ok(
+            PyPosition::in_block(block, 0, Strand::Forward)
+                .attached_to(Some(Rc::new(self.clone()))),
+        )
     }
 
     /// Features of every annotation file in the repository that land on this graph.
@@ -197,6 +201,7 @@ impl PySequenceGraph {
     /// across the whole graph so callers can filter by name. A file that can't be read is
     /// skipped so one missing file doesn't hide the database annotations.
     fn file_annotations(&self, context: &DbContext) -> PyResult<Vec<PyAnnotation>> {
+        let sequence_graph = Rc::new(self.clone());
         let conn = context.graph().conn();
         let graph = BlockGroup::get_graph(conn, context.workspace(), &self.id, None)
             .map_err(block_group_err_to_pyerr)?;
@@ -234,13 +239,9 @@ impl PySequenceGraph {
             }) else {
                 continue;
             };
-            annotations.extend(
-                loaded
-                    .track
-                    .annotations
-                    .iter()
-                    .map(|span| PyAnnotation::from_file_span(span, &entry.display_name, self)),
-            );
+            annotations.extend(loaded.track.annotations.iter().map(|span| {
+                PyAnnotation::from_file_span(span, &entry.display_name, &sequence_graph)
+            }));
         }
         Ok(annotations)
     }
@@ -516,11 +517,12 @@ impl PySequenceGraph {
                 hits.push(locus);
             }
         }
+        let sequence_graph = Rc::new(self.clone());
         Ok(hits
             .into_iter()
             .map(|locus| {
                 PyGraphLocus::with_context(locus, Some(context.clone()))
-                    .attached_to(Some(self.clone()))
+                    .attached_to(Some(Rc::clone(&sequence_graph)))
             })
             .collect())
     }
@@ -759,11 +761,12 @@ impl PySequenceGraph {
         let graph = BlockGroup::get_graph(conn, context.workspace(), &self.id, None)
             .map_err(block_group_err_to_pyerr)?;
         let dict = PyDict::new(py);
+        let sequence_graph = Rc::new(self.clone());
         let nodes: Vec<PyGraphNode> = graph
             .nodes()
             .map(|node| {
                 PyGraphNode::new(node.node_id, node.sequence_start, node.sequence_end)
-                    .attached_to(Some(self.clone()))
+                    .attached_to(Some(Rc::clone(&sequence_graph)))
             })
             .collect();
         dict.set_item("nodes", nodes)?;
@@ -784,9 +787,9 @@ impl PySequenceGraph {
             edges.set_item(
                 (
                     PyGraphNode::new(src.node_id, src.sequence_start, src.sequence_end)
-                        .attached_to(Some(self.clone())),
+                        .attached_to(Some(Rc::clone(&sequence_graph))),
                     PyGraphNode::new(dst.node_id, dst.sequence_start, dst.sequence_end)
-                        .attached_to(Some(self.clone())),
+                        .attached_to(Some(Rc::clone(&sequence_graph))),
                 ),
                 weights?,
             )?;
@@ -852,6 +855,7 @@ impl PySequenceGraph {
         };
         // Petgraph walks from the target back to the source, and yields nothing when the target
         // is unreachable.
+        let sequence_graph = Rc::new(self.clone());
         let mut mandatory = simple_fast(&graph, source)
             .dominators(target)
             .into_iter()
@@ -859,7 +863,7 @@ impl PySequenceGraph {
             .filter(|&node| node != source && node != target && node.length() > 0)
             .map(|node| {
                 PyGraphNode::new(node.node_id, node.sequence_start, node.sequence_end)
-                    .attached_to(Some(self.clone()))
+                    .attached_to(Some(Rc::clone(&sequence_graph)))
             })
             .collect::<Vec<_>>();
         mandatory.reverse();
@@ -892,13 +896,14 @@ impl PySequenceGraph {
                 )
             })?;
             let py_digraph = rustworkx.getattr("PyDiGraph")?.call0()?;
+            let sequence_graph = Rc::new(self.clone());
             let mut node_map: HashMap<GraphNode, usize> = HashMap::new();
             for node in graph.nodes() {
                 let node_data = PyDict::new(py);
                 node_data.set_item(
                     "key",
                     PyGraphNode::new(node.node_id, node.sequence_start, node.sequence_end)
-                        .attached_to(Some(self.clone())),
+                        .attached_to(Some(Rc::clone(&sequence_graph))),
                 )?;
                 let index: usize = py_digraph
                     .call_method1("add_node", (node_data,))?
@@ -957,12 +962,13 @@ impl PySequenceGraph {
                 )
             })?;
             let nx_digraph = networkx.getattr("DiGraph")?.call0()?;
+            let sequence_graph = Rc::new(self.clone());
             for node in graph.nodes() {
                 nx_digraph.call_method(
                     "add_node",
                     (
                         PyGraphNode::new(node.node_id, node.sequence_start, node.sequence_end)
-                            .attached_to(Some(self.clone())),
+                            .attached_to(Some(Rc::clone(&sequence_graph))),
                     ),
                     None,
                 )?;
@@ -986,9 +992,9 @@ impl PySequenceGraph {
                     "add_edge",
                     (
                         PyGraphNode::new(src.node_id, src.sequence_start, src.sequence_end)
-                            .attached_to(Some(self.clone())),
+                            .attached_to(Some(Rc::clone(&sequence_graph))),
                         PyGraphNode::new(dst.node_id, dst.sequence_start, dst.sequence_end)
-                            .attached_to(Some(self.clone())),
+                            .attached_to(Some(Rc::clone(&sequence_graph))),
                     ),
                     Some(&kwargs),
                 )?;
@@ -1117,6 +1123,7 @@ impl PySequenceGraph {
             &self.name,
         )
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let sequence_graph = Rc::new(self.clone());
         let mut result: Vec<PyAnnotation> = annotations
             .into_iter()
             .map(|a| PyAnnotation {
@@ -1125,7 +1132,7 @@ impl PySequenceGraph {
                 context: Some(ctx.clone()),
                 source_block_group_id: Some(bg_id),
                 locus: None,
-                sequence_graph: Some(self.clone()),
+                sequence_graph: Some(Rc::clone(&sequence_graph)),
             })
             .collect();
         result.extend(self.file_annotations(ctx)?);
@@ -1208,7 +1215,7 @@ impl PySequenceGraph {
                     ann_segments: annotation_segments.clone(),
                     source_block_group_id: Some(self.id),
                     locus: Some(target_locus),
-                    sequence_graph: Some(self.clone()),
+                    sequence_graph: Some(Rc::new(self.clone())),
                 };
                 Ok((
                     result,
@@ -1681,7 +1688,7 @@ impl PySequenceGraph {
                 locus.expect("should return the replacement locus"),
                 self.context.clone(),
             )
-            .attached_to(Some(self.clone()))
+            .attached_to(Some(Rc::new(self.clone())))
         })
     }
 
@@ -1817,7 +1824,8 @@ impl PySequenceGraph {
             }
         };
         insert_at_positions(self, &site, sequence, message, mode).map(|locus| {
-            PyGraphLocus::with_context(locus, self.context.clone()).attached_to(Some(self.clone()))
+            PyGraphLocus::with_context(locus, self.context.clone())
+                .attached_to(Some(Rc::new(self.clone())))
         })
     }
 }

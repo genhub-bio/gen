@@ -8,7 +8,7 @@
 //! once: stepping it further splits one position into one per route, and `|` combines the positions
 //! of separate superpositions, so a single edit can attach to every variant a superposition covers.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, rc::Rc};
 
 use gen_core::{HashId, Strand, is_end_node, is_start_node, is_terminal};
 use gen_graph::{GenGraph, GraphNode};
@@ -227,7 +227,7 @@ pub struct PyPosition {
     /// The block the position was read from; `position` falls in or bounds it.
     pub(crate) block: GraphNode,
     /// The sequence graph this position steps through, or ``None`` when unattached.
-    pub(crate) sequence_graph: Option<PySequenceGraph>,
+    pub(crate) sequence_graph: Option<Rc<PySequenceGraph>>,
 }
 
 impl PyPosition {
@@ -254,7 +254,7 @@ impl PyPosition {
     }
 
     /// This position attached to `sequence_graph`, so it can step through it.
-    pub(crate) fn attached_to(mut self, sequence_graph: Option<PySequenceGraph>) -> Self {
+    pub(crate) fn attached_to(mut self, sequence_graph: Option<Rc<PySequenceGraph>>) -> Self {
         self.sequence_graph = sequence_graph;
         self
     }
@@ -271,7 +271,7 @@ impl PyPosition {
     /// This position's own sequence graph, needed to step it.
     ///
     /// Mirrors `PySuperPosition::require_graph`'s error wording.
-    fn require_graph(&self) -> PyResult<PySequenceGraph> {
+    fn require_graph(&self) -> PyResult<Rc<PySequenceGraph>> {
         self.sequence_graph.clone().ok_or_else(|| {
             PyValueError::new_err(
                 "position has no sequence graph to step through; attach one with pos.on(sg)",
@@ -286,7 +286,7 @@ impl PyPosition {
         let sequence_graph = self.require_graph()?;
         let superposition = PySuperPosition {
             positions: vec![self.clone()],
-            sequence_graph: Some(sequence_graph.clone()),
+            sequence_graph: Some(Rc::clone(&sequence_graph)),
         };
         let stepped = superposition.stepped(delta)?;
         match stepped.positions.as_slice() {
@@ -341,7 +341,7 @@ impl PyPosition {
     /// The sequence graph this position steps through, or ``None`` if it is not attached to one.
     #[getter(graph)]
     fn py_graph(&self) -> Option<PySequenceGraph> {
-        self.sequence_graph.clone()
+        self.sequence_graph.as_deref().cloned()
     }
 
     /// This position, attached to another sequence graph that holds the same base.
@@ -369,7 +369,7 @@ impl PyPosition {
         let context = sequence_graph.require_context("Position.on")?;
         let graph = current_graph(context, &sequence_graph.id)?;
         let mut located = Self::located(&graph, self.position)?;
-        located.sequence_graph = Some(sequence_graph.clone());
+        located.sequence_graph = Some(Rc::new(sequence_graph.clone()));
         Ok(located)
     }
 
@@ -495,7 +495,7 @@ fn canonical_positions(mut positions: Vec<PyPosition>) -> Vec<PyPosition> {
 #[derive(Clone)]
 pub struct PySuperPosition {
     pub(crate) positions: Vec<PyPosition>,
-    pub(crate) sequence_graph: Option<PySequenceGraph>,
+    pub(crate) sequence_graph: Option<Rc<PySequenceGraph>>,
 }
 
 impl From<PyPosition> for PySuperPosition {
@@ -522,7 +522,7 @@ impl PySuperPosition {
     }
 
     /// The sequence graph every position is attached to, or `None` unless they all share one.
-    fn shared_graph(positions: &[PyPosition]) -> Option<PySequenceGraph> {
+    fn shared_graph(positions: &[PyPosition]) -> Option<Rc<PySequenceGraph>> {
         let first = positions.first()?.sequence_graph.as_ref()?;
         positions
             .iter()
@@ -558,7 +558,7 @@ impl PySuperPosition {
         })
     }
 
-    fn require_graph(&self) -> PyResult<(GenGraph, &PySequenceGraph)> {
+    fn require_graph(&self) -> PyResult<(GenGraph, &Rc<PySequenceGraph>)> {
         let sequence_graph = self.sequence_graph.as_ref().ok_or_else(|| {
             PyValueError::new_err(
                 "superposition has no sequence graph to step through; attach one with sp.on(sg)",
@@ -585,7 +585,7 @@ impl PySuperPosition {
         }
         Ok(Self {
             positions,
-            sequence_graph: Some(sequence_graph.clone()),
+            sequence_graph: Some(Rc::clone(sequence_graph)),
         })
     }
 }
@@ -627,7 +627,7 @@ impl PySuperPosition {
     /// one.
     #[getter(graph)]
     fn py_graph(&self) -> Option<PySequenceGraph> {
-        self.sequence_graph.clone()
+        self.sequence_graph.as_deref().cloned()
     }
 
     /// This superposition, attached to another sequence graph that holds the same bases.
@@ -657,7 +657,7 @@ impl PySuperPosition {
                 .iter()
                 .map(|position| PyPosition::located(&graph, position.position))
                 .collect::<PyResult<_>>()?,
-            sequence_graph: Some(sequence_graph.clone()),
+            sequence_graph: Some(Rc::new(sequence_graph.clone())),
         })
     }
 
@@ -719,7 +719,7 @@ impl PySuperPosition {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{collections::HashMap, rc::Rc};
 
     use r#gen::test_helpers::{TestContext, create_bg, setup_gen_on_disk};
     use gen_core::{HashId, PATH_END_NODE_ID, PATH_START_NODE_ID, Strand};
@@ -821,7 +821,7 @@ mod tests {
             },
         )
         .expect("should locate position");
-        position.sequence_graph = Some(sequence_graph.clone());
+        position.sequence_graph = Some(Rc::new(sequence_graph.clone()));
         position
     }
 
