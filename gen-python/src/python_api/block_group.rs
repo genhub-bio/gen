@@ -44,8 +44,8 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use super::{
     annotation::PyAnnotation,
     editing::{
-        EditKind, EditMode, EditRequest, InsertSite, copy_annotations, edit_sequence_graph,
-        insert_at_positions,
+        EditKind, EditMode, EditRequest, InsertSite, SpliceSite, copy_annotations,
+        edit_sequence_graph, insert_at_positions, splice_graph,
     },
     graph_node::PyGraphNode,
     graph_read::{
@@ -1722,6 +1722,56 @@ impl PySequenceGraph {
             mode: EditMode { stack },
         };
         edit_sequence_graph(self, target, &request).map(|_| ())
+    }
+
+    /// Insert or substitute all routes of another graph at forward positions.
+    ///
+    /// Give ``before`` or ``after`` for an insertion. Give both to replace the interval
+    /// strictly between the two positions, retaining both flanks. For example,
+    /// ``graph.splice(fragment, after=left, before=right)`` replaces every route
+    /// between the flanks. Adjacent flanks give an insertion. Use the start and
+    /// end sentinels to include the first or last base in a replacement.
+    ///
+    /// A `SuperPosition` connects all selected routes through a single insert,
+    /// as in `insert`. Set ``stack=True`` to keep the original routes alongside it.
+    /// Every selected left flank must reach every selected right flank. Without
+    /// stacking, the boundaries must enclose all affected routes.
+    ///
+    /// Splicing reuses existing nodes. If the graphs share any nodes, every join
+    /// between sequence flanks must connect consecutive bases of the same node.
+    /// Every shared node must participate in such a join. Other collisions raise
+    /// ``ValueError``. To rejoin consecutive pieces from `chunks` without overlap,
+    /// use ``left.splice(right, before=left.end(), update_path=True)``.
+    ///
+    /// Both graphs must belong to the same repository. Database annotations are copied.
+    /// File annotations stay on the original reference.
+    /// By default the destination keeps its reference coordinates. Set ``update_path=True``
+    /// to splice the insert's current path into the destination's. Both paths must exist
+    /// and each supplied side must select exactly one site on the destination path.
+    #[pyo3(signature = (insert, *, before=None, after=None, stack=false, update_path=false))]
+    fn splice(
+        &self,
+        insert: &PySequenceGraph,
+        #[gen_stub(override_type(type_repr = "Position | SuperPosition | None", imports = ()))]
+        before: Option<&Bound<'_, PyAny>>,
+        #[gen_stub(override_type(type_repr = "Position | SuperPosition | None", imports = ()))]
+        after: Option<&Bound<'_, PyAny>>,
+        stack: bool,
+        update_path: bool,
+    ) -> PyResult<()> {
+        let before = before.map(positions_of).transpose()?;
+        let after = after.map(positions_of).transpose()?;
+        let site = match (after.as_deref(), before.as_deref()) {
+            (Some(after), Some(before)) => SpliceSite::Between { after, before },
+            (Some(after), None) => SpliceSite::At(InsertSite::After(after)),
+            (None, Some(before)) => SpliceSite::At(InsertSite::Before(before)),
+            (None, None) => {
+                return Err(PyTypeError::new_err(
+                    "splice() needs a position: pass after= or before=",
+                ));
+            }
+        };
+        splice_graph(self, insert, &site, EditMode { stack }, update_path)
     }
 
     /// Insert a sequence next to a position.

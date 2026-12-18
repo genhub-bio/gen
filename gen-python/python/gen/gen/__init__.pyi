@@ -2790,6 +2790,41 @@ class SequenceGraph:
         ...     if annotation.name.startswith("repeat"):
         ...         graph.delete(annotation)
         """
+    def splice(
+        self,
+        insert: SequenceGraph,
+        *,
+        before: Position | SuperPosition | None = None,
+        after: Position | SuperPosition | None = None,
+        stack: builtins.bool = False,
+        update_path: builtins.bool = False,
+    ) -> None:
+        r"""
+        Insert or substitute all routes of another graph at forward positions.
+
+        Give ``before`` or ``after`` for an insertion. Give both to replace the interval
+        strictly between the two positions, retaining both flanks. For example,
+        ``graph.splice(fragment, after=left, before=right)`` replaces every route
+        between the flanks. Adjacent flanks give an insertion. Use the start and
+        end sentinels to include the first or last base in a replacement.
+
+        A `SuperPosition` connects all selected routes through a single insert,
+        as in `insert`. Set ``stack=True`` to keep the original routes alongside it.
+        Every selected left flank must reach every selected right flank. Without
+        stacking, the boundaries must enclose all affected routes.
+
+        Splicing reuses existing nodes. If the graphs share any nodes, every join
+        between sequence flanks must connect consecutive bases of the same node.
+        Every shared node must participate in such a join. Other collisions raise
+        ``ValueError``. To rejoin consecutive pieces from `chunks` without overlap,
+        use ``left.splice(right, before=left.end(), update_path=True)``.
+
+        Both graphs must belong to the same repository. Database annotations are copied.
+        File annotations stay on the original reference.
+        By default the destination keeps its reference coordinates. Set ``update_path=True``
+        to splice the insert's current path into the destination's. Both paths must exist
+        and each supplied side must select exactly one site on the destination path.
+        """
     def insert(
         self,
         sequence: builtins.str,
