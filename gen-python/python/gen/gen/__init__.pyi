@@ -2644,8 +2644,34 @@ class SequenceGraph:
         r"""
         Return the zero-width position after every route's last base.
         """
+    def chunks(
+        self: SequenceGraph,
+        breakpoints: typing.Sequence[int]
+        | typing.Sequence[Position]
+        | typing.Sequence[Locus],
+        *,
+        new_sample: str | typing.Sequence[str] | None = None,
+        new_name: typing.Sequence[str] | None = None,
+    ) -> list[SequenceGraph]:
+        """Split a graph into ordered pieces in one transaction.
+
+        Supply one kind of breakpoint in traversal order. Integers cut at zero-based
+        current-path offsets. Forward positions cut before the given base. Each
+        forward locus specifies an unbranched overlap shared by two adjacent pieces.
+        Overlapping pieces require distinct samples. An empty list gives one piece.
+
+        Pass a string for a shared new_sample or one sample per piece. Supply
+        new_name for multiple pieces in one sample. Omitting new_sample uses
+        the source sample. Each list must have one entry per piece. Pieces that
+        keep the graph name inherit annotations. Renamed pieces copy intersecting
+        database annotations.
+        """
+        ...
     def subgraph(
-        self, new_sample: builtins.str, start: Position | int, end: Position | int
+        self,
+        new_sample: builtins.str,
+        start: Position | int | None,
+        end: Position | int | None,
     ) -> SequenceGraph:
         r"""
         Copy the part of this graph between two points into a new sample.
@@ -2658,12 +2684,13 @@ class SequenceGraph:
         ----------
         new_sample : str
             Name of the sample to create for the copy.
-        start : Position or int
+        start : Position, int or None
             The first base to include, as a `Position` such as ``locus.start()``, or a 0-based
             coordinate along the current path.
-        end : Position or int
+        end : Position, int or None
             The last base to include, as a `Position` such as ``locus.end()``, or the coordinate
-            just past it along the current path, like a Python slice.
+            just past it along the current path, like a Python slice. With Position bounds,
+            None at either end uses the corresponding graph sentinel.
 
         Returns
         -------
@@ -2681,36 +2708,6 @@ class SequenceGraph:
         >>> mcs = graph.subgraph("mcs", 390, 460)
         >>> hit = graph.search("GAATTC")[0]
         >>> site = graph.subgraph("ecori-site", hit.start(), hit.end())
-        """
-    def chunks(
-        self,
-        new_sample: builtins.str,
-        breakpoints: typing.Optional[typing.Sequence[builtins.int]] = None,
-        chunk_size: typing.Optional[builtins.int] = None,
-    ) -> builtins.list[SequenceGraph]:
-        r"""
-        Split this graph into consecutive pieces, each a new sequence graph.
-
-        Give either ``breakpoints`` or ``chunk_size``. Coordinates count along the current path, and
-        each piece keeps every variant route inside it.
-
-        Parameters
-        ----------
-        new_sample : str
-            Name of the sample to create for the pieces.
-        breakpoints : list of int, optional
-            Coordinates at which to split.
-        chunk_size : int, optional
-            Split into pieces of this many bases; the last piece may be shorter.
-
-        Returns
-        -------
-        list of SequenceGraph
-            The pieces in order along the graph, so ``repo.stitch(pieces, ...)`` joins them back.
-
-        Examples
-        --------
-        >>> pieces = graph.chunks("pieces", chunk_size=1000)
         """
     def replace(
         self,

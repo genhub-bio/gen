@@ -126,6 +126,8 @@ or join. Only these positions have `is_start` or `is_end` set. Step inward by on
 the first or last bases. Stepping outward from a boundary raises `IndexError`.
 Use `graph.insert("AC", after=graph.start())` to prepend or
 `graph.insert("GT", before=graph.end())` to append across the graph.
+Use `graph.subgraph("prefix", graph.start(), x)` or `graph.subgraph("suffix", x, graph.end())`
+to include all beginnings or endings and the base at `x`. Loci contain only bases.
 
 An ordinary `Position` identifies one base by its node, offset, and strand. `node[i]` is the position of base `i`
 of a `Node` on the forward strand, with negative indexes counting from the end, and `node[i:j]` is the `Locus` of
@@ -207,12 +209,47 @@ codon table, output collection, and start coordinate control translation.
   sample. The points can be the start and end of a `Locus` (pass `locus.start()` and `locus.end()`),
   two individual `Position` objects, or two integer coordinates along the linear reference frame.
   Internal variant routes are retained.
-- `graph.chunks(new_sample, breakpoints=None, chunk_size=None)` divides a graph into ordered
-  subgraphs using breakpoints or equal chunk size, with coordinates measured along the linear
-  reference frame.
+- `graph.chunks(breakpoints, *, new_sample=None, new_name=None)` returns one graph per
+  piece in traversal order. The entire split is recorded in one transaction.
 - `repo.stitch(parts, new_sample, new_region)` joins `SequenceGraph` or `Locus` parts end to end
   into a new graph. A locus contributes all variant routes inside its bounds. Parts must be from
   one collection, forward strand, and non-overlapping; graph parts need a current path.
+
+### Split a graph into named pieces
+
+Supply one kind of breakpoint in traversal order. Integer offsets count from zero
+on the current path. A forward `Position` starts the next piece. A nonempty forward
+`Locus` defines the entire region shared by adjacent pieces. Overlaps must be
+unbranched, disjoint and in separate samples. Choose boundaries shared by all
+routes to retain every alternative. A route bypassing a cut can be omitted.
+
+Each list of identifiers must have one entry per piece. Two breakpoints produce
+three pieces, and an empty list produces one. A string for `new_sample` selects
+one shared sample. A one-element list is valid only for a single piece.
+Python uses identifiers exactly as supplied.
+
+```python
+# Keep the original graph name and inherit annotations from the parent sample.
+pieces = graph.chunks([4, 8], new_sample=["S1", "S2", "S3"])
+
+# Give each piece a new graph name in one sample.
+names = ["left", "middle", "right"]
+parts = graph.chunks([4, 8], new_sample="components", new_name=names)
+
+# On AAAACCCCGGGG, share two Cs and then three Gs.
+regions = [graph.locus(4, 6), graph.locus(8, 11)]
+left, middle, right = graph.chunks(regions, new_sample=["A", "B", "C"])
+# AAAACC, CCCCGGG, GGGG
+```
+
+Omit `new_sample` to create named graphs in the original sample. Supply both lists
+to choose each destination independently. Each sample and graph name pair must
+be available. Renamed pieces copy intersecting database annotations, clipped to
+their bases. Later source annotations propagate only to same-name descendants.
+
+For regular cuts, pass integer offsets such as `range(500, 2501, 500)`. The Python
+method replaces `subgraphs()` and the old `chunks(new_sample, ...)` signature.
+Use locus slices for overlaps. The CLI still supports fixed sizes and numbered names.
 
 ## 7. History, branches, and remotes
 

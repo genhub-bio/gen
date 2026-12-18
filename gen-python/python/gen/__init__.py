@@ -32,10 +32,14 @@ from .gen import (
     clone,
 )
 
+from ._subgraphs import chunks as _chunks
+
 # Only a live Jupyter kernel can display the browser canvas. Route terminals,
 # scripts, and AI REPLs to the text widget even when the optional dependencies
 # happen to be installed.
 from .text_widget import TextGraphWidget, _in_jupyter_kernel
+
+SequenceGraph.chunks = _chunks
 
 if _in_jupyter_kernel() and _os.environ.get("GEN_NOTEBOOK_TEXT_OUTPUT") != "1":
     try:

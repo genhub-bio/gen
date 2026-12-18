@@ -60,6 +60,9 @@ use super::{
     utils::block_group_err_to_pyerr,
 };
 
+mod splice;
+pub(crate) use splice::copy_annotations;
+
 /// The chromosome indexes an edge is recorded under. Edits never write phases.
 type Rows = BTreeSet<i64>;
 
