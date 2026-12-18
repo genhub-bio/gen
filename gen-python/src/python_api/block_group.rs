@@ -24,7 +24,7 @@ use r#gen::{
     },
 };
 use gen_annotations::projection::annotation_segments;
-use gen_core::{Strand, is_end_node, is_start_node};
+use gen_core::{PATH_END_NODE_ID, PATH_START_NODE_ID, Strand, is_end_node, is_start_node};
 use gen_graph::GraphNode;
 use gen_models::{
     accession::{Accession, AccessionSpan, NewAccession},
@@ -33,6 +33,7 @@ use gen_models::{
     db::DbContext,
     locus::GraphLocus,
     operations::{OperationInfo, OperationSummary},
+    region::Region,
     sample::Sample,
 };
 use petgraph::algo::dominators::simple_fast;
@@ -49,7 +50,10 @@ use super::{
         EditKind, EditMode, EditRequest, InsertSite, edit_sequence_graph, insert_at_positions,
     },
     graph_node::PyGraphNode,
-    graph_read::{current_graph, locus_from_region, shortest_route},
+    graph_read::{
+        LocusTarget, current_graph, locus_from_coordinates, locus_from_region, path_coordinate,
+        shortest_route,
+    },
     graph_search::PyGraphLocus,
     hash_id::PyHashId,
     jupyter_widget::{PlotOptions, PyGraphController, WidgetOptions, build_widget},
@@ -150,6 +154,43 @@ pub struct PySequenceGraph {
 }
 
 impl PySequenceGraph {
+    fn coordinate_locus(&self, start: i64, end: i64) -> PyResult<PyGraphLocus> {
+        // GFA graphs can have an empty name, which a region string cannot express.
+        let region = Region {
+            name: self.name.clone(),
+            start: Some(start),
+            end: Some(end),
+        };
+        let context = self.require_context("locus()")?;
+        let target =
+            locus_from_coordinates(context, &region, &self.collection_name, &self.sample_name)?;
+        self.attach_locus(context, target)
+    }
+
+    fn attach_locus(&self, context: &DbContext, target: LocusTarget) -> PyResult<PyGraphLocus> {
+        if let Some(block_group_id) = target.block_group_id
+            && block_group_id != self.id
+        {
+            return Err(PyValueError::new_err(format!(
+                "region resolves outside sequence graph '{}'",
+                self.name
+            )));
+        }
+        Ok(
+            PyGraphLocus::with_context(target.locus, Some(context.clone()))
+                .attached_to(Some(self.clone())),
+        )
+    }
+
+    fn boundary(&self, node_id: HashId) -> PyResult<PyPosition> {
+        let graph = current_graph(self.require_context("graph boundary")?, &self.id)?;
+        let mut blocks = graph.nodes().filter(|block| block.node_id == node_id);
+        let (Some(block), None) = (blocks.next(), blocks.next()) else {
+            return Err(PyValueError::new_err("expected a unique graph sentinel"));
+        };
+        Ok(PyPosition::in_block(block, 0, Strand::Forward).attached_to(Some(self.clone())))
+    }
+
     /// Features of every annotation file in the repository that land on this graph.
     ///
     /// Unlike the widget, which reads indexed files a viewport at a time, this reads each file
@@ -490,12 +531,17 @@ impl PySequenceGraph {
     /// current path. ``graph.locus(100, 110)`` is the same as ``graph.region("name:100-110")``
     /// without building the string.
     ///
+    /// Two `Position` arguments name the span by its first and last base, both included, so
+    /// ``graph.locus(locus.start(), locus.end())`` gives back ``locus``. Both positions must lie
+    /// on the current path, read on its strand, and the start must not come after the end.
+    ///
     /// Parameters
     /// ----------
-    /// start : int
+    /// start : int or Position
     ///     First base of the span.
-    /// end : int
-    ///     Base just past the end of the span.
+    /// end : int or Position
+    ///     Base just past the end of the span for an int, or the last base of the span for a
+    ///     `Position`. Pass two ints or two positions, not a mix.
     ///
     /// Returns
     /// -------
@@ -506,22 +552,57 @@ impl PySequenceGraph {
     /// Raises
     /// ------
     /// ValueError
-    ///     If the span is empty, lies outside the current path, or covers more than one route.
+    ///     If the span is empty, lies outside the current path, or covers more than one route, or
+    ///     a position is not on the current path or comes after the end position.
+    /// TypeError
+    ///     If the arguments are not two ints or two positions.
     ///
     /// Examples
     /// --------
     /// >>> graph = repo.import_sequence("AAAACCCCGGGGTTTT", name="demo")
     /// >>> graph.locus(4, 8).sequence
     /// 'CCCC'
+    /// >>> first = graph.locus(4, 5).start()
+    /// >>> graph.locus(first, first + 3).sequence
+    /// 'CCCC'
     // A `backbone` argument naming another path to count along belongs here once named paths are
     // supported; until then coordinates always follow the current path.
-    pub fn locus(&self, start: i64, end: i64) -> PyResult<PyGraphLocus> {
+    pub fn locus(
+        &self,
+        #[gen_stub(override_type(type_repr = "int | Position", imports = ()))] start: &Bound<
+            '_,
+            PyAny,
+        >,
+        #[gen_stub(override_type(type_repr = "int | Position", imports = ()))] end: &Bound<
+            '_,
+            PyAny,
+        >,
+    ) -> PyResult<PyGraphLocus> {
+        if let (Ok(first), Ok(last)) = (
+            start.extract::<PyRef<PyPosition>>(),
+            end.extract::<PyRef<PyPosition>>(),
+        ) {
+            let context = self.require_context("locus()")?;
+            let first = path_coordinate(context, &self.id, &first.position)?;
+            let last = path_coordinate(context, &self.id, &last.position)?;
+            if last < first {
+                return Err(PyValueError::new_err(
+                    "locus needs the start position to come before the end position on the current path",
+                ));
+            }
+            return self.coordinate_locus(first, last + 1);
+        }
+        let (Ok(start), Ok(end)) = (start.extract::<i64>(), end.extract::<i64>()) else {
+            return Err(PyTypeError::new_err(
+                "locus needs two integers or two Positions",
+            ));
+        };
         if start < 0 || end <= start {
             return Err(PyValueError::new_err(format!(
                 "locus needs 0 <= start < end, got start={start}, end={end}"
             )));
         }
-        self.region(&format!("{}:{start}-{end}", self.name))
+        self.coordinate_locus(start, end)
     }
 
     /// The `Locus` a region string names, without editing anything.
@@ -552,18 +633,7 @@ impl PySequenceGraph {
     pub fn region(&self, region: &str) -> PyResult<PyGraphLocus> {
         let context = self.require_context("region()")?;
         let target = locus_from_region(context, region, &self.collection_name, &self.sample_name)?;
-        if let Some(block_group_id) = target.block_group_id
-            && block_group_id != self.id
-        {
-            return Err(PyValueError::new_err(format!(
-                "region resolves outside sequence graph '{}'",
-                self.name
-            )));
-        }
-        Ok(
-            PyGraphLocus::with_context(target.locus, Some(context.clone()))
-                .attached_to(Some(self.clone())),
-        )
+        self.attach_locus(context, target)
     }
 
     /// Every distinct sequence that a route through the graph spells.
@@ -1400,6 +1470,16 @@ impl PySequenceGraph {
 #[gen_stub_pymethods]
 #[pymethods]
 impl PySequenceGraph {
+    /// Return the zero-width position before every route's first base.
+    fn start(&self) -> PyResult<PyPosition> {
+        self.boundary(PATH_START_NODE_ID)
+    }
+
+    /// Return the zero-width position after every route's last base.
+    fn end(&self) -> PyResult<PyPosition> {
+        self.boundary(PATH_END_NODE_ID)
+    }
+
     /// Copy the part of this graph between two points into a new sample.
     ///
     /// Every variant route between the two points is kept, not only the current path. The new
@@ -1755,6 +1835,7 @@ mod tests {
         path::Path,
         sequence::Sequence,
     };
+    use pyo3::{IntoPyObject as _, Py, Python, exceptions::PyTypeError};
 
     use super::PySequenceGraph;
     use crate::python_api::locus::GraphLocusExt as _;
@@ -1921,5 +2002,45 @@ mod tests {
                 .contains("resolves outside sequence graph 'chr1'"),
             "unexpected error message: {error}"
         );
+    }
+
+    #[test]
+    fn test_locus_from_two_positions_includes_both_ends() {
+        let context = setup_gen_on_disk();
+        let conn = context.graph().conn();
+        let (block_group_id, _path) = setup_block_group(conn);
+        let graph = sequence_graph(&context, block_group_id, "chr1");
+
+        // The fixture path reads "AAAAAAAAAA" then "TTTTTTTTTT", so bases 8 and 12 are the
+        // last-but-one A and the third T.
+        let (first, last) = (
+            graph.region("chr1:8-9").expect("should resolve region"),
+            graph.region("chr1:12-13").expect("should resolve region"),
+        );
+        Python::initialize();
+        Python::attach(|python| {
+            let first = Py::new(python, first.start().expect("should have a start"))
+                .expect("should wrap position");
+            let last = Py::new(python, last.end().expect("should have an end"))
+                .expect("should wrap position");
+            let locus = graph
+                .locus(first.bind(python), last.bind(python))
+                .expect("should build a locus from two positions");
+            assert_eq!(
+                locus.graph_locus().sequence(conn, context.workspace()),
+                b"AATTT"
+            );
+
+            let Err(backwards) = graph.locus(last.bind(python), first.bind(python)) else {
+                panic!("a start after the end should fail");
+            };
+            assert!(backwards.to_string().contains("before the end position"));
+
+            let number = 12_i64.into_pyobject(python).expect("should convert an int");
+            let Err(mixed) = graph.locus(first.bind(python), number.as_any()) else {
+                panic!("mixing a position and an int should fail");
+            };
+            assert!(mixed.is_instance_of::<PyTypeError>(python));
+        });
     }
 }

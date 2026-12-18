@@ -107,7 +107,8 @@ A `SequenceGraph` exposes `name`, `id`, `sample`, `collection`, and `annotations
 - `graph.region("chr1:100-110")` resolves a region string to a locus without editing. A region
   string names a sequence graph and a 0-based, half-open interval on its linear reference path:
   `"graph_name:start-end"`. `graph.locus(start, end)` makes the equivalent span without building
-  the string.
+  the string. `graph.locus(first, last)` also takes two positions on the current path and covers
+  both of them, so `graph.locus(locus.start(), locus.end())` gives back `locus`.
 - `graph.all_sequences()` returns every possible walk through the graph as `Sequence` values.
   Different walks that spell the same bases are represented once. `str(sequence)` gives its bases.
   `Sequence(name, sequence)` also represents named library
@@ -120,11 +121,23 @@ A `SequenceGraph` exposes `name`, `id`, `sample`, `collection`, and `annotations
   target). Omitted ends are the start and end of the graph. The end nodes themselves are left out,
   and the list is empty if the target cannot be reached.
 
-`Position` identifies one base by its node, offset, and strand. `node[i]` is the position of base `i`
+`graph.start()` and `graph.end()` each return a single zero-width `Position` even at a fork
+or join. Only these positions have `is_start` or `is_end` set. Step inward by one to reach
+the first or last bases. Stepping outward from a boundary raises `IndexError`.
+Use `graph.insert("AC", after=graph.start())` to prepend or
+`graph.insert("GT", before=graph.end())` to append across the graph.
+
+An ordinary `Position` identifies one base by its node, offset, and strand. `node[i]` is the position of base `i`
 of a `Node` on the forward strand, with negative indexes counting from the end, and `node[i:j]` is the `Locus` of
 those bases. `position + n` and `position - n`
 walk forward and backward through the graph along that strand. If a step crosses a junction and
 reaches multiple positions, the result is a `SuperPosition` representing those positions at once.
+Arithmetic on a `SuperPosition` moves every position by the same number of bases.
+Routes that reach the same position on the same step merge. The result remains a
+`SuperPosition` even if it has only one member. Arithmetic starting from a `Position`
+returns a `Position` when all routes reach one endpoint. If any route runs off the
+graph, the operation raises `IndexError`.
+
 You can also make a `SuperPosition` by combining positions with `|` or by calling
 `SuperPosition(pos_a, pos_b, ...)`. SuperPositions allow you to edit multiple sites in the graph at
 once. `position.on(graph)` and `superposition.on(graph)` use those coordinates on another graph

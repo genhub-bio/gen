@@ -20,7 +20,7 @@ use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
 };
 
-use super::{locus::GraphLocusExt as _, utils::block_group_err_to_pyerr};
+use super::{locus::GraphLocusExt as _, position::Position, utils::block_group_err_to_pyerr};
 
 /// A locus and the sequence graph named by its region, when available.
 pub(crate) struct LocusTarget {
@@ -35,10 +35,19 @@ pub(crate) fn locus_from_region(
     collection_name: &str,
     sample_name: &str,
 ) -> PyResult<LocusTarget> {
-    let conn = context.graph().conn();
     let parsed = Region::parse(region)
         .map_err(|err| PyValueError::new_err(format!("invalid region '{region}': {err}")))?;
-    let resolved = resolve(&parsed, conn, collection_name, sample_name)
+    locus_from_coordinates(context, &parsed, collection_name, sample_name)
+}
+
+pub(crate) fn locus_from_coordinates(
+    context: &DbContext,
+    region: &Region,
+    collection_name: &str,
+    sample_name: &str,
+) -> PyResult<LocusTarget> {
+    let conn = context.graph().conn();
+    let resolved = resolve(region, conn, collection_name, sample_name)
         .map_err(|err| PyValueError::new_err(format!("cannot resolve region '{region}': {err}")))?;
     // A block-group region's own tree spans every route through the graph, so once
     // edits add bubbles one coordinate maps to several blocks. Its current path gives
@@ -115,6 +124,46 @@ pub(crate) fn locus_from_region(
     })
 }
 
+/// The 0-based coordinate of `position` along the current path of a sequence graph, so a pair
+/// of positions can be turned into the region `Locus` building already understands.
+pub(crate) fn path_coordinate(
+    context: &DbContext,
+    block_group_id: &HashId,
+    position: &Position,
+) -> PyResult<i64> {
+    let conn = context.graph().conn();
+    let path = BlockGroup::get_current_path(conn, block_group_id, None)
+        .map_err(block_group_err_to_pyerr)?;
+    let tree = path
+        .intervaltree(conn)
+        .map_err(|err| PyRuntimeError::new_err(err.to_string()))?;
+    let mut coordinates = tree
+        .iter()
+        .filter(|entry| {
+            let block = entry.value;
+            block.node_id == position.node_id
+                && block.strand == position.strand
+                && (block.sequence_start..block.sequence_end).contains(&position.coordinate)
+        })
+        .map(|entry| {
+            let block = entry.value;
+            if block.strand == Strand::Reverse {
+                entry.range.start + (block.sequence_end - 1 - position.coordinate)
+            } else {
+                entry.range.start + (position.coordinate - block.sequence_start)
+            }
+        });
+    match (coordinates.next(), coordinates.next()) {
+        (Some(coordinate), None) => Ok(coordinate),
+        (None, _) => Err(PyValueError::new_err(
+            "position is not on the current path of this sequence graph",
+        )),
+        _ => Err(PyValueError::new_err(
+            "position occurs more than once on the current path",
+        )),
+    }
+}
+
 /// The graph as sequence reading sees it: retired edit sites dropped, then pruned.
 pub(crate) fn current_graph(context: &DbContext, block_group_id: &HashId) -> PyResult<GenGraph> {
     let conn = context.graph().conn();
@@ -158,7 +207,7 @@ pub(crate) fn shortest_route(
             return Some(route);
         }
         for successor in graph.neighbors_directed(block, Outgoing) {
-            if !is_terminal(successor.node_id)
+            if (successor == end || !is_terminal(successor.node_id))
                 && forward_edge(graph, block, successor)
                 && seen.insert(successor)
             {

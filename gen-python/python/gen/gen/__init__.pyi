@@ -464,6 +464,16 @@ class Position:
     5
     """
     @property
+    def is_start(self) -> builtins.bool:
+        r"""
+        Whether this is the zero-width graph start.
+        """
+    @property
+    def is_end(self) -> builtins.bool:
+        r"""
+        Whether this is the zero-width graph end.
+        """
+    @property
     def node(self) -> Node:
         r"""
         The `Node` this position is in.
@@ -510,15 +520,14 @@ class Position:
         The position ``delta`` bases further along this position's strand, or back for a negative
         ``delta``.
 
-        Returns a `Position` while the step lands on one base and a `SuperPosition` when it lands
-        after a fork.
+        Returns a `Position` for one distinct endpoint and a `SuperPosition` for several.
 
         Raises
         ------
         ValueError
             If this position is not attached to a sequence graph.
         IndexError
-            If the step leaves the sequence graph.
+            If any route leaves the sequence graph.
         """
     def __sub__(self, delta: builtins.int) -> typing.Any:
         r"""
@@ -2279,7 +2288,7 @@ class SequenceGraph:
         >>> [hit.sequence for hit in graph.search("gaNttc", sequence_kind="ssdna")]
         ['GAATTC']
         """
-    def locus(self, start: builtins.int, end: builtins.int) -> Locus:
+    def locus(self, start: int | Position, end: int | Position) -> Locus:
         r"""
         The `Locus` between two coordinates of the current path.
 
@@ -2287,12 +2296,17 @@ class SequenceGraph:
         current path. ``graph.locus(100, 110)`` is the same as ``graph.region("name:100-110")``
         without building the string.
 
+        Two `Position` arguments name the span by its first and last base, both included, so
+        ``graph.locus(locus.start(), locus.end())`` gives back ``locus``. Both positions must lie
+        on the current path, read on its strand, and the start must not come after the end.
+
         Parameters
         ----------
-        start : int
+        start : int or Position
             First base of the span.
-        end : int
-            Base just past the end of the span.
+        end : int or Position
+            Base just past the end of the span for an int, or the last base of the span for a
+            `Position`. Pass two ints or two positions, not a mix.
 
         Returns
         -------
@@ -2303,12 +2317,18 @@ class SequenceGraph:
         Raises
         ------
         ValueError
-            If the span is empty, lies outside the current path, or covers more than one route.
+            If the span is empty, lies outside the current path, or covers more than one route, or
+            a position is not on the current path or comes after the end position.
+        TypeError
+            If the arguments are not two ints or two positions.
 
         Examples
         --------
         >>> graph = repo.import_sequence("AAAACCCCGGGGTTTT", name="demo")
         >>> graph.locus(4, 8).sequence
+        'CCCC'
+        >>> first = graph.locus(4, 5).start()
+        >>> graph.locus(first, first + 3).sequence
         'CCCC'
         """
     def region(self, region: builtins.str) -> Locus:
@@ -2616,6 +2636,14 @@ class SequenceGraph:
         >>> protein.all_sequences()[0].sequence[:10]
         'MSIQHFRVAL'
         """
+    def start(self) -> Position:
+        r"""
+        Return the zero-width position before every route's first base.
+        """
+    def end(self) -> Position:
+        r"""
+        Return the zero-width position after every route's last base.
+        """
     def subgraph(
         self, new_sample: builtins.str, start: Position | int, end: Position | int
     ) -> SequenceGraph:
@@ -2845,9 +2873,9 @@ class SuperPosition:
     library column. Build one with ``SuperPosition(a, b, ...)`` or ``a | b``, or get one by stepping
     a `Position` past a fork.
 
-    ``superposition + n`` and ``superposition - n`` step a single position along its strand,
-    splitting it into one position per route at a fork. A superposition that already covers several
-    positions does not step, so a walk splits only on its last step.
+    ``superposition + n`` and ``superposition - n`` move every position along its strand.
+    A fork adds each possible next base. Routes reaching the same position on the same
+    step merge. The result remains a `SuperPosition` even when only one position remains.
 
     Stepping needs a sequence graph. Positions taken from loci of one sequence graph are attached to
     it already, and ``superposition.on(graph)`` attaches them to another graph that holds the same
@@ -2909,10 +2937,9 @@ class SuperPosition:
         Raises
         ------
         ValueError
-            If the superposition covers more than one position, which it does once a step has passed
-            a fork.
+            If the superposition is not attached to a sequence graph.
         IndexError
-            If the step leaves the sequence graph.
+            If any route leaves the sequence graph.
         """
     def __sub__(self, delta: builtins.int) -> SuperPosition:
         r"""

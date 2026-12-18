@@ -701,10 +701,16 @@ fn position_connections(
     toward_node_end: bool,
 ) -> PyResult<Vec<(Anchor, Anchor)>> {
     let block = require_blocks(graph, &[*position])?[0];
+    if position.points_outside(toward_node_end) {
+        return Err(PyValueError::new_err(
+            "cannot insert before the graph start or after the graph end",
+        ));
+    }
     if toward_node_end {
         let this = Anchor {
             block,
-            coordinate: position.coordinate + 1,
+            // A zero-width start already sits at the outgoing port.
+            coordinate: (position.coordinate + 1).min(block.sequence_end),
         };
         if this.coordinate < block.sequence_end {
             return Ok(vec![(this, this)]);
@@ -2526,7 +2532,7 @@ assert len(repo.get_operations()) == count
         use super::{END, Fixture, START, bubble, error_message, fixture, strings};
         use crate::python_api::{
             editing::{EditKind, EditMode, InsertSite},
-            position::{Neighbor, Position, neighbors, step},
+            position::{Position, step},
         };
 
         /// `sequence[start..end]` of a node named by its sequence.
@@ -2896,15 +2902,15 @@ assert len(repo.get_operations()) == count
                 strand: Strand::Forward,
             };
 
-            let found = neighbors(&graph, &position, true)
+            let found = step(&graph, &position, true)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(
                 found,
-                vec![Neighbor::Position(Position {
+                vec![Position {
                     coordinate: 6,
                     ..position
-                })]
+                }]
             );
         }
     }
@@ -3239,8 +3245,10 @@ assert len(repo.get_operations()) == count
             let graph = current_graph(&fixture.context, &fixture.graph.id)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
-            let Err(error) = step(&graph, &fixture.position("MNOP", 3), true) else {
-                panic!("stepping off the last position must fail");
+            let end = step(&graph, &fixture.position("MNOP", 3), true)
+                .expect("should reach graph end")[0];
+            let Err(error) = step(&graph, &end, true) else {
+                panic!("stepping past the graph end must fail");
             };
 
             assert!(error_message(error).contains("past the end"));
@@ -3983,13 +3991,8 @@ assert last + 1 == last.on(graph) + 1
 last = last.on(graph)
 fork = last + 1
 assert len(fork) == 2
-for walk, *arguments in [(fork.__add__, 1), (fork.__sub__, 1), (last.__add__, 2)]:
-    try:
-        walk(*arguments)
-    except ValueError as error:
-        assert 'cannot step' in str(error)
-    else:
-        assert False, 'a superposition covering several positions must not step'
+assert fork + 1 == last + 2
+assert fork - 1 == last
 [efgh] = graph.search('EFGH', sequence_kind='exact')
 [ijkl] = graph.search('IJKL', sequence_kind='exact')
 assert SuperPosition(efgh.start()).on(graph) + 3 == SuperPosition(efgh.end())
@@ -4002,11 +4005,15 @@ assert arm_ends == SuperPosition(efgh.end()) | SuperPosition(ijkl.end())
 assert arm_ends == efgh.end() | ijkl.end()
 assert efgh.end() + 1 == ijkl.end() + 1
 assert join - 1 == arm_ends
+assert fork + 3 == arm_ends
+assert fork + 4 == join
+assert join - 5 == last
+assert abcd.end() + 5 == efgh.end() + 1
 assert len(fork | join) == 3
 [mnop_start] = join.positions
 assert mnop_start.offset == 0 and mnop_start.strand == '+'
 try:
-    join + 4
+    join + 5
 except IndexError:
     pass
 else:
