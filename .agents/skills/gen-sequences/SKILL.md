@@ -41,18 +41,20 @@ names, argument names or return types.
 
 ## Read the reference for your step before you do it
 
+**Before any sequence edit, read both [design.md](references/design.md) and
+[positions.md](references/positions.md) in full**, even for a single base change or a CLI
+edit. Check which routes share the target. Edit through Gen using graph positions and
+loci so alternatives and annotations survive. Use strings only to inspect the result.
+
 | You are about to | Read first |
 |---|---|
 | load or save sequence files (FASTA, GenBank, GFA, VCF, GFF/BED, library CSV), or keep a non-sequence file | [references/files.md](references/files.md) |
-| edit sequence, apply variants, search, cut out or join pieces, translate, annotate, build a combinatorial library | [references/design.md](references/design.md) |
+| search or inspect sequence, navigate nodes and routes | [positions.md](references/positions.md) |
+| edit, apply variants, translate, annotate or build a combinatorial library | [design.md](references/design.md) and [positions.md](references/positions.md) |
+| extract, chunk, stitch, splice or plan assembly | [assembly.md](references/assembly.md) in addition to both editing references |
 | branch, merge, undo, inspect history, clone, push or pull | [references/version-control.md](references/version-control.md) |
 | show or inspect a graph, or give the user a picture of one | [references/visualize.md](references/visualize.md) |
 | run `gen` shell commands, or do something only the CLI offers | [references/cli.md](references/cli.md) |
-
-A typical job crosses several rows: import (files), branch (version control), edit (design),
-check (visualize), export (files). Read each reference when you reach that step; they are
-short. Do not skip `design.md` because an edit looks simple: coordinate and routing rules
-there prevent silent mistakes.
 
 Minimal end-to-end shape:
 
@@ -69,10 +71,15 @@ print(graph.plot())                                         # visualize.md
 graph.export_fasta("design.fa")                             # files.md (whole sample)
 ```
 
+For [assembly](references/assembly.md), keep one design’s name across separate samples
+when splitting for buildability. Name independent components separately. Use `splice()`
+when a destination keeps its identity and `stitch()` when peers form a new graph.
+
 ## Rules that prevent mistakes
 
 - Coordinates are `"<name>:<start>-<end>"`, 0-based, half-open. `locus.end()` is the last
-  *included* base, not the exclusive bound. Use `Locus`/`Position` objects as targets after edits.
+  *included* base. `graph.locus()` excludes an integer end but includes a position end.
+  `graph.start()` and `graph.end()` sit outside the bases. Use `Locus`/`Position` objects as targets after edits.
 - Insert takes keyword `before=` or `after=` positions, not both. Choose routes by combining
   positions into a `SuperPosition` with `|`. Replace a span between positions instead of inserting.
 - `stack=True` keeps original routes as alternatives; default edits supersede them. An edit
