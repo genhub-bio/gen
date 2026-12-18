@@ -30,7 +30,7 @@ Changes since the latest release, `v0.3.1`.
 ### SequenceGraph
 
 - Removed: `get_node_sequence`, `list_annotations`. Read node text from `GraphNode.sequence`. Use the `annotations` property for annotations.
-- `chunks` drops its `backbone` argument.
+- `chunks(new_sample, breakpoints=None, chunk_size=None)` becomes `chunks(breakpoints, *, new_sample=None, new_name=None)`. Pass integer offsets, positions or loci that define overlaps. Use `range()` for regular cuts and supply `new_sample`, `new_name` or both.
 - `subgraph` takes `Position | int` for its bounds.
 - `translate_annotation(region=)` accepts a string, an `Annotation` or `None`.
 
@@ -73,6 +73,7 @@ Changes since the latest release, `v0.3.1`.
 - `SequenceGraph.delete(target, message=, stack=)` deletes the sequence under a region, `Locus` or `Annotation`.
 - `stack=True` on any of the three adds the edit as a sibling option and leaves the current path unchanged.
 - Each edit is recorded as its own operation, with an optional commit message.
+- `SequenceGraph.splice(insert, *, before=, after=, stack=, update_path=)` inserts all routes of another graph at one position or replaces the routes between two positions.
 - `Sample.copy(new_name, message=)` copies a sample into a new one so it can be edited in place. It is recorded as one operation.
 - `Sample` is a live view. `sequence_graphs` is a property and the sample supports `len()`, indexing and iteration (`SampleIterator`).
 - `Repository.sample(name, collection=)` returns a sample handle even before any graphs exist. `get_sample` still requires existing graphs.

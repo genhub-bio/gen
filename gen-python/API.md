@@ -211,6 +211,9 @@ codon table, output collection, and start coordinate control translation.
   Internal variant routes are retained.
 - `graph.chunks(breakpoints, *, new_sample=None, new_name=None)` returns one graph per
   piece in traversal order. The entire split is recorded in one transaction.
+- `graph.splice(fragment, after=left, before=right)` replaces the routes strictly between
+  the two positions with all routes through `fragment`. Supply just one position to insert
+  the fragment next to it.
 - `repo.stitch(parts, new_sample, new_region)` joins `SequenceGraph` or `Locus` parts end to end
   into a new graph. A locus contributes all variant routes inside its bounds. Parts must be from
   one collection, forward strand, and non-overlapping; graph parts need a current path.
@@ -247,9 +250,8 @@ to choose each destination independently. Each sample and graph name pair must
 be available. Renamed pieces copy intersecting database annotations, clipped to
 their bases. Later source annotations propagate only to same-name descendants.
 
-For regular cuts, pass integer offsets such as `range(500, 2501, 500)`. The Python
-method replaces `subgraphs()` and the old `chunks(new_sample, ...)` signature.
-Use locus slices for overlaps. The CLI still supports fixed sizes and numbered names.
+For regular cuts, pass integer offsets such as `range(500, 2501, 500)`. Use locus
+slices for overlaps. The CLI supports fixed sizes and numbered names.
 
 ## 7. History, branches, and remotes
 
