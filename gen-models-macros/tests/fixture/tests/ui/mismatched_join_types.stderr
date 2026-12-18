@@ -6,8 +6,8 @@ error[E0308]: mismatched types
    |                                              |
    |                                              arguments to this method are incorrect
    |
-   = note: expected struct `gen_models::select::SelectField<_, _, String>`
-              found struct `gen_models::select::SelectField<RightModel, i64, i64>`
+   = note: expected struct `SelectField<_, _, String>`
+              found struct `SelectField<RightModel, i64, i64>`
 note: method defined here
   --> tests/ui/mismatched_join_types.rs:3:10
    |
