@@ -1,7 +1,6 @@
 """Exercise single-edit sequence editing through the installed extension."""
 
 from pathlib import Path
-import tempfile
 import unittest
 
 import gen
@@ -22,14 +21,7 @@ def read_fasta(path):
     )
 
 
-class EditingTestCase(unittest.TestCase):
-    def setUp(self):
-        self.temporary_directory = tempfile.TemporaryDirectory()
-        self.root = Path(self.temporary_directory.name)
-        self.repository = gen.Repository(str(self.root / "repository"))
-
-    node_runs = RepositoryTestCase.node_runs
-
+class EditingTestCase(RepositoryTestCase):
     def operation_count(self):
         return len(self.repository.get_operations())
 

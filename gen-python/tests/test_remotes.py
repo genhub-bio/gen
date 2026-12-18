@@ -14,6 +14,7 @@ from urllib.request import url2pathname
 from unittest.mock import patch
 
 import gen
+from test_api import RepositoryTestCase
 
 
 def archived_asset_bytes_by_id(repository):
@@ -218,10 +219,9 @@ def direct_gcs_database(local_database):
             stderr_file.close()
 
 
-class RemoteTests(unittest.TestCase):
+class RemoteTests(RepositoryTestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory(prefix="gen-python-remotes-")
-        self.root = Path(self.directory.name)
+        self.root = self.temporary_root(prefix="gen-python-remotes-")
         self.repository = gen.Repository(str(self.root / "local"))
 
     def import_sequence(self, repository, name):
