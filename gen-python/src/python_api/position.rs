@@ -230,7 +230,7 @@ fn canonical(mut positions: Vec<Position>) -> Vec<Position> {
 ///
 /// A position is a node, an offset in it and a strand. Get one from a `Locus`: ``locus.start()``
 /// and ``locus.end()`` are its first and last base in reading order, and ``locus[i]`` is base
-/// ``i``. Positions name places for `SequenceGraph.insert` and for a widget's ``go_to()``.
+/// ``i``. ``node[i]`` is base ``i`` of a `Node`. Positions name places for `SequenceGraph.insert` and for a widget's ``go_to()``.
 ///
 /// A position keeps naming the same base after edits elsewhere split its node, and two positions
 /// are equal when they name the same base on the same strand.
@@ -341,11 +341,7 @@ impl PyPosition {
             self.block.sequence_start,
             self.block.sequence_end,
         )
-        .with_context(
-            self.sequence_graph
-                .as_ref()
-                .and_then(|sequence_graph| sequence_graph.context.clone()),
-        )
+        .attached_to(self.sequence_graph.clone())
     }
 
     /// Offset of the base within `node`, from 0.

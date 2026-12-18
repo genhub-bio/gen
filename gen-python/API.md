@@ -115,8 +115,14 @@ A `SequenceGraph` exposes `name`, `id`, `sample`, `collection`, and `annotations
   slicing.
 - `graph.to_dict()` returns nodes and edges. `graph.to_networkx()` and `graph.to_rustworkx()`
   provide interoperability with the popular NetworkX and rustworkx graph libraries.
+- `graph.mandatory_nodes(start=None, end=None)` returns, in path order, the nodes that every path
+  from the node of one `Position` to the node of another goes through (the dominators of the
+  target). Omitted ends are the start and end of the graph. The end nodes themselves are left out,
+  and the list is empty if the target cannot be reached.
 
-`Position` identifies one base by its node, offset, and strand. `position + n` and `position - n`
+`Position` identifies one base by its node, offset, and strand. `node[i]` is the position of base `i`
+of a `Node` on the forward strand, with negative indexes counting from the end, and `node[i:j]` is the `Locus` of
+those bases. `position + n` and `position - n`
 walk forward and backward through the graph along that strand. If a step crosses a junction and
 reaches multiple positions, the result is a `SuperPosition` representing those positions at once.
 You can also make a `SuperPosition` by combining positions with `|` or by calling

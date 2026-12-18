@@ -35,6 +35,7 @@ use gen_models::{
     operations::{OperationInfo, OperationSummary},
     sample::Sample,
 };
+use petgraph::algo::dominators::simple_fast;
 use pyo3::{
     exceptions::{PyRuntimeError, PyTypeError, PyValueError},
     prelude::*,
@@ -53,7 +54,7 @@ use super::{
     hash_id::PyHashId,
     jupyter_widget::{PlotOptions, PyGraphController, WidgetOptions, build_widget},
     locus::GraphLocusExt as _,
-    position::{PyPosition, positions_of},
+    position::{PyPosition, positions_of, require_blocks},
     repository::{history::PyTransaction, run_context_operation_write},
     sample::PySample,
     sequence::PySequence,
@@ -692,7 +693,7 @@ impl PySequenceGraph {
             .nodes()
             .map(|node| {
                 PyGraphNode::new(node.node_id, node.sequence_start, node.sequence_end)
-                    .with_context(self.context.clone())
+                    .attached_to(Some(self.clone()))
             })
             .collect();
         dict.set_item("nodes", nodes)?;
@@ -713,15 +714,86 @@ impl PySequenceGraph {
             edges.set_item(
                 (
                     PyGraphNode::new(src.node_id, src.sequence_start, src.sequence_end)
-                        .with_context(self.context.clone()),
+                        .attached_to(Some(self.clone())),
                     PyGraphNode::new(dst.node_id, dst.sequence_start, dst.sequence_end)
-                        .with_context(self.context.clone()),
+                        .attached_to(Some(self.clone())),
                 ),
                 weights?,
             )?;
         }
         dict.set_item("edges", edges)?;
         Ok(dict.into_pyobject(py)?.into_any().unbind())
+    }
+
+    /// The nodes that every path from ``start`` to ``end`` goes through, in path order.
+    ///
+    /// These are the *dominators* of ``end``: a node ``d`` dominates a node ``n`` when every path
+    /// from the source to ``n`` goes through ``d``. A node on one branch of a fork is not on the
+    /// list, because another branch avoids it.
+    ///
+    /// Paths follow the direction of the graph's connections and cover the routes that sequence
+    /// reading sees, so a route removed by an edit does not count, while an alternative kept with
+    /// ``stack=True`` does. Each position stands for the whole node it is on, whatever its strand.
+    /// Neither end node is listed, nor are nodes without sequence.
+    ///
+    /// Parameters
+    /// ----------
+    /// start : Position, optional
+    ///     A position on the node the paths leave. Defaults to the start of the graph.
+    /// end : Position, optional
+    ///     A position on the node the paths arrive at. Defaults to the end of the graph.
+    ///
+    /// Returns
+    /// -------
+    /// list of Node
+    ///     The nodes, nearest to ``start`` first. Empty if there are none or if ``end`` cannot be
+    ///     reached from ``start``.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If this graph does not hold the base at a given position.
+    ///
+    /// Examples
+    /// --------
+    /// >>> [node.sequence for node in graph.mandatory_nodes()]
+    /// >>> left, right = graph.search("GAATTC")[0], graph.search("GGATCC")[0]
+    /// >>> shared = graph.mandatory_nodes(start=left.end(), end=right.start())
+    #[pyo3(signature = (start=None, end=None))]
+    fn mandatory_nodes(
+        &self,
+        start: Option<PyRef<'_, PyPosition>>,
+        end: Option<PyRef<'_, PyPosition>>,
+    ) -> PyResult<Vec<PyGraphNode>> {
+        let context = self.require_context("mandatory_nodes()")?;
+        let graph = current_graph(context, &self.id)?;
+        let endpoint = |position: Option<PyRef<'_, PyPosition>>,
+                        is_sentinel: fn(HashId) -> bool| {
+            match position {
+                Some(position) => require_blocks(&graph, &[position.position])
+                    .map(|blocks| blocks.first().copied()),
+                None => Ok(graph.nodes().find(|block| is_sentinel(block.node_id))),
+            }
+        };
+        let (Some(source), Some(target)) =
+            (endpoint(start, is_start_node)?, endpoint(end, is_end_node)?)
+        else {
+            return Ok(vec![]);
+        };
+        // Petgraph walks from the target back to the source, and yields nothing when the target
+        // is unreachable.
+        let mut mandatory = simple_fast(&graph, source)
+            .dominators(target)
+            .into_iter()
+            .flatten()
+            .filter(|&node| node != source && node != target && node.length() > 0)
+            .map(|node| {
+                PyGraphNode::new(node.node_id, node.sequence_start, node.sequence_end)
+                    .attached_to(Some(self.clone()))
+            })
+            .collect::<Vec<_>>();
+        mandatory.reverse();
+        Ok(mandatory)
     }
 
     /// The graph as a `rustworkx.PyDiGraph`.
@@ -756,7 +828,7 @@ impl PySequenceGraph {
                 node_data.set_item(
                     "key",
                     PyGraphNode::new(node.node_id, node.sequence_start, node.sequence_end)
-                        .with_context(self.context.clone()),
+                        .attached_to(Some(self.clone())),
                 )?;
                 let index: usize = py_digraph
                     .call_method1("add_node", (node_data,))?
@@ -820,7 +892,7 @@ impl PySequenceGraph {
                     "add_node",
                     (
                         PyGraphNode::new(node.node_id, node.sequence_start, node.sequence_end)
-                            .with_context(self.context.clone()),
+                            .attached_to(Some(self.clone())),
                     ),
                     None,
                 )?;
@@ -844,9 +916,9 @@ impl PySequenceGraph {
                     "add_edge",
                     (
                         PyGraphNode::new(src.node_id, src.sequence_start, src.sequence_end)
-                            .with_context(self.context.clone()),
+                            .attached_to(Some(self.clone())),
                         PyGraphNode::new(dst.node_id, dst.sequence_start, dst.sequence_end)
-                            .with_context(self.context.clone()),
+                            .attached_to(Some(self.clone())),
                     ),
                     Some(&kwargs),
                 )?;
@@ -1673,7 +1745,7 @@ impl PySequenceGraph {
 #[cfg(test)]
 mod tests {
     use r#gen::test_helpers::{create_bg, setup_block_group, setup_gen_on_disk};
-    use gen_core::{HashId, PATH_END_NODE_ID, PATH_START_NODE_ID, Strand};
+    use gen_core::{HashId, NO_CHROMOSOME_INDEX, PATH_END_NODE_ID, PATH_START_NODE_ID, Strand};
     use gen_models::{
         block_group::BlockGroup,
         block_group_edge::{BlockGroupEdge, BlockGroupEdgeData},
@@ -1749,6 +1821,62 @@ mod tests {
         Path::create(conn, "chr2", &block_group.id, &[edge0.id, edge1.id])
             .expect("should create current path");
         block_group.id
+    }
+
+    #[test]
+    fn test_mandatory_nodes_with_cycles_self_loops_and_parallel_edges() {
+        let context = setup_gen_on_disk();
+        let conn = context.graph().conn();
+        // Creates the collection and sample the looping graph goes into.
+        setup_block_group(conn);
+        let block_group = create_bg(conn, "test", "test", "loops");
+        let [first, second, third] = ["AAAAA", "CCCCC", "GGGGG"].map(|bases| {
+            let sequence = Sequence::new()
+                .sequence_type("DNA")
+                .sequence(bases)
+                .save(conn)
+                .expect("should save sequence");
+            Node::create(conn, &sequence.hash, &HashId::convert_str(bases))
+                .expect("should create node")
+        });
+        let forward = Strand::Forward;
+        let edges = [
+            (PATH_START_NODE_ID, 0, first, forward),
+            (first, 5, second, forward),
+            (first, 5, second, Strand::Reverse),
+            (second, 5, second, forward),
+            (second, 5, third, forward),
+            (third, 5, second, forward),
+            (third, 5, PATH_END_NODE_ID, forward),
+        ]
+        .map(|(source, source_coordinate, target, target_strand)| {
+            let edge = Edge::create(
+                conn,
+                source,
+                source_coordinate,
+                forward,
+                target,
+                0,
+                target_strand,
+            )
+            .expect("should create edge");
+            BlockGroupEdgeData {
+                block_group_id: block_group.id,
+                edge_id: edge.id,
+                chromosome_index: NO_CHROMOSOME_INDEX,
+                phased: 0,
+            }
+        });
+        BlockGroupEdge::bulk_create(conn, &edges);
+        let graph = sequence_graph(&context, block_group.id, "loops");
+
+        let nodes = graph
+            .mandatory_nodes(None, None)
+            .expect("should find mandatory nodes");
+        assert_eq!(
+            nodes.iter().map(|node| node.node_id).collect::<Vec<_>>(),
+            vec![first, second, third]
+        );
     }
 
     #[test]

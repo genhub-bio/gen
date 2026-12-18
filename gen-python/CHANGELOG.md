@@ -92,6 +92,8 @@ Changes since the latest release, `v0.3.1`.
 - `Repository.import_annotations` persists annotation files.
 - `Repository.add_file` and `Repository.get_assets` manage tracked assets. `Asset` gains `id`, `name`, `path`, `save_as()`, equality and hashing.
 - `SequenceGraph.add_annotation` persists an annotation from Python.
+- `node[i]` returns the `Position` of one base of a `Node`, and `node[i:j]` the `Locus` of those bases.
+- `SequenceGraph.mandatory_nodes(start=, end=)` lists the nodes that every path between two positions goes through.
 - `Repository.add_reference_alias` declares equivalent sequence names (RefSeq, GenBank, Ensembl, UCSC and so on) so VCF and annotation files in another naming scheme still match.
 - `SequenceGraph.all_sequences()` lists every path sequence as `Sequence` objects.
 - `SequenceGraph.export_fasta(filename, all_sequences=True)` writes every path.

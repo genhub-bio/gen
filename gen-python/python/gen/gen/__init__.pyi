@@ -341,6 +341,15 @@ class Node:
     Nodes are the keys of `SequenceGraph.to_dict` and the ``node`` of a `Position`. Two nodes are
     equal when they cover the same stored sequence, so they work as dict keys. The start and end of
     a graph are nodes without sequence.
+
+    ``node[i]`` is the `Position` of base ``i`` of the node and ``node[i:j]`` the `Locus` of those
+    bases, both read on the forward strand, so a node can name where to cut or edit. Negative
+    indices count from the end, as for Python lists.
+
+    Examples
+    --------
+    >>> node = graph.mandatory_nodes()[0]
+    >>> part = graph.subgraph("from-third-base", node[2], node[-1])
     """
     @property
     def sequence(self) -> builtins.str:
@@ -356,6 +365,24 @@ class Node:
     def __str__(self) -> builtins.str: ...
     def __hash__(self) -> builtins.int: ...
     def __eq__(self, other: typing.Any) -> builtins.bool: ...
+    def __getitem__(self, key: typing.Any) -> Position | Locus:
+        r"""
+        The `Position` of one base, or a `Locus` for a slice, on the forward strand.
+
+        A node indexes like the `Locus` that covers all of it. Negative indices and open slice
+        bounds work as for Python lists.
+
+        Raises
+        ------
+        IndexError
+            If the index is out of range or the slice is empty.
+        ValueError
+            If the slice has a step other than 1.
+        """
+    def __len__(self) -> builtins.int:
+        r"""
+        Number of bases in this node.
+        """
 
 @typing.final
 class Operation:
@@ -417,7 +444,7 @@ class Position:
 
     A position is a node, an offset in it and a strand. Get one from a `Locus`: ``locus.start()``
     and ``locus.end()`` are its first and last base in reading order, and ``locus[i]`` is base
-    ``i``. Positions name places for `SequenceGraph.insert` and for a widget's ``go_to()``.
+    ``i``. ``node[i]`` is base ``i`` of a `Node`. Positions name places for `SequenceGraph.insert` and for a widget's ``go_to()``.
 
     A position keeps naming the same base after edits elsewhere split its node, and two positions
     are equal when they name the same base on the same strand.
@@ -2380,6 +2407,47 @@ class SequenceGraph:
         >>> graph_dict = graph.to_dict()
         >>> for (source, target), connections in graph_dict["edges"].items():
         ...     print(source.sequence, "->", target.sequence, len(connections))
+        """
+    def mandatory_nodes(
+        self,
+        start: typing.Optional[Position] = None,
+        end: typing.Optional[Position] = None,
+    ) -> builtins.list[Node]:
+        r"""
+        The nodes that every path from ``start`` to ``end`` goes through, in path order.
+
+        These are the *dominators* of ``end``: a node ``d`` dominates a node ``n`` when every path
+        from the source to ``n`` goes through ``d``. A node on one branch of a fork is not on the
+        list, because another branch avoids it.
+
+        Paths follow the direction of the graph's connections and cover the routes that sequence
+        reading sees, so a route removed by an edit does not count, while an alternative kept with
+        ``stack=True`` does. Each position stands for the whole node it is on, whatever its strand.
+        Neither end node is listed, nor are nodes without sequence.
+
+        Parameters
+        ----------
+        start : Position, optional
+            A position on the node the paths leave. Defaults to the start of the graph.
+        end : Position, optional
+            A position on the node the paths arrive at. Defaults to the end of the graph.
+
+        Returns
+        -------
+        list of Node
+            The nodes, nearest to ``start`` first. Empty if there are none or if ``end`` cannot be
+            reached from ``start``.
+
+        Raises
+        ------
+        ValueError
+            If this graph does not hold the base at a given position.
+
+        Examples
+        --------
+        >>> [node.sequence for node in graph.mandatory_nodes()]
+        >>> left, right = graph.search("GAATTC")[0], graph.search("GGATCC")[0]
+        >>> shared = graph.mandatory_nodes(start=left.end(), end=right.start())
         """
     def to_rustworkx(self) -> typing.Any:
         r"""

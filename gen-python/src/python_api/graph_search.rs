@@ -202,7 +202,7 @@ impl PyGraphLocus {
     ///     If the index is out of range or the slice is empty.
     /// ValueError
     ///     If the slice has a step other than 1.
-    fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    pub(crate) fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let python = key.py();
         let length = self.__len__() as isize;
         if let Ok(slice) = key.cast::<PySlice>() {
