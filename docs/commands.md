@@ -1,3 +1,33 @@
+# Install skill
+
+Install the `gen-sequences` skill bundled with this version of Gen. The command
+works offline from any directory.
+
+```sh
+gen install skill
+gen install skill .claude/skills
+```
+
+Gen appends `gen-sequences` to the supplied skills directory. The default is
+`.agents/skills` in the current directory. The command prints the absolute path
+to the installed skill.
+
+The installed `SKILL.md` names the Gen version that supplied it and asks the
+agent to refresh that copy if `gen.__version__` differs. Gen keeps no registry
+of installations. To customize a copy, replace the refresh line with an
+instruction to leave the files alone. Explicitly reinstalling into the same
+directory overwrites bundled files, including local edits, and leaves other
+files in place.
+
+The Python API returns the absolute path as a `pathlib.Path`.
+
+```python
+import gen
+
+path = gen.install_skill()
+path = gen.install_skill(".claude/skills")
+```
+
 # Defaults
 
 This controls default choices for the `gen` command line

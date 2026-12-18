@@ -15,6 +15,7 @@ WORKDIR /gen
 COPY Cargo.lock Cargo.toml LICENSE ./
 COPY .cargo .cargo
 COPY theme ./theme
+COPY .agents/skills/gen-sequences ./.agents/skills/gen-sequences
 COPY src ./src
 COPY gen-core ./gen-core
 COPY gen-diff ./gen-diff

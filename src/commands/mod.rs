@@ -73,9 +73,22 @@ pub fn parse_diff_revisions(
 }
 
 #[derive(Subcommand)]
+pub enum InstallCommands {
+    /// Install the bundled gen-sequences skill, overwriting local edits to bundled files
+    Skill {
+        /// Parent directory for gen-sequences (default: .agents/skills in the current directory)
+        #[arg(value_name = "SKILLS_DIR")]
+        skills_directory: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub enum Commands {
     Init {},
+    /// Install Gen resources
+    #[command(subcommand)]
+    Install(InstallCommands),
     /// Clone a GenHub repository
     ///
     /// Example: gen clone https://www.genhub.bio/api/repos/david-genhub-bio/addgene-plasmid-122028-genbank-diff

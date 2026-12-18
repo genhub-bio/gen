@@ -1,5 +1,6 @@
 [package]
 name = "gen"
+build = "src/build_skill.rs"
 description = "A sequence graph and version control system."
 version = "0.5.4"
 edition = "2024"
@@ -8,6 +9,7 @@ homepage = "https://genhub.bio"
 license = "Apache-2.0"
 include = [
   "/theme",
+  "/.agents/skills/gen-sequences",
   "/src",
   "/tests/support/fake_gcs.rs",
   "/LICENSE",
