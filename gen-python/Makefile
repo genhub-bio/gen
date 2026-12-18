@@ -37,7 +37,6 @@ bindings-test:
 # stub in the Rust source (override_type, skip, docs), not in the .pyi, which is overwritten.
 stubs:
 	cargo run --features abi3 --bin stub_gen
-	$(VENV_PYTHON) scripts/add_python_methods.py
 	ruff format $(STUB_FILE)
 
 # Fails when the committed stub is stale, without leaving the regenerated file behind.

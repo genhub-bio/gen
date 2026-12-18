@@ -2645,7 +2645,7 @@ class SequenceGraph:
         Return the zero-width position after every route's last base.
         """
     def chunks(
-        self: SequenceGraph,
+        self,
         breakpoints: typing.Sequence[int]
         | typing.Sequence[Position]
         | typing.Sequence[Locus],
@@ -2653,7 +2653,8 @@ class SequenceGraph:
         new_sample: str | typing.Sequence[str] | None = None,
         new_name: typing.Sequence[str] | None = None,
     ) -> list[SequenceGraph]:
-        """Split a graph into ordered pieces in one transaction.
+        r"""
+        Split a graph into ordered pieces in one transaction.
 
         Supply one kind of breakpoint in traversal order. Integers cut at zero-based
         current-path offsets. Forward positions cut before the given base. Each
@@ -2666,7 +2667,6 @@ class SequenceGraph:
         keep the graph name inherit annotations. Renamed pieces copy intersecting
         database annotations.
         """
-        ...
     def subgraph(
         self,
         new_sample: builtins.str,

@@ -1481,6 +1481,33 @@ impl PySequenceGraph {
         self.boundary(PATH_END_NODE_ID)
     }
 
+    /// Split a graph into ordered pieces in one transaction.
+    ///
+    /// Supply one kind of breakpoint in traversal order. Integers cut at zero-based
+    /// current-path offsets. Forward positions cut before the given base. Each
+    /// forward locus specifies an unbranched overlap shared by two adjacent pieces.
+    /// Overlapping pieces require distinct samples. An empty list gives one piece.
+    ///
+    /// Pass a string for a shared new_sample or one sample per piece. Supply
+    /// new_name for multiple pieces in one sample. Omitting new_sample uses
+    /// the source sample. Each list must have one entry per piece. Pieces that
+    /// keep the graph name inherit annotations. Renamed pieces copy intersecting
+    /// database annotations.
+    #[pyo3(signature = (breakpoints, *, new_sample=None, new_name=None))]
+    #[gen_stub(override_return_type(type_repr = "list[SequenceGraph]", imports = ()))]
+    fn chunks<'py>(
+        slf: &Bound<'py, PySequenceGraph>,
+        #[gen_stub(override_type(type_repr = "typing.Sequence[int] | typing.Sequence[Position] | typing.Sequence[Locus]", imports = ("typing")))]
+        breakpoints: &Bound<'py, PyAny>,
+        #[gen_stub(override_type(type_repr = "str | typing.Sequence[str] | None", imports = ("typing")))]
+        new_sample: Option<&Bound<'py, PyAny>>,
+        #[gen_stub(override_type(type_repr = "typing.Sequence[str] | None", imports = ("typing")))]
+        new_name: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        PyModule::import(slf.py(), "gen._chunks")?
+            .call_method1("chunks", (slf, breakpoints, new_sample, new_name))
+    }
+
     /// Copy the part of this graph between two points into a new sample.
     ///
     /// Every variant route between the two points is kept, not only the current path. The new

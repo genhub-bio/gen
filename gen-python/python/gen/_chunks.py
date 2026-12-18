@@ -2,7 +2,7 @@
 
 import typing
 
-from .gen import Locus, Position, SequenceGraph, SuperPosition
+from .gen import Locus, Position, SuperPosition
 
 
 def _identifiers(values, count, argument):
@@ -81,34 +81,13 @@ def _spans(graph, points, destinations):
     yield start, None
 
 
-def chunks(
-    self: SequenceGraph,
-    breakpoints: typing.Sequence[int]
-    | typing.Sequence[Position]
-    | typing.Sequence[Locus],
-    *,
-    new_sample: str | typing.Sequence[str] | None = None,
-    new_name: typing.Sequence[str] | None = None,
-) -> list[SequenceGraph]:
-    """Split a graph into ordered pieces in one transaction.
-
-    Supply one kind of breakpoint in traversal order. Integers cut at zero-based
-    current-path offsets. Forward positions cut before the given base. Each
-    forward locus specifies an unbranched overlap shared by two adjacent pieces.
-    Overlapping pieces require distinct samples. An empty list gives one piece.
-
-    Pass a string for a shared new_sample or one sample per piece. Supply
-    new_name for multiple pieces in one sample. Omitting new_sample uses
-    the source sample. Each list must have one entry per piece. Pieces that
-    keep the graph name inherit annotations. Renamed pieces copy intersecting
-    database annotations.
-    """
+def chunks(graph, breakpoints, new_sample, new_name):
     points = list(breakpoints)
-    destinations = _destinations(self, len(points) + 1, new_sample, new_name)
+    destinations = _destinations(graph, len(points) + 1, new_sample, new_name)
 
-    spans = list(_spans(self, points, destinations))
-    with self.transaction(f"Derive {len(spans)} chunks"):
+    spans = list(_spans(graph, points, destinations))
+    with graph.transaction(f"Derive {len(spans)} chunks"):
         return [
-            self._chunk(sample, name, start, end)
+            graph._chunk(sample, name, start, end)
             for (sample, name), (start, end) in zip(destinations, spans, strict=True)
         ]
