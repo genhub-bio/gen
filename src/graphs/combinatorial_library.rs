@@ -38,6 +38,8 @@ pub struct PartNode {
     pub part: SequencePart,
     pub slot: usize,
     pub option: usize,
+    /// The route spelling this part, including any ends shared on the first option.
+    pub spans: Vec<AccessionSpan>,
 }
 
 #[derive(Error, Debug)]
@@ -50,10 +52,12 @@ pub enum CombinatorialLibraryParseError {
 
 #[derive(Error, Debug)]
 pub enum CombinatorialLibraryCreationError {
-    #[error("Failed to create library")]
+    #[error("Failed to create library: {0}")]
     CreationFailed(String),
     #[error("Failed to create library: No parts provided")]
     NoParts(String),
+    #[error("shared ends leave no middle in column {0}")]
+    EmptyMiddle(usize),
     #[error("Graph error: {0}")]
     GraphError(#[from] GraphError),
     #[error("Node creation error: {0}")]
@@ -132,12 +136,91 @@ pub fn parse_library(
     Ok(parts_list)
 }
 
+fn matching_bytes(left: impl Iterator<Item = char>, right: impl Iterator<Item = char>) -> i64 {
+    left.zip(right)
+        .take_while(|(a, b)| a == b)
+        .map(|(base, _)| base.len_utf8() as i64)
+        .sum()
+}
+
+fn shared_ends(parts: &[SequencePart], first: bool, last: bool) -> (i64, i64) {
+    if parts.len() < 2 {
+        return (0, 0);
+    }
+    let reference = &parts[0].sequence;
+    let mut prefix = if first { 0 } else { reference.len() as i64 };
+    let mut suffix = if last { 0 } else { reference.len() as i64 };
+    for part in &parts[1..] {
+        if prefix > 0 {
+            prefix = prefix.min(matching_bytes(reference.chars(), part.sequence.chars()));
+        }
+        if suffix > 0 {
+            suffix = suffix.min(matching_bytes(
+                reference.chars().rev(),
+                part.sequence.chars().rev(),
+            ));
+        }
+    }
+    (prefix, suffix)
+}
+
+fn span(node_id: HashId, start: i64, end: i64) -> AccessionSpan {
+    AccessionSpan {
+        node_id,
+        range: Range { start, end },
+        strand: Strand::Forward,
+    }
+}
+
+// A layer describes edge endpoints on existing nodes. Stitching adjacent layers
+// also records the first option's continuation at each internal split.
+fn layer_chunk(layer: &[AccessionSpan], with_path: bool) -> BlockGroupChunk {
+    let point = |span: &AccessionSpan, coordinate| NodePoint {
+        id: span.node_id,
+        coordinate,
+        strand: span.strand,
+    };
+    let entry_node_points: Vec<_> = layer
+        .iter()
+        .map(|span| point(span, span.range.start))
+        .collect();
+    let exit_node_points: Vec<_> = layer
+        .iter()
+        .map(|span| point(span, span.range.end))
+        .collect();
+    BlockGroupChunk {
+        path_start_point: with_path.then(|| entry_node_points[0].clone()),
+        path_end_point: with_path.then(|| exit_node_points[0].clone()),
+        entry_node_points,
+        exit_node_points,
+        path_edges: vec![],
+    }
+}
+
 pub fn create_library(
     conn: &GraphConnection,
     block_group_id: HashId,
     library_name: &str,
     parts_list: Vec<Vec<SequencePart>>,
     create_block_group: bool,
+) -> Result<(BlockGroupChunk, Vec<PartNode>), CombinatorialLibraryCreationError> {
+    build_library(
+        conn,
+        block_group_id,
+        library_name,
+        parts_list,
+        create_block_group,
+        false,
+    )
+}
+
+pub(crate) fn build_library(
+    conn: &GraphConnection,
+    block_group_id: HashId,
+    library_name: &str,
+    parts_list: Vec<Vec<SequencePart>>,
+    create_block_group: bool,
+    merge_ends: bool,
 ) -> Result<(BlockGroupChunk, Vec<PartNode>), CombinatorialLibraryCreationError> {
     if parts_list.is_empty() {
         return Err(CombinatorialLibraryCreationError::NoParts(
@@ -158,28 +241,47 @@ pub fn create_library(
         cleaned_parts_list.push(result_parts);
     }
 
-    let mut sequence_hashes_by_name = HashMap::new();
+    let mut sequence_hashes_by_part = HashMap::new();
     for part in parts_set {
         let seq = Sequence::new()
             .sequence_type("DNA")
             .sequence(&part.sequence)
             .save(conn)?;
 
-        sequence_hashes_by_name.insert(part.name.clone(), seq.hash);
+        sequence_hashes_by_part.insert(part, seq.hash);
     }
 
-    let mut part_nodes_list = vec![];
-    let mut sequence_lengths_by_node_id = HashMap::new();
+    let mut layers = Vec::new();
     let mut part_nodes = vec![];
     if create_block_group {
-        part_nodes_list.push(vec![PATH_START_NODE_ID]);
-        sequence_lengths_by_node_id.insert(PATH_START_NODE_ID, 0);
+        layers.push(vec![span(PATH_START_NODE_ID, 0, 0)]);
     }
 
+    let count = cleaned_parts_list.len();
     for (slot, parts) in cleaned_parts_list.into_iter().enumerate() {
-        let mut column_part_nodes = vec![];
+        if parts.is_empty() {
+            return Err(CombinatorialLibraryCreationError::NoParts(format!(
+                "Empty column {}",
+                slot + 1
+            )));
+        }
+        let (prefix, suffix) = if merge_ends {
+            shared_ends(&parts, slot == 0, slot + 1 == count)
+        } else {
+            (0, 0)
+        };
+        if prefix + suffix > 0
+            && parts
+                .iter()
+                .any(|part| part.sequence_length <= prefix + suffix)
+        {
+            return Err(CombinatorialLibraryCreationError::EmptyMiddle(slot + 1));
+        }
+        let mut middles = Vec::new();
+        let mut shared_prefix = None;
+        let mut shared_suffix = None;
         for (option, part) in parts.into_iter().enumerate() {
-            let part_hash = sequence_hashes_by_name.get(&part.name).ok_or_else(|| {
+            let part_hash = sequence_hashes_by_part.get(&part).ok_or_else(|| {
                 CombinatorialLibraryCreationError::CreationFailed(format!(
                     "Part {} missing.",
                     part.name
@@ -196,102 +298,44 @@ pub fn create_library(
                     sequence_hash = part_hash
                 )),
             )?;
-            column_part_nodes.push(part_node_id);
-            sequence_lengths_by_node_id.insert(part_node_id, part.sequence_length);
+            let end = part.sequence_length - suffix;
+            if option == 0 {
+                shared_prefix = (prefix > 0).then(|| span(part_node_id, 0, prefix));
+                shared_suffix = (suffix > 0).then(|| span(part_node_id, end, part.sequence_length));
+            }
+            let middle = span(part_node_id, prefix, end);
+            middles.push(middle);
+            let spans = shared_prefix
+                .into_iter()
+                .chain([middle])
+                .chain(shared_suffix)
+                .collect();
             part_nodes.push(PartNode {
                 node_id: part_node_id,
                 part,
                 slot,
                 option,
+                spans,
             });
         }
-        part_nodes_list.push(column_part_nodes);
+        if let Some(prefix) = shared_prefix {
+            layers.push(vec![prefix]);
+        }
+        layers.push(middles);
+        if let Some(suffix) = shared_suffix {
+            layers.push(vec![suffix]);
+        }
     }
-
     if create_block_group {
-        part_nodes_list.push(vec![PATH_END_NODE_ID]);
-        sequence_lengths_by_node_id.insert(PATH_END_NODE_ID, 0);
+        layers.push(vec![span(PATH_END_NODE_ID, 0, 0)]);
     }
 
-    let mut source_node_points = vec![];
-    let mut target_node_points = vec![];
-
-    for part in &part_nodes_list[0] {
-        target_node_points.push(NodePoint {
-            id: *part,
-            coordinate: 0,
-            strand: Strand::Forward,
-        });
-        let part_length = sequence_lengths_by_node_id.get(part).ok_or_else(|| {
-            CombinatorialLibraryCreationError::CreationFailed(format!("Part {part} missing."))
-        })?;
-        source_node_points.push(NodePoint {
-            id: *part,
-            coordinate: *part_length,
-            strand: Strand::Forward,
-        });
-    }
-
-    let (path_start_point, path_end_point) = if create_block_group {
-        (
-            Some(target_node_points[0].clone()),
-            Some(source_node_points[0].clone()),
-        )
-    } else {
-        (None, None)
-    };
-
-    let mut result_block_group_chunk = BlockGroupChunk {
-        entry_node_points: target_node_points.clone(),
-        exit_node_points: source_node_points.clone(),
-        path_edges: vec![],
-        path_start_point,
-        path_end_point,
-    };
-
-    for parts in &part_nodes_list[1..] {
-        let target_node_points: Vec<NodePoint> = parts
-            .iter()
-            .map(|part| NodePoint {
-                id: *part,
-                coordinate: 0,
-                strand: Strand::Forward,
-            })
-            .collect();
-
-        source_node_points = vec![];
-        for part in parts {
-            let part_length = sequence_lengths_by_node_id.get(part).ok_or_else(|| {
-                CombinatorialLibraryCreationError::CreationFailed(format!("Part {part} missing."))
-            })?;
-            source_node_points.push(NodePoint {
-                id: *part,
-                coordinate: *part_length,
-                strand: Strand::Forward,
-            });
-        }
-
-        let (path_start_point, path_end_point) = if create_block_group {
-            (
-                Some(target_node_points[0].clone()),
-                Some(source_node_points[0].clone()),
-            )
-        } else {
-            (None, None)
-        };
-
-        let target_chunk = BlockGroupChunk {
-            entry_node_points: target_node_points.clone(),
-            exit_node_points: source_node_points.clone(),
-            path_edges: vec![],
-            path_start_point,
-            path_end_point,
-        };
-
+    let mut result_block_group_chunk = layer_chunk(&layers[0], create_block_group);
+    for layer in &layers[1..] {
         result_block_group_chunk = stitch(
             conn,
             &result_block_group_chunk,
-            &target_chunk,
+            &layer_chunk(layer, create_block_group),
             block_group_id,
         )?;
     }
@@ -334,14 +378,7 @@ pub(crate) fn create_part_annotations(
                 name: accession_name,
                 block_group_id,
                 parent_accession_id,
-                spans: vec![AccessionSpan {
-                    node_id: part_node.node_id,
-                    range: Range {
-                        start: 0,
-                        end: part.sequence_length,
-                    },
-                    strand: Strand::Forward,
-                }],
+                spans: part_node.spans.clone(),
             },
         )?;
         annotations.push(NewAnnotation {

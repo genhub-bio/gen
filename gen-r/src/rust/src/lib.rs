@@ -28,6 +28,7 @@ use r#gen::{
             translate_from_path,
         },
     },
+    imports::library::{LibraryImportOptions, import_library_with_options},
     views::{
         annotation_groups::annotation_group_names,
         annotation_track::{
@@ -1009,6 +1010,7 @@ impl Repository {
         library: String,
         sample: String,
         collection: Nullable<String>,
+        merge_ends: bool,
     ) -> std::result::Result<SequenceGraph, Error> {
         let parts_list = parse_library(&parts, &library)
             .map_err(|e| Error::Other(format!("Problem parsing library files: {e}")))?;
@@ -1018,14 +1020,18 @@ impl Repository {
         )
         .map_err(Error::Other)?;
         begin_transactions(&self.context).map_err(Error::Other)?;
-        match r#gen::imports::library::import_library(
+        match import_library_with_options(
             &self.context,
             &collection_name,
             &sample,
             &library_name,
             parts_list,
-            Some(&parts),
-            Some(&library),
+            LibraryImportOptions {
+                parts_file_path: Some(&parts),
+                library_file_path: Some(&library),
+                merge_ends,
+                ..Default::default()
+            },
         ) {
             Ok(operation_summary) => {
                 end_transactions(&self.context, &operation_summary).map_err(Error::Other)?;
@@ -1050,6 +1056,8 @@ impl Repository {
         parts_list: Robj,
         sample: Nullable<String>,
         collection: Nullable<String>,
+        merge_ends: bool,
+        annotate_parts: bool,
     ) -> std::result::Result<SequenceGraph, Error> {
         let rust_parts_list = parse_parts_list(parts_list).map_err(Error::Other)?;
         let collection_name = resolve_collection_name(
@@ -1060,14 +1068,17 @@ impl Repository {
         let sample_name = nullable_string_to_option(sample)
             .unwrap_or_else(|| gen_models::sample::Sample::DEFAULT_NAME.to_string());
         begin_transactions(&self.context).map_err(Error::Other)?;
-        match r#gen::imports::library::import_library(
+        match import_library_with_options(
             &self.context,
             &collection_name,
             &sample_name,
             &library_name,
             rust_parts_list,
-            None,
-            None,
+            LibraryImportOptions {
+                merge_ends,
+                annotate_parts,
+                ..Default::default()
+            },
         ) {
             Ok(operation_summary) => {
                 end_transactions(&self.context, &operation_summary).map_err(Error::Other)?;
@@ -1282,6 +1293,7 @@ impl Repository {
         library: String,
         parts: String,
         collection: Nullable<String>,
+        merge_ends: bool,
     ) -> std::result::Result<Robj, Error> {
         let parts_list = parse_library(&parts, &library)
             .map_err(|e| Error::Other(format!("Couldn't parse library files: {e}")))?;
@@ -1291,15 +1303,18 @@ impl Repository {
         )
         .map_err(Error::Other)?;
         begin_transactions(&self.context).map_err(Error::Other)?;
-        match r#gen::updates::library::update_with_library(
+        match r#gen::updates::library::update_with_library_options(
             &self.context,
             &collection_name,
             &sample,
             &new_sample,
             &path_name,
             parts_list,
-            Some(&parts),
-            Some(&library),
+            r#gen::updates::library::LibraryUpdateOptions {
+                library_file_path: Some(&library),
+                parts_file_path: Some(&parts),
+                merge_ends,
+            },
         ) {
             Ok(operation_summary) => {
                 end_transactions(&self.context, &operation_summary).map_err(Error::Other)?;
@@ -1319,6 +1334,7 @@ impl Repository {
         path_name: String,
         parts_list: Robj,
         collection: Nullable<String>,
+        merge_ends: bool,
     ) -> std::result::Result<Robj, Error> {
         let rust_parts_list = parse_parts_list(parts_list).map_err(Error::Other)?;
         let collection_name = resolve_collection_name(
@@ -1329,15 +1345,17 @@ impl Repository {
         let sample_name = nullable_string_to_option(sample)
             .unwrap_or_else(|| gen_models::sample::Sample::DEFAULT_NAME.to_string());
         begin_transactions(&self.context).map_err(Error::Other)?;
-        match r#gen::updates::library::update_with_library(
+        match r#gen::updates::library::update_with_library_options(
             &self.context,
             &collection_name,
             &sample_name,
             &new_sample_name,
             &path_name,
             rust_parts_list,
-            None,
-            None,
+            r#gen::updates::library::LibraryUpdateOptions {
+                merge_ends,
+                ..Default::default()
+            },
         ) {
             Ok(operation_summary) => {
                 end_transactions(&self.context, &operation_summary).map_err(Error::Other)?;

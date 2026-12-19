@@ -666,17 +666,20 @@ plot.gen_sample <- function(x, ...) {
 #'
 #' Thin wrapper around \code{repo$import_library()}.
 #' Each column in \code{parts_list} must be a named character vector or
-#' \code{DNAStringSet}; names become annotation names.
+#' \code{DNAStringSet}; names become annotation names by default.
 #'
 #' @param repo A \code{Repository}.
 #' @param library_name Character. Library name.
 #' @param parts_list Named list of part vectors (named character vector or DNAStringSet).
 #' @param sample Character or \code{NULL}.
 #' @param collection Character or \code{NULL}.
+#' @param merge_ends Share common prefixes and suffixes at internal column boundaries.
+#' @param annotate_parts Annotate each full part, including shared ends on other nodes.
 #' @return The imported \code{SequenceGraph}.
 #' @export
-import_library <- function(repo, library_name, parts_list, sample = NULL, collection = NULL) {
-  repo$import_library(library_name, parts_list, sample, collection)
+import_library <- function(repo, library_name, parts_list, sample = NULL, collection = NULL,
+                               merge_ends = FALSE, annotate_parts = TRUE) {
+  repo$import_library(library_name, parts_list, sample, collection, merge_ends, annotate_parts)
 }
 
 #' Apply a library update
@@ -687,11 +690,12 @@ import_library <- function(repo, library_name, parts_list, sample = NULL, collec
 #' @param path_name Character. Path to update.
 #' @param parts_list Named list of part vectors (named character vector or DNAStringSet).
 #' @param collection Character or \code{NULL}.
+#' @param merge_ends Share common ends at internal column boundaries.
 #' @return The updated \code{gen_sample}.
 #' @export
 update_with_library <- function(repo, sample = NULL, new_sample_name, path_name,
-                                parts_list, collection = NULL) {
-  repo$update_with_library(sample, new_sample_name, path_name, parts_list, collection)
+                                parts_list, collection = NULL, merge_ends = FALSE) {
+  repo$update_with_library(sample, new_sample_name, path_name, parts_list, collection, merge_ends)
 }
 
 #' Import a combinatorial library from GRanges part definitions
@@ -712,13 +716,16 @@ update_with_library <- function(repo, sample = NULL, new_sample_name, path_name,
 #'   DNAStringSet with \code{metadata(x)$genome} set) used to resolve GRanges columns.
 #' @param sample Character or \code{NULL}.
 #' @param collection Character or \code{NULL}.
+#' @param merge_ends Share common prefixes and suffixes at internal column boundaries.
+#' @param annotate_parts Annotate each full part, including shared ends on other nodes.
 #' @return The imported \code{SequenceGraph}.
 #' @export
 import_library_from_granges <- function(repo, library_name, parts_list,
                                         seq_containers = list(),
-                                        sample = NULL, collection = NULL) {
+                                        sample = NULL, collection = NULL,
+                                        merge_ends = FALSE, annotate_parts = TRUE) {
   parts_list <- .resolve_granges_columns(parts_list, seq_containers)
-  repo$import_library(library_name, parts_list, sample, collection)
+  repo$import_library(library_name, parts_list, sample, collection, merge_ends, annotate_parts)
 }
 
 #' Apply a library update from GRanges part definitions
@@ -734,14 +741,15 @@ import_library_from_granges <- function(repo, library_name, parts_list,
 #' @param parts_list List of part columns (named character vector, DNAStringSet, or GRanges).
 #' @param seq_containers List of sequence containers for GRanges resolution.
 #' @param collection Character or \code{NULL}.
+#' @param merge_ends Share common ends at internal column boundaries.
 #' @return The updated \code{gen_sample}.
 #' @export
 update_with_library_from_granges <- function(repo, sample = NULL, new_sample_name,
                                              path_name, parts_list,
                                              seq_containers = list(),
-                                             collection = NULL) {
+                                             collection = NULL, merge_ends = FALSE) {
   parts_list <- .resolve_granges_columns(parts_list, seq_containers)
-  repo$update_with_library(sample, new_sample_name, path_name, parts_list, collection)
+  repo$update_with_library(sample, new_sample_name, path_name, parts_list, collection, merge_ends)
 }
 
 # Save the extendr Repository class before Repository() overwrites the name.
@@ -787,10 +795,10 @@ Repository <- function(path = NULL) {
   repo$import_reference_fasta <- function(filename, reference, collection = NULL, fai = NULL, gzi = NULL) inner$import_reference_fasta(filename, reference, collection, fai, gzi)
   repo$import_gfa             <- function(filename, sample = "sample", collection = NULL) inner$import_gfa(filename, sample, collection)
   repo$import_genbank         <- function(filename, sample = "sample", collection = NULL) inner$import_genbank(filename, sample, collection)
-  repo$import_library_files   <- function(library_name, parts, library, sample = "sample", collection = NULL) inner$import_library_files(library_name, parts, library, sample, collection)
+  repo$import_library_files   <- function(library_name, parts, library, sample = "sample", collection = NULL, merge_ends = FALSE) inner$import_library_files(library_name, parts, library, sample, collection, merge_ends)
   repo$import_sequences       <- function(names, sequences, sample = "sample", collection = NULL) inner$import_sequences(names, sequences, sample, collection)
   repo$import_genomic_regions <- function(seq_names, seq_sequences, region_names, region_seq_names, region_starts, region_ends, sample = "sample", collection = NULL) inner$import_genomic_regions(seq_names, seq_sequences, region_names, region_seq_names, region_starts, region_ends, sample, collection)
-  repo$import_library         <- function(library_name, parts_list, sample = NULL, collection = NULL) inner$import_library(library_name, parts_list, sample, collection)
+  repo$import_library         <- function(library_name, parts_list, sample = NULL, collection = NULL, merge_ends = FALSE, annotate_parts = TRUE) inner$import_library(library_name, parts_list, sample, collection, merge_ends, annotate_parts)
 
   repo$update_with_fasta          <- function(filename, sample, new_sample, region_name, collection = NULL) inner$update_with_fasta(filename, sample, new_sample, region_name, collection)
   repo$update_with_gfa            <- function(filename, sample, new_sample, collection = NULL) inner$update_with_gfa(filename, sample, new_sample, collection)
@@ -798,8 +806,8 @@ Repository <- function(path = NULL) {
   repo$update_with_vcf            <- function(filename, genotype = NULL, sample = NULL, reference = character(), in_place = FALSE, collection = NULL) inner$update_with_vcf(filename, genotype, sample, reference, isTRUE(in_place), collection)
   repo$update_with_genbank        <- function(filename, sample, create_missing = FALSE, collection = NULL) inner$update_with_genbank(filename, sample, isTRUE(create_missing), collection)
   repo$update_with_sequence       <- function(sequence, sample, new_sample, region_name, no_reference_path_update = FALSE, collection = NULL) inner$update_with_sequence(sequence, sample, new_sample, region_name, isTRUE(no_reference_path_update), collection)
-  repo$update_with_library_files  <- function(sample, new_sample, path_name, library, parts, collection = NULL) inner$update_with_library_files(sample, new_sample, path_name, library, parts, collection)
-  repo$update_with_library        <- function(sample = NULL, new_sample_name, path_name, parts_list, collection = NULL) inner$update_with_library(sample, new_sample_name, path_name, parts_list, collection)
+  repo$update_with_library_files  <- function(sample, new_sample, path_name, library, parts, collection = NULL, merge_ends = FALSE) inner$update_with_library_files(sample, new_sample, path_name, library, parts, collection, merge_ends)
+  repo$update_with_library        <- function(sample = NULL, new_sample_name, path_name, parts_list, collection = NULL, merge_ends = FALSE) inner$update_with_library(sample, new_sample_name, path_name, parts_list, collection, merge_ends)
 
   repo$export_fasta   <- function(filename, sample = NULL, collection = NULL) inner$export_fasta(filename, sample, collection)
   repo$export_gfa     <- function(filename, sample, node_max = NULL, collection = NULL) inner$export_gfa(filename, sample, node_max, collection)

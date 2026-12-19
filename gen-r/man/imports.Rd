@@ -3,7 +3,6 @@
 \alias{import_gfa}
 \alias{import_genbank}
 \alias{import_library_files}
-\alias{import_library}
 \title{Import Data into a Gen Collection}
 \usage{
 import_fasta(
@@ -32,23 +31,13 @@ import_genbank(
   sample = "sample"
 )
 
-import_library_files(
-  workspace_path = NULL,
-  db_path = NULL,
+repo$import_library_files(
   library_name,
   parts,
   library,
-  name = NULL,
-  sample = "sample"
-)
-
-import_library(
-  workspace_path = NULL,
-  db_path = NULL,
-  library_name,
-  parts_list,
-  name = NULL,
-  sample = NULL
+  sample = "sample",
+  collection = NULL,
+  merge_ends = FALSE
 )
 }
 \arguments{
@@ -72,10 +61,15 @@ import_library(
 
   \item{library}{Path to a CSV library layout file for \code{import_library_files()}.}
 
-  \item{parts_list}{List of columns for in-memory library import. Each column is a named character vector or \code{XStringSet}.}
+  \item{repo}{A \code{Repository}.}
+
+  \item{collection}{Collection name or \code{NULL} for the default.}
+
+  \item{merge_ends}{Share common suffixes and prefixes at internal column boundaries.
+  Part annotations span the full route, including shared ends.}
 }
 \value{
-Each function returns a character scalar confirming the import path taken.
+Library imports return a \code{SequenceGraph}.
 }
 \description{
 These functions ingest external sequence representations into a Gen
@@ -96,10 +90,12 @@ parts_list <- list(
   c(`part-a` = "AAAA", `part-b` = "CCCC"),
   c(`part-c` = "GGGG", `part-d` = "TTTT")
 )
-import_library("library-a", parts_list, name = "demo", sample = "sample-a")
+repo <- Repository()
+import_library(repo, "library-a", parts_list, collection = "demo", sample = "sample-a")
+repo$import_library_files("library-b", "parts.fa", "design.csv", merge_ends = TRUE)
 }
 }
 \seealso{
-\code{\link{update_with_fasta}}, \code{\link{export_fasta}},
+\code{\link{import_library}}, \code{\link{update_with_fasta}}, \code{\link{export_fasta}},
 \code{\link{Repository}}
 }

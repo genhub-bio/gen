@@ -44,9 +44,9 @@ Repository$import_gfa <- function(filename, sample, collection) .Call("wrap__Rep
 
 Repository$import_genbank <- function(filename, sample, collection) .Call("wrap__Repository__import_genbank", self, filename, sample, collection, PACKAGE = "genr")
 
-Repository$import_library_files <- function(library_name, parts, library, sample, collection) .Call("wrap__Repository__import_library_files", self, library_name, parts, library, sample, collection, PACKAGE = "genr")
+Repository$import_library_files <- function(library_name, parts, library, sample, collection, merge_ends) .Call("wrap__Repository__import_library_files", self, library_name, parts, library, sample, collection, merge_ends, PACKAGE = "genr")
 
-Repository$import_library <- function(library_name, parts_list, sample, collection) .Call("wrap__Repository__import_library", self, library_name, parts_list, sample, collection, PACKAGE = "genr")
+Repository$import_library <- function(library_name, parts_list, sample, collection, merge_ends, annotate_parts) .Call("wrap__Repository__import_library", self, library_name, parts_list, sample, collection, merge_ends, annotate_parts, PACKAGE = "genr")
 
 Repository$update_with_fasta <- function(filename, sample, new_sample, region_name, collection) .Call("wrap__Repository__update_with_fasta", self, filename, sample, new_sample, region_name, collection, PACKAGE = "genr")
 
@@ -58,9 +58,9 @@ Repository$update_with_vcf <- function(filename, genotype, sample, reference, in
 
 Repository$update_with_genbank <- function(filename, sample, create_missing, collection) .Call("wrap__Repository__update_with_genbank", self, filename, sample, create_missing, collection, PACKAGE = "genr")
 
-Repository$update_with_library_files <- function(sample, new_sample, path_name, library, parts, collection) .Call("wrap__Repository__update_with_library_files", self, sample, new_sample, path_name, library, parts, collection, PACKAGE = "genr")
+Repository$update_with_library_files <- function(sample, new_sample, path_name, library, parts, collection, merge_ends) .Call("wrap__Repository__update_with_library_files", self, sample, new_sample, path_name, library, parts, collection, merge_ends, PACKAGE = "genr")
 
-Repository$update_with_library <- function(sample, new_sample_name, path_name, parts_list, collection) .Call("wrap__Repository__update_with_library", self, sample, new_sample_name, path_name, parts_list, collection, PACKAGE = "genr")
+Repository$update_with_library <- function(sample, new_sample_name, path_name, parts_list, collection, merge_ends) .Call("wrap__Repository__update_with_library", self, sample, new_sample_name, path_name, parts_list, collection, merge_ends, PACKAGE = "genr")
 
 Repository$update_with_sequence <- function(sequence, sample, new_sample, region_name, no_reference_path_update, collection) .Call("wrap__Repository__update_with_sequence", self, sequence, sample, new_sample, region_name, no_reference_path_update, collection, PACKAGE = "genr")
 

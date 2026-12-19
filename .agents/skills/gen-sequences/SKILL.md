@@ -77,6 +77,9 @@ when a destination keeps its identity and `stitch()` when peers form a new graph
 
 ## Rules that prevent mistakes
 
+- For library imports and updates, use `merge_ends=True` to share common ends at internal column
+  boundaries. A part annotation can span several nodes. See [design.md](references/design.md).
+
 - Coordinates are `"<name>:<start>-<end>"`, 0-based, half-open. `locus.end()` is the last
   *included* base. `graph.locus()` excludes an integer end but includes a position end.
   `graph.start()` and `graph.end()` sit outside the bases. Use `Locus`/`Position` objects as targets after edits.
