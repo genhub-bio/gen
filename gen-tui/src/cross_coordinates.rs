@@ -522,11 +522,8 @@ impl CrossGraph {
     /// and index that structure for layer/position/neighbor lookups.
     fn layered(&self) -> CrossLayered {
         let mut columns: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
-        for node_index in 0..self.len() {
-            columns
-                .entry(self.column[node_index])
-                .or_default()
-                .push(node_index);
+        for (node_index, &column) in self.column.iter().enumerate() {
+            columns.entry(column).or_default().push(node_index);
         }
         let mut layers: Vec<Vec<usize>> = columns.into_values().collect();
         for layer in &mut layers {

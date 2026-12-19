@@ -1297,17 +1297,20 @@ mod tests {
         assert!(
             explorer_data
                 .collection_samples
-                .contains(&Sample::DEFAULT_NAME.to_string())
+                .iter()
+                .any(|name| name == Sample::DEFAULT_NAME)
         );
         assert!(
             explorer_data
                 .collection_samples
-                .contains(&"SampleAlpha".to_string())
+                .iter()
+                .any(|name| name == "SampleAlpha")
         );
         assert!(
             explorer_data
                 .collection_samples
-                .contains(&"SampleBeta".to_string())
+                .iter()
+                .any(|name| name == "SampleBeta")
         );
 
         // (D) Sample block groups

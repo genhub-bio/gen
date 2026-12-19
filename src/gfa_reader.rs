@@ -496,7 +496,7 @@ fn walk_parser<T: SampleType>(walk: &str, s1: &mut String) -> (Vec<bool>, Vec<T>
         if x == '<' || x == '>' {
             dirs.push(x == '>');
             node_id.push(T::parse1(&s, s1));
-            s = String::new();
+            s.clear();
         } else {
             s.push(x);
         }

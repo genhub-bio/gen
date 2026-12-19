@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{fmt, str::FromStr};
 
 use noodles::gff::feature::record::Strand as GFFStrand;
 use rusqlite::{
@@ -95,6 +95,14 @@ impl FromSql for Strand {
             _ => panic!("Invalid entry in database"),
         };
         Ok(result)
+    }
+}
+
+impl FromStr for Strand {
+    type Err = StrandError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
     }
 }
 

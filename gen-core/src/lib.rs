@@ -1,4 +1,4 @@
-use std::{convert::TryFrom, fmt, hash::Hash};
+use std::{convert::TryFrom, fmt, hash::Hash, str::FromStr};
 
 use rand::Rng;
 use sha2::{Digest, Sha256};
@@ -131,6 +131,14 @@ impl TryFrom<String> for DoltHashId {
     }
 }
 
+impl FromStr for DoltHashId {
+    type Err = HashError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
+    }
+}
+
 impl TryFrom<&str> for DoltHashId {
     type Error = HashError;
 
@@ -226,6 +234,14 @@ macro_rules! impl_fixed_hash {
 
             fn try_from(value: String) -> Result<Self, Self::Error> {
                 Self::try_from(value.as_str())
+            }
+        }
+
+        impl FromStr for $hash_type {
+            type Err = HashError;
+
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                Self::try_from(value)
             }
         }
 
