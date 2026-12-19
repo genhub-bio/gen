@@ -32,8 +32,8 @@ use ratatui::{
 
 use crate::views::{
     annotation_track::{
-        AnnotationSpan, LoadedNodeSlices, graph_locus_from_annotation_span, span_covered_by_later,
-        span_label_text,
+        AnnotationSpan, LoadedNodeSlices, drawn_slices_from_annotation_span,
+        graph_locus_from_annotation_span, span_covered_by_later, span_label_text,
     },
     compact_annotations::{
         AnnotationDetail, AnnotationPiece, NodeAnnotationLayout, VisibleColumns,
@@ -1264,7 +1264,7 @@ fn join_touching_slices(slices: &[GraphNodeSlice]) -> Vec<GraphNodeSlice> {
     joined
 }
 
-/// Build a flag for each loaded piece of an annotation in display order.
+/// Build a flag for each loaded piece of an annotation, in the order the annotation lists them.
 /// The first and last visible pieces carry the caps, even for partially loaded features.
 fn annotation_flags_by_node<S: GraphSource<ProjectedGraph>>(
     engine: &LayoutEngine<ProjectedGraph, S>,
@@ -1277,19 +1277,14 @@ fn annotation_flags_by_node<S: GraphSource<ProjectedGraph>>(
         let Some(span) = overlay.span().filter(|span| !span.name.is_empty()) else {
             continue;
         };
-        let Some(mut locus) = graph_locus_from_annotation_span(span, &loaded) else {
+        let Some(slices) = drawn_slices_from_annotation_span(span, &loaded) else {
             continue;
         };
         let color = match overlay.style.color {
             Color::Reset => theme[0x06],
             other => other,
         };
-        // Reverse-strand traversal runs from the right cap to the left cap.
-        let slices = &mut locus.slices;
-        if slices.iter().all(|slice| slice.strand == Strand::Reverse) {
-            slices.reverse();
-        }
-        let slices = join_touching_slices(slices);
+        let slices = join_touching_slices(&slices);
         let last = slices.len().saturating_sub(1);
         let widest = slices
             .iter()
@@ -4384,9 +4379,9 @@ mod tests {
                 span_overlay(
                     "reverse",
                     vec![
-                        (merge, 0, 6, Strand::Reverse),
-                        (lower, 0, 12, Strand::Reverse),
                         (first, 10, 16, Strand::Reverse),
+                        (lower, 0, 12, Strand::Reverse),
+                        (merge, 0, 6, Strand::Reverse),
                     ],
                 ),
                 span_overlay("nested", vec![(upper, 3, 18, Strand::Reverse)]),
@@ -4614,14 +4609,11 @@ mod tests {
         let (engine, _, _) =
             create_annotated_gen_graph_engine(graph, RepeatingSequenceSource, layer.clone());
         for strand in [Strand::Forward, Strand::Reverse] {
-            let mut parts = vec![
+            let parts = vec![
                 (prefix, 0, 7, strand),
                 (middle, 0, 13, strand),
                 (suffix, 0, 6, strand),
             ];
-            if strand == Strand::Reverse {
-                parts.reverse();
-            }
             update_node_annotations(&layer, &engine, &[span_overlay("shared", parts)]);
             let annotations = layer.lock();
             for (index, block) in [prefix, middle, suffix].iter().enumerate() {
@@ -4636,7 +4628,7 @@ mod tests {
     }
 
     #[test]
-    fn test_caps_follow_strand_traversal_order() {
+    fn test_caps_follow_listed_order_on_either_strand() {
         let start = GraphNode {
             node_id: PATH_START_NODE_ID,
             sequence_start: 0,
@@ -4657,15 +4649,15 @@ mod tests {
         graph.add_edge(plasmid, end, Vec::new());
         let overlays = vec![
             span_overlay(
-                "descending",
+                "reverse",
                 vec![
-                    (plasmid, 70, 90, Strand::Reverse),
-                    (plasmid, 40, 50, Strand::Reverse),
                     (plasmid, 5, 20, Strand::Reverse),
+                    (plasmid, 40, 50, Strand::Reverse),
+                    (plasmid, 70, 90, Strand::Reverse),
                 ],
             ),
             span_overlay(
-                "ascending",
+                "forward",
                 vec![
                     (plasmid, 5, 20, Strand::Forward),
                     (plasmid, 40, 50, Strand::Forward),
@@ -4685,7 +4677,7 @@ mod tests {
             .expect("should have plasmid annotations")
             .flags
             .clone();
-        for name in ["descending", "ascending"] {
+        for name in ["reverse", "forward"] {
             let mut named: Vec<&AnnotationFlag> =
                 flags.iter().filter(|flag| flag.name == name).collect();
             named.sort_by_key(|flag| flag.bar_start);

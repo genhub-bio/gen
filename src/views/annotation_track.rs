@@ -97,29 +97,8 @@ pub fn graph_locus_from_annotation_span(
     loaded: &LoadedNodeSlices,
 ) -> Option<GraphLocus> {
     let mut slices = Vec::new();
-    for segment in &span.segments {
-        // Zero-width segments, left where a variant splits a feature, cover no bases and so
-        // match no loaded slice; they must not discard the rest of the feature.
-        if segment.range.start >= segment.range.end {
-            continue;
-        }
-        let candidates = loaded.0.get(&segment.node_id)?;
-        let mut segment_slices = candidates
-            .iter()
-            .filter_map(|block| {
-                let start = segment.range.start.max(block.sequence_start);
-                let end = segment.range.end.min(block.sequence_end);
-                (start < end).then_some(GraphNodeSlice {
-                    block: *block,
-                    start: (start - block.sequence_start) as usize,
-                    end: (end - block.sequence_start) as usize,
-                    strand: segment.strand,
-                })
-            })
-            .collect::<Vec<_>>();
-        if segment_slices.is_empty() {
-            return None;
-        }
+    for segment in covering_segments(span) {
+        let mut segment_slices = segment_slices(segment, loaded)?;
         // Candidates are collected in ascending sequence-coordinate order, but a reverse-strand
         // segment traverses split graph fragments from higher to lower coordinates. Reversing
         // the fragment order changes traversal order, not bases or coordinates.
@@ -129,6 +108,49 @@ pub fn graph_locus_from_annotation_span(
         slices.extend(segment_slices);
     }
     (!slices.is_empty()).then_some(GraphLocus { slices })
+}
+
+/// The slices an [`AnnotationSpan`] covers in the order it lists them, along the forward
+/// strand whichever strand the feature is on. This is the left-to-right order it is drawn in.
+pub fn drawn_slices_from_annotation_span(
+    span: &AnnotationSpan,
+    loaded: &LoadedNodeSlices,
+) -> Option<Vec<GraphNodeSlice>> {
+    let mut slices = Vec::new();
+    for segment in covering_segments(span) {
+        slices.extend(segment_slices(segment, loaded)?);
+    }
+    (!slices.is_empty()).then_some(slices)
+}
+
+/// Zero-width segments, left where a variant splits a feature, cover no bases and so match
+/// no loaded slice; they must not discard the rest of the feature.
+fn covering_segments(span: &AnnotationSpan) -> impl Iterator<Item = &AnnotationSegment> {
+    span.segments
+        .iter()
+        .filter(|segment| segment.range.start < segment.range.end)
+}
+
+fn segment_slices(
+    segment: &AnnotationSegment,
+    loaded: &LoadedNodeSlices,
+) -> Option<Vec<GraphNodeSlice>> {
+    let slices = loaded
+        .0
+        .get(&segment.node_id)?
+        .iter()
+        .filter_map(|block| {
+            let start = segment.range.start.max(block.sequence_start);
+            let end = segment.range.end.min(block.sequence_end);
+            (start < end).then_some(GraphNodeSlice {
+                block: *block,
+                start: (start - block.sequence_start) as usize,
+                end: (end - block.sequence_start) as usize,
+                strand: segment.strand,
+            })
+        })
+        .collect::<Vec<_>>();
+    (!slices.is_empty()).then_some(slices)
 }
 
 /// Compute the display label for a span, appending a strand arrow when all

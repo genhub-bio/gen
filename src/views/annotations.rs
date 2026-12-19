@@ -92,12 +92,8 @@ fn clip_segments_to_graph(
                 strand: segment.strand,
             });
         }
-        // Order each segment's fragments along its strand to preserve accession traversal.
-        let fragments = &mut clipped[fragment_start..];
-        fragments.sort_by_key(|fragment| fragment.range.start);
-        if segment.strand == Strand::Reverse {
-            fragments.reverse();
-        }
+        // Parts are listed along the forward strand, whichever strand the feature is on.
+        clipped[fragment_start..].sort_by_key(|fragment| fragment.range.start);
     }
     clipped
 }
@@ -198,10 +194,17 @@ fn build_annotation_spans(
 ) -> Vec<AnnotationSpan> {
     segments_by_name
         .into_iter()
-        .map(|(name, segments)| AnnotationSpan {
-            id: HashId::convert_str(&format!("{track_label}:{name}")),
-            name,
-            segments,
+        .map(|(name, mut segments)| {
+            // File line order is arbitrary. Only neighbouring parts on one node share
+            // coordinates, so order within those runs and leave the rest as listed.
+            for run in segments.chunk_by_mut(|left, right| left.node_id == right.node_id) {
+                run.sort_by_key(|segment| segment.range.start);
+            }
+            AnnotationSpan {
+                id: HashId::convert_str(&format!("{track_label}:{name}")),
+                name,
+                segments,
+            }
         })
         .collect()
 }
@@ -973,7 +976,7 @@ mod tests {
         annotation_index_is_coordinate_index, clip_segments_to_graph, coordinate_index_path,
         is_hidden_feature, load_annotation_file_track, load_annotation_index,
         load_annotations_for_group, load_indexed_annotation_bytes, parse_translated_bed,
-        remote_annotation_cache_path,
+        parse_translated_gff, remote_annotation_cache_path,
     };
     use crate::{
         graphs::combinatorial_library::parse_library,
@@ -1086,6 +1089,38 @@ mod tests {
         assert_eq!(spans[0].segments[0].strand, Strand::Reverse);
     }
 
+    #[test]
+    fn test_parse_translated_gff_orders_neighbouring_parts_on_a_node() {
+        let first = HashId::convert_str("node-1");
+        let second = HashId::convert_str("node-2");
+        let line = |node_id: HashId, start: i64, end: i64| {
+            format!("{node_id}\t.\tCDS\t{start}\t{end}\t.\t-\t0\tName=cds\n")
+        };
+        let gff = [
+            line(first, 41, 50),
+            line(first, 6, 20),
+            line(second, 1, 10),
+            line(first, 71, 90),
+        ]
+        .concat();
+        let spans = parse_translated_gff(
+            Cursor::new(gff),
+            &HashSet::from([first, second]),
+            "gff",
+            HashMap::new(),
+        );
+
+        let listed = spans[0]
+            .segments
+            .iter()
+            .map(|segment| (segment.node_id, segment.range.start))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            listed,
+            vec![(first, 5), (first, 40), (second, 0), (first, 70)]
+        );
+    }
+
     /// A node that gets split by a later edit (e.g. a library insertion in the middle)
     /// should keep every surviving fragment of an annotation that used to cover the
     /// whole thing, with a gap over whatever unrelated sequence was spliced in.
@@ -1137,8 +1172,8 @@ mod tests {
         let reverse = clip_segments_to_graph(&accession_segments, &graph);
         assert_eq!(
             (reverse[0].range.start, reverse[1].range.start),
-            (483, 0),
-            "reverse traversal should visit the higher coordinates first"
+            (0, 483),
+            "strand should not change the order parts are listed in"
         );
     }
 
