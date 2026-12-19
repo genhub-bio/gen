@@ -1,3 +1,8 @@
+#![expect(
+    clippy::large_unopt_stack_frames,
+    reason = "clap's derive builds every subcommand in one generated function"
+)]
+
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};

@@ -1667,7 +1667,6 @@ dependencies = [
  "gen-tui",
  "genomic-attribute-index",
  "getrandom 0.3.4",
- "html-escape",
  "httparse",
  "include_dir",
  "indexmap",
@@ -1703,7 +1702,6 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width",
  "url",
- "url-parse",
  "uuid",
  "webbrowser",
  "zip",
@@ -2039,12 +2037,6 @@ checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
 dependencies = [
  "digest 0.11.3",
 ]
-
-[[package]]
-name = "html-escape"
-version = "0.2.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9356095b4b41197bba32173600e1582792cda618f65d12f68e2e77d273413c5"
 
 [[package]]
 name = "http"
@@ -5883,15 +5875,6 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
-]
-
-[[package]]
-name = "url-parse"
-version = "1.0.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8f18735cfbba59a63b3da83b440e0f2973455fefb39afc90487747a3cebd1b3"
-dependencies = [
- "regex",
 ]
 
 [[package]]
