@@ -7321,7 +7321,7 @@ mod tests {
         let requests = server.join().expect("should finish mock GenHub requests");
         for ((assets, requests), expected) in histories
             .iter()
-            .zip(requests.chunks_exact(6))
+            .zip(requests.as_chunks::<6>().0)
             .zip([None, Some(baseline)])
         {
             assert!(requests[1].starts_with("POST /api/repos/alice/example/asset-transfers "));
