@@ -30,7 +30,7 @@ fn stage_directory(source: &Path, destination: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn main() -> io::Result<()> {
+fn stage_skill() -> io::Result<()> {
     println!("cargo::rerun-if-changed={SOURCE}");
     let destination =
         PathBuf::from(env::var_os("OUT_DIR").expect("should have Cargo output directory"))
@@ -55,4 +55,8 @@ fn main() -> io::Result<()> {
         routing_page,
         format!("{header}\n\n{REFRESH}\n\n## Before anything else{body}"),
     )
+}
+
+fn main() -> io::Result<()> {
+    stage_skill()
 }
