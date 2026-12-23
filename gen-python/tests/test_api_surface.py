@@ -468,6 +468,58 @@ class SubgraphAndCoordinateTests(RepositoryTestCase):
         )
         self.copy = self.graph.sample.copy("copy")[0]
 
+    def test_graph_indexes_and_slices_follow_the_current_path(self):
+        graph = self.copy
+        original = graph[:]
+        graph.insert("TT", before=graph[4])
+        graph.insert("G", after=graph[0], stack=True)
+        self.assertEqual(graph[:].sequence, "AAAATTCCCCGGGGTTTT")
+        self.assertEqual(original.sequence, "AAAACCCCGGGGTTTT")
+        self.assertIsInstance(graph[4], gen.Position)
+        self.assertEqual(graph[4].graph, graph)
+        self.assertEqual(graph[4] + 1, graph[5])
+        self.assertEqual(graph[-1], original[-1])
+        self.assertIsInstance(graph[3:7], gen.Locus)
+        self.assertEqual(graph[3:7], graph.locus(3, 7))
+        self.assertEqual(graph[3:7].sequence, "ATTC")
+        self.assertEqual(graph[3:7][1].graph, graph)
+        self.assertEqual(graph[-100:100], graph[:])
+        self.assertEqual(graph[-4:], graph.locus(14, 18))
+        graph.delete(graph[4:6])
+        self.assertEqual(graph[:], original)
+
+    def test_graph_indexing_errors(self):
+        for key in (16, -17, 10**100, slice(3, 3), slice(5, 2)):
+            with self.subTest(key=key), self.assertRaises(IndexError):
+                self.graph[key]
+        for step in (0, 2, -1):
+            with self.subTest(step=step), self.assertRaises(ValueError):
+                self.graph[::step]
+        with self.assertRaises(TypeError):
+            self.graph["seq:1-3"]
+        pathless = self.pathless_subgraph("loose")
+        with self.assertRaisesRegex(ValueError, "no current path"):
+            pathless[:]
+
+    def test_project_reference_position_after_an_edit(self):
+        self.copy.insert("TT", before=self.copy[4])
+        projected = self.graph[4].on(self.copy)
+        self.assertEqual(projected, self.copy[6])
+        self.assertEqual(projected.graph, self.copy)
+        self.assertEqual(projected - 1, self.copy[5])
+        self.copy.delete(self.copy[6:7])
+        with self.assertRaisesRegex(ValueError, "copy.*deleted"):
+            self.graph[4].on(self.copy)
+
+    def test_projection_explains_unrelated_samples(self):
+        other = self.repository.import_sequence("AGTC", name="seq", sample="other")
+        for point in (self.graph[0], self.graph[0] | self.graph[1]):
+            with (
+                self.subTest(point=point),
+                self.assertRaisesRegex(ValueError, "seq.*other.*unrelated"),
+            ):
+                point.on(other)
+
     def test_graph_locus_matches_the_region_string(self):
         self.assertEqual(self.graph.locus(4, 8), self.graph.region("seq:4-8"))
         self.assertEqual(self.graph.locus(4, 8).sequence, "CCCC")

@@ -31,11 +31,11 @@ use gen_core::{
 };
 use gen_graph::{GenGraph, GraphNode, GraphNodeSlice};
 use gen_models::{
-    block_group::{BlockGroup, BlockGroupError},
+    block_group::BlockGroup,
     block_group_edge::{AugmentedEdge, BlockGroupEdge, BlockGroupEdgeData},
     db::{DbContext, GraphConnection},
     edge::{Edge, EdgeData},
-    errors::{OperationError, QueryError},
+    errors::OperationError,
     locus::GraphLocus,
     node::Node,
     operations::{OperationInfo, OperationSummary},
@@ -52,7 +52,7 @@ use pyo3::{
 use super::{
     annotation::PyAnnotation,
     block_group::PySequenceGraph,
-    graph_read::{LocusTarget, current_graph, locus_from_region},
+    graph_read::{LocusTarget, current_graph, current_path, locus_from_region},
     graph_search::PyGraphLocus,
     locus::GraphLocusExt as _,
     position::{Position, adjacent_blocks, is_routing_block, require_blocks},
@@ -1326,15 +1326,6 @@ fn lone_insertion(stored: &[AugmentedEdge], span: &EditSpan) -> Option<LoneInser
         entry_rows: rows(&entries),
         exit_rows: rows(&exits),
     })
-}
-
-/// The sequence graph's current path, if it has one.
-fn current_path(conn: &GraphConnection, block_group_id: &HashId) -> PyResult<Option<Path>> {
-    match BlockGroup::get_current_path(conn, block_group_id, None) {
-        Ok(path) => Ok(Some(path)),
-        Err(BlockGroupError::QueryError(QueryError::ResultsNotFound(_))) => Ok(None),
-        Err(error) => Err(block_group_err_to_pyerr(error)),
-    }
 }
 
 /// An edit to splice into a path: the anchors it runs from and to, and the node it reads, or

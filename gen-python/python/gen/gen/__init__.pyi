@@ -498,8 +498,8 @@ class Position:
         r"""
         This position, attached to another sequence graph that holds the same base.
 
-        Use it to step through, or to edit, a copy of the graph, such as the graph of a
-        `Sample.copy`.
+        Use ``reference[i].on(edited)`` to locate the same base after edits have shifted
+        its linear coordinate. Both graphs must share the base in the same underlying node.
 
         Parameters
         ----------
@@ -2111,6 +2111,8 @@ class SequenceGraph:
     graph to its end spells one possible sequence, so a single graph can hold a reference together
     with its variants, edits and design alternatives. The graph's current path is one such route,
     and region strings such as ``"chr1:100-200"`` and integer coordinates count along it.
+    Use ``graph[i]`` for a single `Position`, ``graph[i:j]`` for a `Locus` or ``graph[:]`` for the
+    entire current path. Negative indices count from the end.
 
     Get a sequence graph from a `Repository` import, such as `Repository.import_fasta` or
     `Repository.import_sequence`, from a `Sample`, or with `Repository.get_sequence_graphs`. Every
@@ -2312,6 +2314,13 @@ class SequenceGraph:
         [('GAATTC', '+'), ('GAATTC', '-')]
         >>> [hit.sequence for hit in graph.search("gaNttc", sequence_kind="ssdna")]
         ['GAATTC']
+        """
+    def __getitem__(self, key: typing.Any) -> Position | Locus:
+        r"""
+        Read a `Position` or a slice of the graph's current path.
+
+        Slice bounds are zero-based and half-open. An empty slice or out-of-range index
+        raises `IndexError`. A missing current path or a step other than 1 raises `ValueError`.
         """
     def locus(self, start: int | Position, end: int | Position) -> Locus:
         r"""

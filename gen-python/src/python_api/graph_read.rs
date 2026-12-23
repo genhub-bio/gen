@@ -8,10 +8,12 @@ use gen_core::{
 };
 use gen_graph::{GenGraph, GraphNode, GraphNodeSlice};
 use gen_models::{
-    block_group::BlockGroup,
+    block_group::{BlockGroup, BlockGroupError},
     block_group_edge::BlockGroupEdge,
-    db::DbContext,
+    db::{DbContext, GraphConnection},
+    errors::QueryError,
     locus::GraphLocus,
+    path::Path,
     region::{Region, ResolvedRegionKind, resolve},
 };
 use petgraph::Direction::Outgoing;
@@ -26,6 +28,18 @@ use super::{locus::GraphLocusExt as _, position::Position, utils::block_group_er
 pub(crate) struct LocusTarget {
     pub(crate) locus: GraphLocus,
     pub(crate) block_group_id: Option<HashId>,
+}
+
+/// The sequence graph's current path, if it has one.
+pub(crate) fn current_path(
+    conn: &GraphConnection,
+    block_group_id: &HashId,
+) -> PyResult<Option<Path>> {
+    match BlockGroup::get_current_path(conn, block_group_id, None) {
+        Ok(path) => Ok(Some(path)),
+        Err(BlockGroupError::QueryError(QueryError::ResultsNotFound(_))) => Ok(None),
+        Err(error) => Err(block_group_err_to_pyerr(error)),
+    }
 }
 
 /// Converts a region string into the block slices its coordinates cover.

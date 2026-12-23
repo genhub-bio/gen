@@ -268,6 +268,16 @@ impl PyPosition {
         })
     }
 
+    fn project_onto(&self, graph: &GenGraph, target: &PySequenceGraph) -> PyResult<Self> {
+        Self::located(graph, self.position).map_err(|_| {
+            PyValueError::new_err(format!(
+                "position {} is not reachable in graph '{}' of sample '{}'. \
+                 Projection requires a shared base. The samples may be unrelated or the base may have been deleted.",
+                self.position.describe(), target.name, target.sample_name
+            ))
+        })
+    }
+
     /// This position's own sequence graph, needed to step it.
     ///
     /// Mirrors `PySuperPosition::require_graph`'s error wording.
@@ -346,8 +356,8 @@ impl PyPosition {
 
     /// This position, attached to another sequence graph that holds the same base.
     ///
-    /// Use it to step through, or to edit, a copy of the graph, such as the graph of a
-    /// `Sample.copy`.
+    /// Use ``reference[i].on(edited)`` to locate the same base after edits have shifted
+    /// its linear coordinate. Both graphs must share the base in the same underlying node.
     ///
     /// Parameters
     /// ----------
@@ -368,9 +378,9 @@ impl PyPosition {
         let sequence_graph = graph;
         let context = sequence_graph.require_context("Position.on")?;
         let graph = current_graph(context, &sequence_graph.id)?;
-        let mut located = Self::located(&graph, self.position)?;
-        located.sequence_graph = Some(Rc::new(sequence_graph.clone()));
-        Ok(located)
+        Ok(self
+            .project_onto(&graph, &sequence_graph)?
+            .attached_to(Some(Rc::new(sequence_graph.clone()))))
     }
 
     /// The position ``delta`` bases further along this position's strand, or back for a negative
@@ -655,7 +665,7 @@ impl PySuperPosition {
             positions: self
                 .positions
                 .iter()
-                .map(|position| PyPosition::located(&graph, position.position))
+                .map(|position| position.project_onto(&graph, &sequence_graph))
                 .collect::<PyResult<_>>()?,
             sequence_graph: Some(Rc::new(sequence_graph.clone())),
         })

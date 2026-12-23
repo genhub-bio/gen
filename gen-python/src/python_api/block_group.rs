@@ -23,7 +23,7 @@ use r#gen::{
 };
 use gen_annotations::projection::annotation_segments;
 use gen_core::{PATH_END_NODE_ID, PATH_START_NODE_ID, Strand, is_end_node, is_start_node};
-use gen_graph::GraphNode;
+use gen_graph::{GraphNode, GraphNodeSlice};
 use gen_models::{
     accession::{Accession, AccessionSpan, NewAccession},
     annotations::{Annotation, AnnotationGroupSample},
@@ -49,8 +49,8 @@ use super::{
     },
     graph_node::PyGraphNode,
     graph_read::{
-        LocusTarget, current_graph, locus_from_coordinates, locus_from_region, path_coordinate,
-        shortest_route,
+        LocusTarget, current_graph, current_path, locus_from_coordinates, locus_from_region,
+        path_coordinate, shortest_route,
     },
     graph_search::PyGraphLocus,
     hash_id::PyHashId,
@@ -112,6 +112,8 @@ where
 /// graph to its end spells one possible sequence, so a single graph can hold a reference together
 /// with its variants, edits and design alternatives. The graph's current path is one such route,
 /// and region strings such as ``"chr1:100-200"`` and integer coordinates count along it.
+/// Use ``graph[i]`` for a single `Position`, ``graph[i:j]`` for a `Locus` or ``graph[:]`` for the
+/// entire current path. Negative indices count from the end.
 ///
 /// Get a sequence graph from a `Repository` import, such as `Repository.import_fasta` or
 /// `Repository.import_sequence`, from a `Sample`, or with `Repository.get_sequence_graphs`. Every
@@ -522,6 +524,41 @@ impl PySequenceGraph {
                     .attached_to(Some(Rc::clone(&sequence_graph)))
             })
             .collect())
+    }
+
+    /// Read a `Position` or a slice of the graph's current path.
+    ///
+    /// Slice bounds are zero-based and half-open. An empty slice or out-of-range index
+    /// raises `IndexError`. A missing current path or a step other than 1 raises `ValueError`.
+    #[gen_stub(override_return_type(type_repr = "Position | Locus", imports = ()))]
+    fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let context = self.require_context("graph indexing")?;
+        let conn = context.graph().conn();
+        let path = current_path(conn, &self.id)?.ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "cannot index graph '{}' in sample '{}' because it has no current path",
+                self.name, self.sample_name
+            ))
+        })?;
+        // Read only coordinates. Sentinels and routing blocks do not contribute bases.
+        let slices = path
+            .coordinate_blocks(conn, None)
+            .into_iter()
+            .filter(|block| block.sequence_start < block.sequence_end)
+            .map(|block| {
+                GraphNodeSlice::full(
+                    GraphNode {
+                        node_id: block.node_id,
+                        sequence_start: block.sequence_start,
+                        sequence_end: block.sequence_end,
+                    },
+                    block.strand,
+                )
+            })
+            .collect();
+        PyGraphLocus::with_context(GraphLocus { slices }, Some(context.clone()))
+            .attached_to(Some(Rc::new(self.clone())))
+            .__getitem__(key)
     }
 
     /// The `Locus` between two coordinates of the current path.
@@ -2060,6 +2097,7 @@ mod tests {
 
     #[test]
     fn test_region_outside_sequence_graph_is_a_value_error() {
+        Python::initialize();
         let context = setup_gen_on_disk();
         let conn = context.graph().conn();
         let (block_group_id, _path) = setup_block_group(conn);
