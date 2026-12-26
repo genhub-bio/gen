@@ -13,6 +13,123 @@ stands for one biological sample or design.
 
 .. autoclass:: Node
 
+.. autoclass:: Allele
+
+Inclusive edit intervals
+------------------------
+
+Pass a single :class:`Position` or a ``(start, end)`` tuple to :meth:`SequenceGraph.replace` or :meth:`SequenceGraph.delete`.
+Each endpoint can be a :class:`Position` or :class:`SuperPosition`. Supply both
+in reading order on the same strand. Both endpoints are included.
+For example, ``graph.delete((graph.start, midpoint))`` deletes every prefix
+through a shared midpoint. For a locus, pass ``(locus.start, locus.end)``.
+Use :meth:`SequenceGraph.span_between` to convert exclusive flanks to an inclusive span.
+
+The tuple is one argument. To replace three bases and then remove the replacement::
+
+    hit = graph.locus(0, 5)
+    replacement = graph.replace((hit[2], hit[4]), "AC").locus
+    graph.delete(span=(replacement.start, replacement.end))
+
+Consider a fork where each letter is one base::
+
+         +--> B --+
+    A ---+        +--> D
+         +--> C --+
+
+* ``(B, B)`` edits only the upper arm.
+* ``(A, D)`` includes the fork, both arms and the join.
+* ``(B | C, B | C)`` selects both alternatives while keeping A and D.
+* ``(A, B)`` would detach C. Gen rejects edits with a side entrance or exit.
+
+Choose at most one start and one end per route. Replacement shares a single node
+and deletion joins the flanks directly. Both can add previously missing combinations
+of flanks even after junction resolution. Edit isolated arms separately if needed.
+
+Selecting connections for insertions
+-------------------------------------
+
+For :meth:`SequenceGraph.insert`, use ``after=`` to select outgoing connections or
+``before=`` for incoming connections. Supply both to select the existing connections
+between the two sets. The returned :class:`Allele` holds a single :class:`Locus`.
+Each named position needs an adjacent match. The shared node then connects
+every selected source to every selected destination.
+
+If A connects to X and Y while B connects only to X, inserting after ``A | B``
+creates a route from B to Y through the new node. Insert separately after A
+and B to preserve their original pairings. Gen raises ``ValueError`` if a
+position has no adjacent match or the shared node would create a cycle
+between successive insertion sites.
+
+Edits preserve the reference path. To retain every original route and leave
+the current path unchanged, use :meth:`SequenceGraph.add_variant` for a
+replacement, :meth:`SequenceGraph.add_insertion` for an insertion,
+:meth:`SequenceGraph.add_bypass` for a deletion, and
+:meth:`SequenceGraph.add_subgraph` for a donor graph. ``add_variant`` takes the
+same inclusive span as ``replace``. ``add_insertion`` takes the same exclusive
+flanks as ``insert``.
+
+Import a library in its own sample with :meth:`Repository.import_library` or
+:meth:`Repository.import_library_files` (parts FASTA followed by layout CSV).
+Set ``merge_ends=True`` on import to share common ends within the library.
+For a linear target, the following alternatives both keep bases 3 and 8.
+Choose one operation per copy.
+
+.. code-block:: python
+
+    library = repo.import_library("cassette", parts_list, sample="inserts")
+    graph.add_subgraph(library, after=graph[3], before=graph[8])
+    # To replace [4:8] instead, use the same exclusive forward flanks.
+    # graph.splice(library, after=graph[3], before=graph[8])
+
+To place a DNA part on the reverse strand, use :meth:`Sequence.reverse_complement`
+in its column before importing. Forward and reverse alternatives can share a column.
+To reverse a whole design, reverse the column order too. Keep the target flanks
+forward. The graph spells the oriented bases, while the annotation reads the
+original part across any shared ends. Reverse-strand loci return uppercase DNA.
+
+.. code-block:: python
+
+    columns = [[gen.Sequence("first", "AA")], [gen.Sequence("second", "GC")]]
+    reverse = [[part.reverse_complement() for part in column] for column in reversed(columns)]
+    donor = repo.import_library("reverse", reverse, sample="inserts")
+    assert donor[:].sequence == "GCTT"
+    first = donor.get_annotation("first").locus
+    assert (first.strand, first.sequence) == ("-", "AA")
+
+Gen resolves shared junctions automatically as needed for insertion. Resolution
+makes existing connections individually editable while preserving the routes.
+Use :attr:`Position.is_adjacent_to_junction` to check both sides without writing.
+:meth:`Position.resolve_junctions` resolves both sides of one position.
+:meth:`SequenceGraph.resolve_junctions` accepts ``after=``, ``before=`` or both
+and can also prepare a cut beside an alternative. Both methods return a
+count and record no operation when it is zero.
+
+:meth:`SequenceGraph.splice` uses a single shared graph fragment. With only
+``after=``, all selected positions must have the same set of immediate successors
+in the graph. With only ``before=``, they must have the same set of immediate
+predecessors. The DNA sequences can differ.
+
+In the example above, ``splice(fragment, after=A | B)`` raises ``ValueError``
+because A connects to both X and Y while B connects only to X. Sharing the
+fragment would create a new route from B to Y.
+
+With both sides supplied, each left position must reach every right position.
+
+Both :meth:`SequenceGraph.splice` and :meth:`SequenceGraph.add_subgraph` reuse
+donor nodes unless a selected donor position also occurs on a retained route.
+In that case Gen copies the selected nodes and their stored annotations.
+A two-sided splice can reuse positions inside the replaced region and preserve
+inherited annotations across a join. An alternative keeps every original
+position. To create independent nodes and annotations at extraction, pass
+``relabel_nodes=True`` to :meth:`SequenceGraph.subgraph`.
+
+To return an edited piece to its parent, save the flanks around it before editing
+and pass them to :meth:`SequenceGraph.splice` as ``after`` and ``before``.
+Inherited annotations keep their identities. Renamed
+chunks and relabeled subgraphs copy annotations and mark each clipped end
+of the name with ``..`` in feature reading order.
+
 Graph dominance
 ---------------
 

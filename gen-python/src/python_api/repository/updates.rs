@@ -220,13 +220,14 @@ impl PyRepository {
     /// reference : str or list of str, optional
     ///     The reference sample, or samples, the variants are applied to.
     /// genotype : str, optional
-    ///     Genotype, such as ``"0/1"`` or ``"1"``, to use for every variant when the VCF has no
-    ///     genotype columns of its own. Give ``sample`` with it.
+    ///     Fixed genotype, such as ``"0/1"`` or ``"1"``, to use for every variant. Give
+    ///     ``sample`` with it. Together these override any genotype columns in the file.
     /// sample : str, optional
-    ///     Only apply this VCF sample column, or, for a VCF without genotype columns, the name of
-    ///     the sample to create.
+    ///     Output sample name for a fixed genotype. Without ``genotype``, Gen processes
+    ///     all sample columns. Select the desired sample by name in the returned list.
     /// in_place : bool, default False
-    ///     Edit the reference sample itself instead of creating new samples.
+    ///     Apply variants using coordinates in the existing target graphs. This does
+    ///     not change which samples receive the updates.
     /// collection : str, optional
     ///     Collection of the samples. Defaults to the repository's default collection.
     ///

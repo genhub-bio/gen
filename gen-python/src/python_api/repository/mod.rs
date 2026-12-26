@@ -244,8 +244,8 @@ where
 /// Parameters
 /// ----------
 /// path : str, optional
-///     The workspace folder, or its ``.gen`` folder. It is created if it does not exist. When
-///     omitted, the repository containing the current directory is opened.
+///     The workspace folder. Gen opens or creates ``.gen`` inside it. If omitted, Gen uses
+///     the current directory, even when a parent directory already contains a repository.
 /// committer : str, optional
 ///     Name recorded on the operations made through this object.
 /// email : str, optional

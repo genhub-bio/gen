@@ -168,6 +168,9 @@ def _resolve_in_gen(app, env, node, contnode):
 
 
 def setup(app):
+    # Autodoc sees the re-exported classes in gen/__init__.py. Invalidate its
+    # cached signatures and docstrings when the underlying stub changes too.
+    app.add_config_value("gen_stub_mtime", STUB.stat().st_mtime_ns, "env")
     app.connect("missing-reference", _resolve_in_gen)
 
 

@@ -389,8 +389,9 @@ impl PySequenceGraph {
 
     /// Start a transaction on this graph's repository.
     ///
-    /// The same as `Repository.transaction`: edits made inside it are recorded as one operation
-    /// when it commits.
+    /// The same as `Repository.transaction`, for code that only has the graph. It covers the whole
+    /// repository, not only this graph: edits to other graphs made while it is open are recorded in
+    /// the same operation, or discarded with it.
     ///
     /// Parameters
     /// ----------

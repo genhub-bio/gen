@@ -14,25 +14,28 @@ Changes since the latest release, `v0.3.1`.
 ### Repository
 
 - `get_samples()` is now the `samples` property.
+- `get_branches()` is now the `branches` property.
 - `get_remotes()` is now the `remotes` property.
 - Removed: `get_node_sequence`, `get_sequence_graph_by_id`, `get_sequence_graphs_by_collection`, `make_stitch`, `update_with_sequence`, `Repository.plot`.
   - Use `get_sequence_graph(id)` and `get_sequence_graphs(name=, sample=, collection=)` for lookups.
-  - Read node text from the new `GraphNode.sequence` or `Node.sequence`.
+  - Read node text from `Node.sequence`.
   - `make_stitch` (which took sample and region strings) has no direct replacement; use `stitch` with `SequenceGraph` or `Locus` parts.
-  - `update_with_sequence` is replaced by `Sample.copy(new_name)` followed by `SequenceGraph.replace(region, sequence)` on the copy. These are two operations rather than one. `no_reference_path_update=True` corresponds roughly to `stack=True`.
+  - `update_with_sequence` is replaced by `Sample.copy(new_name)` followed by `SequenceGraph.replace(span, sequence)` on the copy. Use `add_variant` to retain the original routes.
 - `derive_chunks`, `derive_subgraph`, `export_fasta`, `export_genbank` and `export_gfa` are no longer public on `Repository`. Call `chunks`, `subgraph` and the `export_*` methods on `SequenceGraph`.
 - `bgs=` is renamed to `sgs=` in `search` and `clear_index`. `build_index` drops its `bgs` argument.
 - `stitch` is rewritten. It takes a list of `SequenceGraph | Locus` parts and returns the new `SequenceGraph`.
-- `import_library` and `update_with_library` take `Sequence` parts instead of `SequencePart`.
+- `import_library` takes `Sequence` parts instead of `SequencePart`.
+- `update_with_library` and `update_with_library_files` are removed. Import the library into a separate sample with `import_library` or `import_library_files` (parts FASTA first, layout CSV second). Attach it with `SequenceGraph.add_subgraph` to keep existing routes or `SequenceGraph.splice` to replace them. Pass exclusive forward flanks.
 - Methods that took a branch, remote, operation or sample now accept either a string or the object. This covers `checkout`, `merge`, `apply`, `reset`, `push`, `pull`, `fetch`, `remove_remote`, `set_default_remote` and `get_assets`.
 - `update_with_vcf(reference=)` accepts a string, a list of strings or `None`.
 
 ### SequenceGraph
 
-- Removed: `get_node_sequence`, `list_annotations`. Read node text from `GraphNode.sequence`. Use the `annotations` property for annotations.
+- Exported edge IDs are `HashId` values and compare by content.
+- Removed: `get_node_sequence`, `list_annotations`. Read node text from `Node.sequence`. Use the `annotations` property for annotations.
 - `chunks(new_sample, breakpoints=None, chunk_size=None)` becomes `chunks(breakpoints, *, new_sample=None, new_name=None)`. Pass integer offsets, positions or loci that define overlaps. Use `range()` for regular cuts and supply `new_sample`, `new_name` or both.
-- `subgraph` takes `Position | int` for its bounds.
-- `translate_annotation(region=)` accepts a string, an `Annotation` or `None`.
+- `subgraph` accepts integer coordinates or inclusive `Position` and `SuperPosition` bounds.
+- `translate()` replaces `translate_annotation()`. Omit `start` for the whole graph or supply a single `Position`, such as `graph[100]` or `feature.locus.start`. Use `get_annotation(name, kind=..., track=...)` to select a feature first. Only whole-graph translation accepts `strand`.
 
 ### Annotation, GraphLocus and GraphController
 
@@ -43,6 +46,12 @@ Changes since the latest release, `v0.3.1`.
 
 ### Widgets
 
+- `SequenceGraph.plot()` and `Sample.plot()` take `renderer="widget"`, `"text"` or `"image"`, which replaces `interactive=`. Use `renderer="image"` instead of `interactive=False`.
+- Without a `renderer`, `plot()` returns the widget in a live Jupyter kernel and text elsewhere. In Jupyter without the `jupyter` extra it now raises an error instead of switching to text, and so does `renderer="widget"` outside Jupyter. The errors name the renderers that work there.
+- The Jupyter widget and `renderer="image"` no longer also draw every view as text, which cost a second layout. The widget's `frame` is computed when read.
+- The environment variable `GEN_PLOT_RENDERER` sets the renderer of `plot()` calls that do not name one.
+- Text drawings no longer start with a `#` orientation header, and the `GEN_NOTEBOOK_TEXT_OUTPUT` environment variable is gone.
+- The notebook output of a widget holds a PNG of the opening view instead of a text drawing, so saved notebooks show the graph on GitHub.
 - `SequenceGraph.plot()` and `Sample.plot()` accept `go_to=target` for initial navigation in interactive, text, and static presentations.
 - Native PNG exports share the CLI Bézier renderer, use 10 × 22 pixel cells at scale 1, and retain streaming pixel bands. Cycle arrows follow curved edges.
 
@@ -68,33 +77,52 @@ Changes since the latest release, `v0.3.1`.
 
 ### Editing
 
-- `SequenceGraph.insert(sequence, *, before=, after=, message=, stack=)` inserts sequence next to a `Position` or `SuperPosition`. It returns the `Locus` of the new sequence.
-- `SequenceGraph.replace(target, sequence, message=, stack=)` replaces a region, `Locus` or `Annotation` and returns the `Locus` of the replacement.
-- `SequenceGraph.delete(target, message=, stack=)` deletes the sequence under a region, `Locus` or `Annotation`.
-- `stack=True` on any of the three adds the edit as a sibling option and leaves the current path unchanged.
-- Each edit is recorded as its own operation, with an optional commit message.
-- `SequenceGraph.splice(insert, *, before=, after=, stack=, update_path=)` inserts all routes of another graph at one position or replaces the routes between two positions.
+- `Sequence.reverse_complement()` toggles the read-only `strand` and preserves the name and DNA letter case. Library columns can mix both orientations.
+- `SequenceGraph.compose(alleles)` follows the current path (`graph[:]`) except at the selected edits. `compose_many(combinations)` returns one locus per selection in input order without enumerating paths.
+- `graph[i]` returns a `Position` and `graph[i:j]` returns a `Locus` on the current path. Use `reference[i].on(edited)` to follow a shared base across samples.
+- `insert`, `replace`, `add_insertion` and `add_variant` return an `Allele` with the introduced bases in `.locus`. Pass `allele.locus` to `add_annotation`. For `delete` and `add_bypass`, `allele.span` holds the requested endpoints.
+- `replace(span, sequence)`, `delete(span)`, `add_variant(span, sequence)` and `add_bypass(span)` accept a single `Position` or an inclusive `(start, end)` tuple. Each endpoint can be a `Position` or `SuperPosition`. The span includes later edits between saved endpoints. Every affected route must enter and leave through the selected boundaries.
+- `insert(sequence, *, before=None, after=None)` requires at least one side. Every named position needs an adjacent match. A shared insertion, replacement or deletion can connect previously separate routes. Use separate calls to preserve pairings or insert at successive sites.
+- Edits use the current neighbors and resolve imported junctions as needed. Check `pos.is_adjacent_to_junction` or resolve connections explicitly with `pos.resolve_junctions()` or `graph.resolve_junctions(after=..., before=...)`. Both methods return the number resolved and record an operation only when the count is positive.
+- Use `add_variant`, `add_insertion`, `add_bypass` and `add_subgraph` to add alternatives without changing the current path. They take the same arguments as `replace`, `insert`, `delete` and `splice`, respectively. The public `stack` parameter has been removed.
+- `span_between(after, before)` converts exclusive flanks into an inclusive span.
+- Outside a transaction each edit records one operation. Use `graph.transaction(message)` for a custom commit message.
+- Renamed chunks and relabeled subgraphs permanently mark clipped annotation names with a `..` prefix, suffix or both. Inherited annotations keep their names and IDs.
+- Donor spans resolve on the donor graph. Omitting the span uses the whole graph. Both `splice` and `add_subgraph` reuse donor nodes unless a position overlaps the retained destination. Only `subgraph` accepts `relabel_nodes`. Set it to `True` to copy nodes and annotations at extraction.
+- `SequenceGraph.splice(donor, span=None, *, before=None, after=None)` inserts all routes of another graph or replaces the routes strictly between forward flanks. With only `after=`, all selected positions must have the same set of immediate successors in the graph. With only `before=`, they must have the same set of immediate predecessors. With both sides given, every left position must reach every right position.
+- A splice on the current path automatically follows the insert's current path. If the insert has no designated path, use `add_subgraph` to keep the original routes and current path.
 - `Sample.copy(new_name, message=)` copies a sample into a new one so it can be edited in place. It is recorded as one operation.
 - `Sample` is a live view. `sequence_graphs` is a property and the sample supports `len()`, indexing and iteration (`SampleIterator`).
-- `Repository.sample(name, collection=)` returns a sample handle even before any graphs exist. `get_sample` still requires existing graphs.
+- `Repository.new_sample(name, collection=)` returns a live view only when the sample has no graphs in that collection. It writes nothing and reserves no name. `get_sample` requires existing graphs and names other matching collections on lookup failure.
+- `sample["chr1"]` gets a sequence graph by name, and `"chr1" in sample` tests for one. Before, `in` with a name was always false.
 
 ### Positions and loci
 
+- `SequenceGraph.start` and `SequenceGraph.end` are properties giving the first and last base of every route, as a `Position` or a `SuperPosition`. `SequenceGraph.source` and `SequenceGraph.sink` are the zero-width positions outside them, marked by `Position.is_source` and `Position.is_sink`.
+- `in` tests whether a `Position` or `SuperPosition` covers a position, as in `graph[0] in graph.start`.
 - `Position` has `node`, `offset`, `strand` and `graph`, plus `on(graph)`, `+`, `-`, `|`, equality and hashing.
+- `Position.node` and `Position.offset` follow node splits and raise `ValueError` when the graph no longer reaches the base. Positions returned by walking or projecting a `SuperPosition` retain their graph.
 - `SuperPosition` is built with `SuperPosition(*positions)` or `a | b`. It has `positions`, `graph`, `on()`, `+`, `-`, `|` and `len()`.
 - `SequenceGraph.locus(start, end)` and `SequenceGraph.region("chr1:100-200")` return a `Locus`.
 - `Locus` has `sequence`, `strand`, `start`, `end`, `slice`, `reverse_complement`, `len()`, indexing and equality. `Locus.sequence` is new; `strand` stays a property.
-- `Sequence(sequence, name=)` is a new public class with `str`, `len`, hash, comparison, `in` and slicing. It accepts the same inputs as `import_sequence`.
+- `Locus.nodes` lists the whole `Node` objects a locus runs through, in reading order.
+- `Sequence(name, sequence)` is a new public class with `str`, `len`, hash, comparison, `in` and slicing. Pass `None` for an unnamed sequence.
 
 ### Imports and annotations
 
+- `import_sequence()` accepts a keyword-only `sequence_type`. Use `"AA"` for protein sequences. New sequences still default to DNA.
 - `Repository.import_sequence` and `import_reference_sequence` add an in-memory string, Biopython `Seq` or `SeqRecord` as a sequence graph. A `SeqRecord` supplies its own name.
-- `exist_ok=True` on `import_sequence`, `copy` and `checkout` returns the existing result instead of raising when it already matches.
+- `exist_ok=True` on `import_sequence`, `import_reference_sequence` and `checkout` reuses a matching result. `Sample.copy` requires a new sample name.
 - `Repository.import_annotations` persists annotation files.
 - `Repository.add_file` and `Repository.get_assets` manage tracked assets. `Asset` gains `id`, `name`, `path`, `save_as()`, equality and hashing.
 - `SequenceGraph.add_annotation` persists an annotation from Python.
-- `node[i]` returns the `Position` of one base of a `Node`, and `node[i:j]` the `Locus` of those bases.
+- `SequenceGraph.get_annotation(name, *, kind=None, track=None)` returns the one matching annotation, and raises a `ValueError` listing the candidates otherwise. `SequenceGraph.get_annotations(name=None, *, kind=None, track=None)` returns all matches.
+- `Annotation.kind` is the feature type, such as `"CDS"`, or `None`. It is read from GenBank features and GFF files.
+- Features of a GFF file that share a name but differ in type, such as a gene and its CDS, are now separate annotations. They used to be merged into one that covered both.
+- `node[i]` returns the `Position` of one base of a `Node`, and `node[i:j]` the `Locus` of those bases. `node.start` and `node.end` are its first and last positions.
 - `SequenceGraph.mandatory_nodes(start=, end=)` lists the nodes that every path between two positions goes through.
+- `SequenceGraph` gains `predecessors`, `successors`, `neighbors`, `in_degree`, `out_degree` and `has_path`. These follow current routes through junctions without changing the graph. As in NetworkX directed graphs, `neighbors` returns successors.
+- Splicing a fully replaced subgraph back between its original flanks no longer reopens the retired route through the old bases.
 - `Repository.add_reference_alias` declares equivalent sequence names (RefSeq, GenBank, Ensembl, UCSC and so on) so VCF and annotation files in another naming scheme still match.
 - `SequenceGraph.all_sequences()` lists every path sequence as `Sequence` objects.
 - `SequenceGraph.export_fasta(filename, all_sequences=True)` writes every path.
@@ -104,7 +132,9 @@ Changes since the latest release, `v0.3.1`.
 
 ### Other additions
 
-- `SequenceGraph.plot(interactive=False)` returns a displayable PNG in memory without writing a file; `Sample.plot(interactive=False)` renders its first graph. Static plots default to a 400x24-cell canvas instead of the interactive widget's 60x12, and cropping then trims the unused margin.
+- The `codon` extra enables `reverse_translate()` and `reverse_translate_with_paths()` for protein graphs. After the reference, Gen optimizes supplied routes in order, checks fixed combinations and fills gaps in residue and deletion coverage. Partial loci are projected from complete routes. Only whole-sequence restriction enzyme site constraints get an additional graph-wide check.
+- DNA Chisel randomizes starting codons and enforces translation. Both reverse translation methods accept `seed=42` to reproduce a run. Leave `seed` unset for a fresh attempt.
+- `SequenceGraph.plot(renderer="image")` returns a displayable PNG in memory, which `save_png(path)` writes to a file; `Sample.plot(renderer="image")` renders its first graph. Static plots default to a 400x24-cell canvas instead of the interactive widget's 60x12, and cropping then trims the unused margin.
 - `plot()` widgets gain `save_png(path, cols=, rows=, scale=)`, which writes the current view to a PNG without the `jupyter` extra.
 - `SequenceGraph.plot()` and `Sample.plot()` accept `scale=` (1 to 8, default 2) to draw PNGs on that many image pixels per logical pixel. The interactive widget shows a scaled PNG at its logical size, so a scale of 2 is sharp on high-density screens, and `save_png` takes a `scale=` override. PNGs declare 96 dpi times the scale in their header. `gen view --png` has a matching `--png-scale` (default 2).
 - With `align_path=True`, widgets draw a position scale for the aligned path: on the last rows of the view in interactive and text widgets, and two rows under the lowest node in PNGs. One 1-2-5 label step is chosen for the whole view, so the scale follows the node spacing in the truncated and minimal views too.
@@ -123,5 +153,5 @@ Changes since the latest release, `v0.3.1`.
 - `make stubs` and `make stubs-check` are new Makefile targets.
 - pyo3 is upgraded to 0.27.
 - `API.md` documents the surface, and the README is rewritten.
-- New example notebooks: `editing_primitives` and `editing_targets_and_junctions`. All other example notebooks are updated for the API changes.
+- The [editing primitives](examples/editing_primitives.ipynb), [forks and junctions](examples/editing_targets_and_junctions.ipynb) and [junction selection](examples/junction_selection.ipynb) notebooks show inclusive tuple targets, shared insertions and independent edits.
 - The agent skill is replaced by a `gen-sequences` router with per-task references.
