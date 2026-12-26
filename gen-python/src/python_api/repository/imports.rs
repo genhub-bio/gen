@@ -696,6 +696,10 @@ impl PyRepository {
     /// through the graph picks one part per column, so the graph holds every combination without
     /// listing them. Read the designs with `SequenceGraph.all_sequences`.
     ///
+    /// To attach the library to a target, import it in a separate sample so the donor
+    /// stays out of target exports. Use `SequenceGraph.add_subgraph` to keep the target's
+    /// original routes or `SequenceGraph.splice` to replace the interval between flanks.
+    ///
     /// Parameters
     /// ----------
     /// library_name : str
@@ -790,6 +794,8 @@ impl PyRepository {
     /// Build a combinatorial library from a parts FASTA file and a layout CSV file.
     ///
     /// The same as `import_library`, with the parts and columns read from files.
+    /// Pass the returned graph to `SequenceGraph.add_subgraph` or `SequenceGraph.splice`
+    /// in the same repository.
     ///
     /// Parameters
     /// ----------

@@ -25,12 +25,19 @@ class PublicNamespaceTests(RepositoryTestCase):
                 self.assertNotIn(name, gen.__all__)
                 self.assertNotIn(name, dir(gen))
 
+    def test_library_construction_is_only_on_the_repository(self):
+        for method in ("add_library", "add_library_files"):
+            with self.subTest(method=method):
+                self.assertFalse(hasattr(gen.SequenceGraph, method))
+
     def test_removed_and_hidden_repository_methods_are_not_listed(self):
         public = {name for name in dir(self.repository) if not name.startswith("_")}
         for name in (
             "plot",
             "make_stitch",
             "update_with_sequence",
+            "update_with_library",
+            "update_with_library_files",
             "get_sequence_graphs_by_collection",
             "get_sequence_graph_by_id",
             "get_node_sequence",
@@ -213,7 +220,7 @@ class SequenceTests(RepositoryTestCase):
             ["AAAACC", "AAAAGG"],
         )
 
-    def test_library_updates_merge_ends(self):
+    def test_add_subgraph_preserves_library_end_sharing(self):
         parts = self.root / "parts.fa"
         layout = self.root / "layout.csv"
         parts.write_text(">a\nATT\n>b\nCTT\n>c\nAAC\n>d\nAAG\n")
@@ -222,28 +229,108 @@ class SequenceTests(RepositoryTestCase):
             [gen.Sequence("a", "ATT"), gen.Sequence("b", "CTT")],
             [gen.Sequence("c", "AAC"), gen.Sequence("d", "AAG")],
         ]
-        plain = self.repository.update_with_library("s", "plain", "seq:2-6", columns)
-        merged = self.repository.update_with_library(
-            "s", "merged", "seq:2-6", columns, merge_ends=True
-        )
-        files = self.repository.update_with_library_files(
-            "s", "files", "seq:2-6", str(layout), str(parts), merge_ends=True
-        )
-        [locus] = self.graph.search("GTAC", sequence_kind="exact")
-        self.graph.add_annotation(locus, "site", track="sites")
-        annotated = self.repository.update_with_library(
-            "s", "annotated", "site", columns, merge_ends=True
-        )
-        expected = list(map(str, plain[0].all_sequences()))
-        plain_loci = {a.name: a.locus for a in plain[0].annotations}
+        plain = self.graph.sample.copy("plain")[0]
+        merged = self.graph.sample.copy("merged")[0]
+        files = self.graph.sample.copy("files")[0]
+        donors = [
+            self.repository.import_library("plain", columns, sample="inserts"),
+            self.repository.import_library(
+                "merged", columns, sample="inserts", merge_ends=True
+            ),
+            self.repository.import_library_files(
+                "files", str(parts), str(layout), sample="inserts", merge_ends=True
+            ),
+        ]
+        for graph, donor in zip((plain, merged, files), donors, strict=True):
+            graph.add_subgraph(donor, after=graph[1], before=graph[6])
+            self.assertEqual(graph[:].sequence, "ACGTACGT")
+            self.assertEqual(len(graph.sample), 1)
+        expected = ["ACGTACGT"] + [
+            f"AC{left}{right}GT" for left in ("ATT", "CTT") for right in ("AAC", "AAG")
+        ]
+        self.assertCountEqual(map(str, plain.all_sequences()), expected)
+        plain_loci = {a.name: a.locus for a in plain.annotations}
         self.assertNotEqual(plain_loci["b"][1].node, plain_loci["a"][1].node)
-        for sample in (merged, files, annotated):
-            graph = sample[0]
+        for graph in (merged, files):
             self.assertCountEqual(map(str, graph.all_sequences()), expected)
             loci = {a.name: a.locus for a in graph.annotations}
             self.assertEqual(loci["b"][1].node, loci["a"][1].node)
             self.assertEqual(loci["c"][0].node, loci["d"][0].node)
             self.assertEqual(str(loci["b"].sequence), "CTT")
+
+    def test_library_designs_share_only_the_span_boundaries(self):
+        graph = self.graph
+        first = self.repository.import_library(
+            "first_design",
+            [
+                [gen.Sequence("left", "AA")],
+                [gen.Sequence("middle", "TT")],
+                [gen.Sequence("right", "CC")],
+            ],
+            sample="inserts",
+        )
+        parts = self.root / "parts.fa"
+        layout = self.root / "layout.csv"
+        parts.write_text(">first\nGG\n>middle\nTT\n>last\nAA\n")
+        layout.write_text("first,middle,last\n")
+        second = self.repository.import_library_files(
+            "second_design", str(parts), str(layout), sample="inserts"
+        )
+        for donor in (first, second):
+            graph.add_subgraph(donor, after=graph[1], before=graph[6])
+        assets = {asset.name for asset in self.repository.get_assets()}
+        self.assertTrue({parts.name, layout.name} <= assets)
+
+        self.assertEqual(str(graph[:]), "ACGTACGT")
+        self.assertCountEqual(
+            map(str, graph.all_sequences()), ["ACGTACGT", "ACAATTCCGT", "ACGGTTAAGT"]
+        )
+        left, right = graph[1].node, graph[6].node
+        branches = graph.successors(left)
+        self.assertEqual(len(branches), 3)
+        seen = set()
+        for node in branches:
+            previous = left
+            while node != right:
+                self.assertNotIn(node, seen)
+                seen.add(node)
+                self.assertEqual(graph.predecessors(node), [previous])
+                previous = node
+                [node] = graph.successors(node)
+        self.assertEqual(len(seen), 7)
+        self.assertEqual(len(graph.predecessors(right)), 3)
+        self.assertEqual(len([a for a in graph.annotations if a.name == "middle"]), 2)
+
+    def test_imported_library_can_target_an_alternative(self):
+        graph = self.graph
+        library = self.repository.import_library(
+            "insert", [[gen.Sequence("part", "CT")]], sample="inserts"
+        )
+        arm = graph.add_variant((graph[2], graph[5]), "AAAA").locus
+        graph.add_subgraph(library, after=arm[0], before=arm[3])
+        self.assertCountEqual(
+            map(str, graph.all_sequences()), ["ACGTACGT", "ACAAAAGT", "ACACTAGT"]
+        )
+
+    def test_splice_library_replaces_or_inserts_without_a_bypass(self):
+        library = self.repository.import_library(
+            "insert",
+            [[gen.Sequence("first", "AA"), gen.Sequence("second", "TT")]],
+            sample="inserts",
+        )
+        for mode, suffix in (("replace", "GT"), ("insert", "GTACGT")):
+            with self.subTest(mode=mode):
+                graph = self.graph.sample.copy(mode)[0]
+                if mode == "replace":
+                    graph.splice(library, after=graph[1], before=graph[6])
+                else:
+                    graph.splice(library, before=graph[2])
+                self.assertCountEqual(
+                    map(str, graph.all_sequences()), ["ACAA" + suffix, "ACTT" + suffix]
+                )
+                self.assertEqual(graph[:].sequence, "AC" + library[:].sequence + suffix)
+                self.assertEqual(len(graph.sample), 1)
+        self.assertEqual(self.graph[:].sequence, "ACGTACGT")
 
     def test_library_files_merge_ends(self):
         parts = self.root / "parts.fa"

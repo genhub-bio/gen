@@ -1347,6 +1347,10 @@ class Repository:
         through the graph picks one part per column, so the graph holds every combination without
         listing them. Read the designs with `SequenceGraph.all_sequences`.
 
+        To attach the library to a target, import it in a separate sample so the donor
+        stays out of target exports. Use `SequenceGraph.add_subgraph` to keep the target's
+        original routes or `SequenceGraph.splice` to replace the interval between flanks.
+
         Parameters
         ----------
         library_name : str
@@ -1393,6 +1397,8 @@ class Repository:
         Build a combinatorial library from a parts FASTA file and a layout CSV file.
 
         The same as `import_library`, with the parts and columns read from files.
+        Pass the returned graph to `SequenceGraph.add_subgraph` or `SequenceGraph.splice`
+        in the same repository.
 
         Parameters
         ----------
@@ -1910,80 +1916,6 @@ class Repository:
         -------
         Sample
             The updated sample.
-        """
-    def update_with_library(
-        self,
-        sample: typing.Optional[builtins.str],
-        new_sample_name: builtins.str,
-        path_name: builtins.str,
-        parts_list: typing.Sequence[typing.Sequence[Sequence]],
-        collection: typing.Optional[builtins.str] = None,
-        *,
-        merge_ends: builtins.bool = False,
-    ) -> Sample:
-        r"""
-        Replace a region of a sample with a combinatorial library, as a new sample.
-
-        Parameters
-        ----------
-        sample : str or None
-            The sample to start from, or ``None`` for the default sample.
-        new_sample_name : str
-            Name of the sample to create for the result.
-        path_name : str
-            The region to replace, such as ``"plasmid:120-480"``.
-        parts_list : list of list of Sequence
-            The library's columns in order, each a list of named `Sequence` alternatives, as in
-            `import_library`.
-        collection : str, optional
-            Collection of the samples. Defaults to the repository's default collection.
-        merge_ends : bool, optional
-            Share common ends at internal column boundaries. Defaults to False.
-
-        Returns
-        -------
-        Sample
-            The new sample.
-        """
-    def update_with_library_files(
-        self,
-        sample: builtins.str,
-        new_sample: builtins.str,
-        path_name: builtins.str,
-        library: builtins.str,
-        parts: builtins.str,
-        collection: typing.Optional[builtins.str] = None,
-        *,
-        merge_ends: builtins.bool = False,
-    ) -> Sample:
-        r"""
-        Replace a region of a sample with a combinatorial library read from files, as a new sample.
-
-        The same as `update_with_library`, with the parts and columns read from files as in
-        `import_library_files`.
-
-        Parameters
-        ----------
-        sample : str
-            The sample to start from.
-        new_sample : str
-            Name of the sample to create for the result.
-        path_name : str
-            The region to replace, such as ``"plasmid:120-480"``.
-        library : str
-            Path of a CSV file without a header, one column per slot listing part names in rows.
-            Relative paths are resolved against the current working directory.
-        parts : str
-            Path of a FASTA file of named parts.
-        collection : str, optional
-            Collection of the samples. Defaults to the repository's default collection.
-        merge_ends : bool, optional
-            Share common ends at internal column boundaries. Defaults to False.
-
-        Returns
-        -------
-        Sample
-            The new sample.
         """
 
 @typing.final
