@@ -416,6 +416,13 @@ class StitchTests(RepositoryTestCase):
         self.assertEqual(self.sequences(stitched), ["CCCCGTAC"])
         self.assertEqual(len(self.repository.get_sequence_graphs()), before + 1)
 
+    def test_restitch_locus_starting_at_out_of_order_junction_block(self):
+        product = self.repository.stitch(
+            [self.left.locus(8, 12), self.left.locus(1, 5)], "joined", "product"
+        )
+        copied = self.repository.stitch([product.locus(0, 8)], "copy", "copied")
+        self.assertEqual(self.sequences(copied), ["GGGGAAAC"])
+
     def test_a_graph_and_a_locus_can_be_mixed(self):
         stitched = self.repository.stitch(
             [self.left.region("left:0-4"), self.right], "joined", "mixed"
@@ -444,6 +451,54 @@ class StitchTests(RepositoryTestCase):
         path = self.root / "stitched.fa"
         stitched.export_fasta(str(path))
         self.assertIn("CCTTGGGGAC", path.read_text())
+
+    def test_stitch_copies_annotations_clipped_to_each_part(self):
+        self.left.add_annotation(self.left.locus(2, 6), "partial")
+        self.left.add_annotation(self.left.locus(9, 12), "outside")
+        self.right.add_annotation(
+            self.right.locus(1, 4).reverse_complement(), "reverse"
+        )
+        joined = self.repository.stitch(
+            [self.left.region("left:4-8"), self.right], "joined", "mixed"
+        )
+        self.assertEqual(
+            sorted((a.name, a.locus.sequence) for a in joined.annotations),
+            [("partial", "CC"), ("reverse", "ACG")],
+        )
+
+    def test_stitch_copies_inherited_annotations_of_derived_parts(self):
+        self.left.add_annotation(self.left.locus(0, 3), "inherited", "shared")
+        first, second = self.left.chunks([8], new_sample=["first", "second"])
+        second.add_annotation(second.locus(5, 8), "own", "tags")
+        joined = self.repository.stitch([first, second], "joined", "both")
+        self.assertEqual(
+            sorted((a.name, a.track, a.locus.sequence) for a in joined.annotations),
+            [("inherited", "shared", "AAA"), ("own", "tags", "TTT")],
+        )
+
+    def test_stitch_keeps_a_feature_split_across_parts_as_separate_pieces(self):
+        self.left.add_annotation(self.left.locus(6, 10), "across")
+        joined = self.repository.stitch(
+            [self.left.region("left:4-8"), self.left.region("left:8-12")],
+            "joined",
+            "halves",
+        )
+        self.assertEqual(
+            sorted((a.name, a.locus.sequence) for a in joined.annotations),
+            [("across", "CC"), ("across", "GG")],
+        )
+
+    def test_stitched_locus_keeps_annotations_on_its_variants(self):
+        variant = self.left.sample.copy("variant")[0]
+        variant.replace("left:6-8", "TT")
+        variant.add_annotation(variant.locus(5, 9), "edited")
+        stitched = self.repository.stitch(
+            [variant.region("left:4-12")], "joined", "variants"
+        )
+        self.assertEqual(
+            [(a.name, a.locus.sequence) for a in stitched.annotations],
+            [("edited", "CTTG")],
+        )
 
     def test_stitching_rejects_bad_parts(self):
         with self.assertRaises(ValueError):

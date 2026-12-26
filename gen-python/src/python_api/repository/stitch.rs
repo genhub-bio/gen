@@ -5,10 +5,11 @@ use r#gen::graphs::{
     BlockGroupChunk, NodePoint, load_block_group_chunk,
     operators::{GraphOperationError, make_stitch_from_block_groups},
 };
-use gen_core::{HashId, NodeIntervalBlock, Strand, is_terminal};
-use gen_graph::{GenGraph, GraphNode};
+use gen_core::{HashId, Strand, is_terminal};
+use gen_graph::{GenGraph, GraphNode, all_intermediate_edges};
 use gen_models::{
-    block_group::{BlockGroup, NewBlockGroup, SubgraphBoundary},
+    annotations::Annotation,
+    block_group::{BlockGroup, NewBlockGroup},
     block_group_edge::{BlockGroupEdge, BlockGroupEdgeData},
     db::DbContext,
     edge::Edge,
@@ -16,6 +17,8 @@ use gen_models::{
 };
 use petgraph::algo::{is_cyclic_directed, kosaraju_scc};
 use pyo3::{exceptions::PyRuntimeError, prelude::*};
+
+use crate::python_api::annotation_transfer::{AnnotationTarget, project_annotations};
 
 /// One piece of a stitch: a whole block group, or the span of a locus within one.
 ///
@@ -126,6 +129,7 @@ fn create_stitched_from_sources(
     .map_err(stitch_error)?;
 
     let mut chunks = Vec::with_capacity(sources.len());
+    let mut materials = Vec::with_capacity(sources.len());
     for source in sources {
         match source {
             StitchSource::BlockGroup(block_group_id) => {
@@ -142,22 +146,50 @@ fn create_stitched_from_sources(
                         .collect::<Vec<_>>();
                 BlockGroupEdge::bulk_create(conn, &block_group_edges);
                 chunks.push(load_block_group_chunk(conn, *block_group_id));
+                let graph = BlockGroup::get_graph(conn, context.workspace(), block_group_id, None)
+                    .map_err(stitch_error)?;
+                materials.push((*block_group_id, graph.nodes().collect()));
             }
             StitchSource::Locus {
                 block_group_id,
                 ranges,
-            } => chunks.push(add_locus_chunk(
-                context,
-                block_group_id,
-                ranges,
-                &child_block_group.id,
-            )?),
+            } => {
+                let (chunk, blocks) =
+                    add_locus_chunk(context, block_group_id, ranges, &child_block_group.id)?;
+                chunks.push(chunk);
+                materials.push((*block_group_id, blocks));
+            }
         }
     }
 
     make_stitch_from_block_groups(context, &chunks, child_block_group.id, new_region_name)
         .map_err(stitch_error)?;
     validate_stitched_block_group_is_acyclic(context, &child_block_group.id)?;
+
+    // A stitched sample has no lineage from which to inherit its parts' features.
+    for (index, (block_group_id, blocks)) in materials.iter().enumerate() {
+        let block_group =
+            BlockGroup::get_by_id(conn, block_group_id, None).map_err(stitch_error)?;
+        let features = Annotation::query_with_lineage(
+            conn,
+            collection_name,
+            &block_group.sample_name,
+            &block_group.name,
+        )
+        .map_err(stitch_error)?;
+        project_annotations(
+            conn,
+            &AnnotationTarget {
+                block_group_id: &child_block_group.id,
+                sample_name: new_sample_name,
+                origin: &format!("{block_group_id}#{index}"),
+                node_ids: None,
+            },
+            blocks,
+            features,
+            false,
+        )?;
+    }
     Ok(child_block_group)
 }
 
@@ -258,13 +290,14 @@ fn contract_zero_width_blocks(graph: &mut GenGraph) {
 }
 
 /// Copies the subgraph spanned by a locus into `target_block_group_id` and returns the chunk that
-/// stitches it, whose path is the route the locus itself spells.
+/// stitches it, whose path is the route the locus itself spells, along with the source blocks the
+/// subgraph retains, trimmed to the locus bounds.
 fn add_locus_chunk(
     context: &DbContext,
     block_group_id: &HashId,
     ranges: &[(HashId, Range<i64>)],
     target_block_group_id: &HashId,
-) -> PyResult<BlockGroupChunk> {
+) -> PyResult<(BlockGroupChunk, Vec<GraphNode>)> {
     let conn = context.graph().conn();
     let (Some((first_node_id, first_range)), Some((last_node_id, last_range))) =
         (ranges.first(), ranges.last())
@@ -275,45 +308,59 @@ fn add_locus_chunk(
     };
     let graph = BlockGroup::get_graph(conn, context.workspace(), block_group_id, None)
         .map_err(stitch_error)?;
-    let holds = |node_id: &HashId, coordinate: i64| {
-        graph.nodes().any(|node| {
+    // At a split, both blocks touch the cut. Look up the bases inside the locus.
+    let holding = |node_id: &HashId, coordinate: i64| {
+        graph.nodes().find(|node| {
             node.node_id == *node_id
                 && node.sequence_start <= coordinate
-                && node.sequence_end >= coordinate
+                && coordinate < node.sequence_end
         })
     };
-    if !holds(first_node_id, first_range.start) || !holds(last_node_id, last_range.end) {
+    let (Some(first_block), Some(last_block)) = (
+        holding(first_node_id, first_range.start),
+        holding(last_node_id, last_range.end - 1),
+    ) else {
         return Err(stitch_error(GraphOperationError::InvalidStitchInput(
             "a locus to stitch is not part of its sequence graph".to_string(),
         )));
-    }
-
-    let boundary_block = |node_id: &HashId, range: &Range<i64>| NodeIntervalBlock {
-        node_id: *node_id,
-        start: 0,
-        end: 0,
-        sequence_start: range.start,
-        sequence_end: range.end,
-        strand: Strand::Forward,
     };
-    let start_block = boundary_block(first_node_id, first_range);
-    let end_block = boundary_block(last_node_id, last_range);
-    BlockGroup::derive_subgraph(
-        conn,
-        context.workspace(),
-        block_group_id,
-        SubgraphBoundary {
-            block: &start_block,
-            sequence_coordinate: first_range.start,
-        },
-        SubgraphBoundary {
-            block: &end_block,
-            sequence_coordinate: last_range.end,
-        },
-        target_block_group_id,
-        false,
-    )
-    .map_err(stitch_error)?;
+    // Copy edges and retain annotation spans from the same routes. The graph also
+    // contains implicit edges, so only copy memberships present in the source.
+    let mut retained = HashSet::from([first_block, last_block]);
+    let mut edge_ids = Vec::new();
+    for (source, target, weights) in all_intermediate_edges(&graph, first_block, last_block) {
+        retained.insert(source);
+        retained.insert(target);
+        edge_ids.extend(weights.iter().map(|edge| edge.edge_id));
+    }
+    let edges =
+        BlockGroupEdge::specific_edges_for_block_group(conn, block_group_id, &edge_ids, None)
+            .into_iter()
+            .map(|edge| BlockGroupEdgeData {
+                block_group_id: *target_block_group_id,
+                edge_id: edge.edge.id,
+                chromosome_index: edge.chromosome_index,
+                phased: edge.phased,
+            })
+            .collect::<Vec<_>>();
+    BlockGroupEdge::bulk_create(conn, &edges);
+
+    let retained = retained
+        .into_iter()
+        .map(|block| GraphNode {
+            sequence_start: if block == first_block {
+                block.sequence_start.max(first_range.start)
+            } else {
+                block.sequence_start
+            },
+            sequence_end: if block == last_block {
+                block.sequence_end.min(last_range.end)
+            } else {
+                block.sequence_end
+            },
+            ..block
+        })
+        .collect::<Vec<_>>();
 
     let mut path_edges = Vec::with_capacity(ranges.len().saturating_sub(1));
     for pair in ranges.windows(2) {
@@ -340,13 +387,14 @@ fn add_locus_chunk(
         coordinate: last_range.end,
         strand: Strand::Forward,
     };
-    Ok(BlockGroupChunk {
+    let chunk = BlockGroupChunk {
         entry_node_points: vec![start_point.clone()],
         exit_node_points: vec![end_point.clone()],
         path_edges,
         path_start_point: Some(start_point),
         path_end_point: Some(end_point),
-    })
+    };
+    Ok((chunk, retained))
 }
 
 #[cfg(test)]

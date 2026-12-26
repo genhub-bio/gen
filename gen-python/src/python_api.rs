@@ -4,6 +4,7 @@ use pyo3::{Bound, prelude::*, types::PyModule};
 use pyo3_stub_gen::derive::gen_stub_pyfunction;
 
 pub mod annotation;
+pub(crate) mod annotation_transfer;
 pub mod block_group;
 pub mod editing;
 pub mod graph_node;
