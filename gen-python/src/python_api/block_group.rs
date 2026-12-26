@@ -22,7 +22,7 @@ use r#gen::{
 };
 use gen_annotations::projection::annotation_segments;
 use gen_core::{PATH_END_NODE_ID, PATH_START_NODE_ID, Strand, is_end_node, is_start_node};
-use gen_graph::{GraphNode, GraphNodeSlice};
+use gen_graph::{GenGraph, GraphNode, GraphNodeSlice};
 use gen_models::{
     accession::{Accession, AccessionSpan, NewAccession},
     annotations::{Annotation, AnnotationGroupSample},
@@ -32,7 +32,10 @@ use gen_models::{
     operations::{OperationInfo, OperationSummary},
     region::Region,
 };
-use petgraph::algo::dominators::simple_fast;
+use petgraph::{
+    Direction::{self, Incoming, Outgoing},
+    algo::{dominators::simple_fast, has_path_connecting},
+};
 use pyo3::{
     exceptions::{PyRuntimeError, PyTypeError, PyValueError},
     prelude::*,
@@ -167,6 +170,48 @@ pub struct PySequenceGraph {
 }
 
 impl PySequenceGraph {
+    fn navigation_graph(&self, nodes: &[GraphNode]) -> PyResult<GenGraph> {
+        let context = self.require_context("graph navigation")?;
+        let graph = junctions::without_junctions(current_graph(context, &self.id)?);
+        // An edit can split a stored node. Matching its ID alone would silently
+        // redirect a query on the old slice to one of the new pieces.
+        for &node in nodes {
+            if !graph.contains_node(node) {
+                return Err(PyValueError::new_err(format!(
+                    "node {node} is not in the current sequence graph"
+                )));
+            }
+        }
+        Ok(graph)
+    }
+
+    fn adjacent_nodes(
+        &self,
+        node: &PyGraphNode,
+        direction: Direction,
+    ) -> PyResult<Vec<PyGraphNode>> {
+        let block = node.block();
+        let graph = self.navigation_graph(&[block])?;
+        let sequence_graph = Rc::new(self.clone());
+        Ok(graph
+            .neighbors_directed(block, direction)
+            .map(|neighbor| {
+                PyGraphNode::new(
+                    neighbor.node_id,
+                    neighbor.sequence_start,
+                    neighbor.sequence_end,
+                )
+                .attached_to(Some(Rc::clone(&sequence_graph)))
+            })
+            .collect())
+    }
+
+    fn degree(&self, node: &PyGraphNode, direction: Direction) -> PyResult<usize> {
+        let block = node.block();
+        let graph = self.navigation_graph(&[block])?;
+        Ok(graph.neighbors_directed(block, direction).count())
+    }
+
     fn coordinate_locus(&self, start: i64, end: i64) -> PyResult<PyGraphLocus> {
         // GFA graphs can have an empty name, which a region string cannot express.
         let region = Region {
@@ -782,7 +827,55 @@ impl PySequenceGraph {
         Ok(())
     }
 
+    /// The distinct nodes immediately upstream of ``node``, including the start if adjacent.
+    ///
+    /// Follows the current routes through zero-width junctions without changing the graph.
+    /// Raises ``ValueError`` if the node is absent or has been split by an edit.
+    fn predecessors(&self, node: &PyGraphNode) -> PyResult<Vec<PyGraphNode>> {
+        self.adjacent_nodes(node, Incoming)
+    }
+
+    /// The distinct nodes immediately downstream of ``node``, including the end if adjacent.
+    ///
+    /// Follows the current routes through zero-width junctions without changing the graph.
+    /// Raises ``ValueError`` if the node is absent or has been split by an edit.
+    ///
+    /// Examples
+    /// --------
+    /// >>> first_nodes = graph.successors(graph.source.node)
+    fn successors(&self, node: &PyGraphNode) -> PyResult<Vec<PyGraphNode>> {
+        self.adjacent_nodes(node, Outgoing)
+    }
+
+    /// Alias for `successors`, following the directed graph convention in NetworkX.
+    fn neighbors(&self, node: &PyGraphNode) -> PyResult<Vec<PyGraphNode>> {
+        self.successors(node)
+    }
+
+    /// Number of distinct predecessors of ``node``, counting parallel connections once.
+    fn in_degree(&self, node: &PyGraphNode) -> PyResult<usize> {
+        self.degree(node, Incoming)
+    }
+
+    /// Number of distinct successors of ``node``, counting parallel connections once.
+    fn out_degree(&self, node: &PyGraphNode) -> PyResult<usize> {
+        self.degree(node, Outgoing)
+    }
+
+    /// Whether a directed path leads from ``source`` to ``target`` in the current graph.
+    ///
+    /// A node reaches itself in zero steps. Raises ``ValueError`` if either node is absent.
+    fn has_path(&self, source: &PyGraphNode, target: &PyGraphNode) -> PyResult<bool> {
+        let source = source.block();
+        let target = target.block();
+        let graph = self.navigation_graph(&[source, target])?;
+        Ok(has_path_connecting(&graph, source, target, None))
+    }
+
     /// The graph as a Python dict, for analysis with your own code.
+    ///
+    /// This export includes junctions and connections before pruning. Use `successors`
+    /// and `predecessors` to navigate the current routes through junctions.
     ///
     /// The dict has two keys:
     ///
@@ -2135,6 +2228,51 @@ mod tests {
     }
 
     #[test]
+    fn test_navigation_prunes_a_superseded_connection_between_live_nodes() {
+        let context = setup_gen_on_disk();
+        let conn = context.graph().conn();
+        let (block_group_id, _) = setup_block_group(conn);
+        let graph = sequence_graph(&context, block_group_id, "chr1");
+        let nodes = graph
+            .mandatory_nodes(None, None)
+            .expect("should read the original linear path");
+        let (first, second, third) = (&nodes[0], &nodes[1], &nodes[2]);
+        // Supersede first -> second on chromosome 0 while keeping second
+        // reachable from the start on a separate route.
+        let edges = [
+            (first.node_id, first.sequence_end, third, 0),
+            (PATH_START_NODE_ID, 0, second, NO_CHROMOSOME_INDEX),
+        ]
+        .map(|(source, coordinate, target, chromosome_index)| {
+            let edge = Edge::create(
+                conn,
+                source,
+                coordinate,
+                Strand::Forward,
+                target.node_id,
+                target.sequence_start,
+                Strand::Forward,
+            )
+            .expect("should create an alternative connection");
+            BlockGroupEdgeData {
+                block_group_id,
+                edge_id: edge.id,
+                chromosome_index,
+                phased: 0,
+            }
+        });
+        BlockGroupEdge::bulk_create(conn, &edges);
+        assert!(
+            !graph
+                .has_path(first, second)
+                .expect("should find both nodes")
+        );
+        let successors = graph.successors(first).expect("should read successors");
+        assert_eq!(successors.len(), 1);
+        assert_eq!(successors[0].block(), third.block());
+    }
+
+    #[test]
     fn test_mandatory_nodes_with_cycles_self_loops_and_parallel_edges() {
         let context = setup_gen_on_disk();
         let conn = context.graph().conn();
@@ -2187,6 +2325,23 @@ mod tests {
         assert_eq!(
             nodes.iter().map(|node| node.node_id).collect::<Vec<_>>(),
             vec![first, second, third]
+        );
+        assert_eq!(
+            graph
+                .out_degree(&nodes[0])
+                .expect("should count distinct targets"),
+            1
+        );
+        assert_eq!(
+            graph
+                .in_degree(&nodes[1])
+                .expect("should include the self-loop"),
+            3
+        );
+        assert!(
+            graph
+                .has_path(&nodes[2], &nodes[1])
+                .expect("should follow the cycle")
         );
     }
 

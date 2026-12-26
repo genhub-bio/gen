@@ -2587,9 +2587,48 @@ class SequenceGraph:
         r"""
         Remove this sequence graph's search index, if it has one.
         """
+    def predecessors(self, node: Node) -> builtins.list[Node]:
+        r"""
+        The distinct nodes immediately upstream of ``node``, including the start if adjacent.
+
+        Follows the current routes through zero-width junctions without changing the graph.
+        Raises ``ValueError`` if the node is absent or has been split by an edit.
+        """
+    def successors(self, node: Node) -> builtins.list[Node]:
+        r"""
+        The distinct nodes immediately downstream of ``node``, including the end if adjacent.
+
+        Follows the current routes through zero-width junctions without changing the graph.
+        Raises ``ValueError`` if the node is absent or has been split by an edit.
+
+        Examples
+        --------
+        >>> first_nodes = graph.successors(graph.source.node)
+        """
+    def neighbors(self, node: Node) -> builtins.list[Node]:
+        r"""
+        Alias for `successors`, following the directed graph convention in NetworkX.
+        """
+    def in_degree(self, node: Node) -> builtins.int:
+        r"""
+        Number of distinct predecessors of ``node``, counting parallel connections once.
+        """
+    def out_degree(self, node: Node) -> builtins.int:
+        r"""
+        Number of distinct successors of ``node``, counting parallel connections once.
+        """
+    def has_path(self, source: Node, target: Node) -> builtins.bool:
+        r"""
+        Whether a directed path leads from ``source`` to ``target`` in the current graph.
+
+        A node reaches itself in zero steps. Raises ``ValueError`` if either node is absent.
+        """
     def to_dict(self) -> typing.Any:
         r"""
         The graph as a Python dict, for analysis with your own code.
+
+        This export includes junctions and connections before pruning. Use `successors`
+        and `predecessors` to navigate the current routes through junctions.
 
         The dict has two keys:
 
