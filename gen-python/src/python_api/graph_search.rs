@@ -1,5 +1,8 @@
 use std::rc::Rc;
 
+use r#gen::views::annotation_track::{
+    LoadedNodeSlices, annotation_span_from_graph_locus, graph_locus_from_annotation_span,
+};
 use gen_core::{HashId, Strand};
 use gen_graph::{GraphNode, GraphNodeSlice};
 use gen_models::{db::DbContext, locus::GraphLocus};
@@ -11,7 +14,10 @@ use pyo3::{
 };
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
-use super::{block_group::PySequenceGraph, locus::GraphLocusExt as _, position::PyPosition};
+use super::{
+    block_group::PySequenceGraph, graph_node::PyGraphNode, graph_read::current_graph,
+    locus::GraphLocusExt as _, position::PyPosition,
+};
 
 /// A stretch of sequence in a sequence graph, read in one direction.
 ///
@@ -121,6 +127,28 @@ impl PyGraphLocus {
                 })
                 .collect(),
         }
+    }
+
+    /// Resolve saved ranges in reading order, including repeated visits. The viewer
+    /// allows partially loaded segments, but a Python locus must retain every base.
+    pub(crate) fn live_slices(
+        &self,
+        loaded: &LoadedNodeSlices,
+        graph: &PySequenceGraph,
+    ) -> PyResult<Vec<GraphNodeSlice>> {
+        if self.ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let span = annotation_span_from_graph_locus(&self.graph_locus(), "");
+        graph_locus_from_annotation_span(&span, loaded)
+            .filter(|locus| locus.len() == self.presentation.len())
+            .map(|locus| locus.slices)
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "graph '{}' of sample '{}' no longer holds all bases of this locus",
+                    graph.name, graph.sample_name
+                ))
+            })
     }
 
     /// The position to navigate to: the midpoint in reading order when centered, else the first.
@@ -325,6 +353,40 @@ impl PyGraphLocus {
             })
             .collect();
         format!("Locus([{}], strand='{}')", segs.join(", "), strand)
+    }
+
+    /// The nodes the locus runs through, in reading order.
+    ///
+    /// These are whole nodes of the graph as it is now, so the first and last can extend past the
+    /// ends of the locus. A node the locus passes through more than once, for example around a
+    /// circular sequence, is listed once per pass. Nodes read on the forward strand even when the
+    /// locus is on the reverse strand.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If the locus has no sequence graph, or the graph no longer holds all of its bases.
+    ///
+    /// Examples
+    /// --------
+    /// >>> locus = graph.locus(4, 12)
+    /// >>> [node.sequence for node in locus.nodes]
+    #[getter]
+    fn nodes(&self) -> PyResult<Vec<PyGraphNode>> {
+        let sequence_graph = self.sequence_graph.as_ref().ok_or_else(|| {
+            PyValueError::new_err("locus has no sequence graph to read its nodes from")
+        })?;
+        let context = sequence_graph.require_context("Locus.nodes")?;
+        let graph = current_graph(context, &sequence_graph.id)?;
+        let slices = self.live_slices(&LoadedNodeSlices::new(&graph), sequence_graph)?;
+        Ok(slices
+            .into_iter()
+            .map(|slice| {
+                let block = slice.block;
+                PyGraphNode::new(block.node_id, block.sequence_start, block.sequence_end)
+                    .attached_to(Some(Rc::clone(sequence_graph)))
+            })
+            .collect())
     }
 
     /// The sequence this locus covers, in reading order.

@@ -98,3 +98,51 @@ class LocusIndexingTests(RepositoryTestCase):
                 self.locus[::step]
         with self.assertRaises(TypeError):
             gen.Locus()
+
+
+class LocusNodesTests(RepositoryTestCase):
+    def setUp(self):
+        super().setUp()
+        self.graph = self.repository.import_sequence("AAAACCCCGGGGTTTT", name="demo")
+
+    def sequences(self, locus):
+        return [node.sequence for node in locus.nodes]
+
+    def test_partly_covered_node_is_returned_whole(self):
+        locus = self.graph.locus(4, 12)
+        [node] = locus.nodes
+        self.assertIsInstance(node, gen.Node)
+        self.assertEqual(node, locus.start().node)
+        self.assertEqual(node.sequence, "AAAACCCCGGGGTTTT")
+        self.assertEqual(node[4:12], locus)
+
+    def test_nodes_follow_reading_order_on_both_strands(self):
+        self.graph.insert("GATTACA", after=self.graph[7])
+        locus = self.graph.locus(6, 17)
+        self.assertEqual(locus.sequence, "CCGATTACAGG")
+        self.assertEqual(self.sequences(locus), ["AAAACCCC", "GATTACA", "GGGGTTTT"])
+        self.assertEqual(locus.reverse_complement().nodes, locus.nodes[::-1])
+        self.assertEqual(self.sequences(self.graph.locus(8, 15)), ["GATTACA"])
+
+    def test_path_loci_and_annotations_list_nodes_of_the_graph(self):
+        # The stacked edit splits the graph's nodes while the current path stays in one piece.
+        self.graph.replace(self.graph[6:10], "TATA", stack=True)
+        graph_nodes = self.graph.to_dict()["nodes"]
+        locus = self.graph[2:8]
+        annotation = gen.Annotation(locus, "feature")
+        for source in (locus, self.graph.region("demo:2-8"), annotation.locus):
+            with self.subTest(source=source):
+                self.assertEqual(self.sequences(source), ["AAAACC", "CCGG"])
+                for node in source.nodes:
+                    self.assertIn(node, graph_nodes)
+
+    def test_saved_locus_lists_current_nodes(self):
+        locus = self.graph.locus(4, 12)
+        self.graph.insert("GATTACA", after=self.graph[7])
+        self.assertEqual(self.sequences(locus), ["AAAACCCC", "GGGGTTTT"])
+
+    def test_deleted_bases_are_rejected(self):
+        locus = self.graph.locus(4, 12)
+        self.graph.delete(self.graph[6:10])
+        with self.assertRaisesRegex(ValueError, "no longer holds all bases"):
+            locus.nodes

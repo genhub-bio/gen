@@ -274,6 +274,26 @@ class Locus:
         It is ``"mixed"`` when the locus crosses an inversion and ``"."`` when it is empty.
         """
     @property
+    def nodes(self) -> builtins.list[Node]:
+        r"""
+        The nodes the locus runs through, in reading order.
+
+        These are whole nodes of the graph as it is now, so the first and last can extend past the
+        ends of the locus. A node the locus passes through more than once, for example around a
+        circular sequence, is listed once per pass. Nodes read on the forward strand even when the
+        locus is on the reverse strand.
+
+        Raises
+        ------
+        ValueError
+            If the locus has no sequence graph, or the graph no longer holds all of its bases.
+
+        Examples
+        --------
+        >>> locus = graph.locus(4, 12)
+        >>> [node.sequence for node in locus.nodes]
+        """
+    @property
     def sequence(self) -> builtins.str:
         r"""
         The sequence this locus covers, in reading order.
@@ -477,12 +497,16 @@ class Position:
     @property
     def node(self) -> Node:
         r"""
-        The `Node` this position is in.
+        The current `Node` containing this base. Edits can split a previously returned node.
+
+        Raises ``ValueError`` if the attached graph no longer reaches this base.
         """
     @property
     def offset(self) -> builtins.int:
         r"""
-        Offset of the base within `node`, from 0.
+        Zero-based offset within the current ``node``, measured on the forward strand.
+
+        Raises ``ValueError`` if the attached graph no longer reaches this base.
         """
     @property
     def strand(self) -> builtins.str:
