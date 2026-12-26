@@ -10,8 +10,24 @@ use gen_models::{
 };
 use pyo3::{PyResult, exceptions::PyRuntimeError};
 
+use crate::python_api::block_group::PySequenceGraph;
+
 fn runtime_error(error: impl core::fmt::Display) -> pyo3::PyErr {
     PyRuntimeError::new_err(error.to_string())
+}
+
+/// The features a graph shows, including those it inherits through sample lineage.
+pub(crate) fn graph_annotations(
+    conn: &GraphConnection,
+    graph: &PySequenceGraph,
+) -> PyResult<Vec<Annotation>> {
+    Annotation::query_with_lineage(
+        conn,
+        &graph.collection_name,
+        &graph.sample_name,
+        &graph.name,
+    )
+    .map_err(runtime_error)
 }
 
 /// Mark only ends lost in the copy, in feature reading order. An internal gap

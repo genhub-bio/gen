@@ -33,8 +33,8 @@ class LocusIndexingTests(RepositoryTestCase):
         for index in range(len(forward)):
             self.assert_same_graph_coordinate(forward[index], reverse[-index - 1])
             self.assertNotEqual(forward[index], reverse[-index - 1])
-        self.assertEqual(reverse[0], reverse.start())
-        self.assertEqual(reverse[-1], reverse.end())
+        self.assertEqual(reverse[0], reverse.start)
+        self.assertEqual(reverse[-1], reverse.end)
 
     def test_integer_indexing_single_forward_slice(self):
         self.assertEqual(len(self.node_runs(self.locus)), 1)
@@ -42,10 +42,20 @@ class LocusIndexingTests(RepositoryTestCase):
             position = self.locus[index]
             self.assertIsInstance(position, gen.Position)
             self.assertEqual(position.offset, 20 + index)
-            self.assertEqual(position.node._id, self.locus.start().node._id)
+            self.assertEqual(position.node._id, self.locus.start.node._id)
             self.assertEqual(position.strand, "+")
-        self.assertEqual(self.locus[0], self.locus.start())
-        self.assertEqual(self.locus[len(self.locus) - 1], self.locus.end())
+        self.assertEqual(self.locus[0], self.locus.start)
+        self.assertEqual(self.locus[len(self.locus) - 1], self.locus.end)
+
+    def test_node_start_and_end_match_indexing(self):
+        self.graph.insert("AC", after=self.graph[4])
+        for node in self.graph.mandatory_nodes():
+            self.assertEqual((node.start, node.end), (node[0], node[-1]))
+            self.assertEqual(self.graph.locus(node.start, node.end), node[:])
+        for sentinel in (self.graph.source.node, self.graph.sink.node):
+            for name in ("start", "end"):
+                with self.assertRaisesRegex(ValueError, "no bases"):
+                    getattr(sentinel, name)
 
     def test_negative_indices_and_boolean_keys(self):
         for index in range(1, len(self.locus) + 1):
@@ -59,7 +69,7 @@ class LocusIndexingTests(RepositoryTestCase):
         self.assertIsInstance(result, gen.Locus)
         self.assertEqual(len(result), 4)
         self.assertEqual(result, self.locus.slice(2, 6))
-        self.assertEqual((result.start().offset, result.end().offset + 1), (22, 26))
+        self.assertEqual((result.start.offset, result.end.offset + 1), (22, 26))
         self.assertEqual(result[0], self.locus[2])
         self.assertEqual(result[-1], self.locus[5])
 
@@ -112,7 +122,7 @@ class LocusNodesTests(RepositoryTestCase):
         locus = self.graph.locus(4, 12)
         [node] = locus.nodes
         self.assertIsInstance(node, gen.Node)
-        self.assertEqual(node, locus.start().node)
+        self.assertEqual(node, locus.start.node)
         self.assertEqual(node.sequence, "AAAACCCCGGGGTTTT")
         self.assertEqual(node[4:12], locus)
 
@@ -126,7 +136,7 @@ class LocusNodesTests(RepositoryTestCase):
 
     def test_path_loci_and_annotations_list_nodes_of_the_graph(self):
         # The stacked edit splits the graph's nodes while the current path stays in one piece.
-        self.graph.replace(self.graph[6:10], "TATA", stack=True)
+        self.graph.add_variant((self.graph[6], self.graph[9]), "TATA")
         graph_nodes = self.graph.to_dict()["nodes"]
         locus = self.graph[2:8]
         annotation = gen.Annotation(locus, "feature")
@@ -143,6 +153,6 @@ class LocusNodesTests(RepositoryTestCase):
 
     def test_deleted_bases_are_rejected(self):
         locus = self.graph.locus(4, 12)
-        self.graph.delete(self.graph[6:10])
+        self.graph.delete((self.graph[6], self.graph[9]))
         with self.assertRaisesRegex(ValueError, "no longer holds all bases"):
             locus.nodes

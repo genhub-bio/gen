@@ -218,7 +218,7 @@ class TextGraphWidget:
         --------
         >>> hits = graph.search("GAATTC")
         >>> widget.go_to(hits[0])
-        >>> widget.go_to(hits[0].start(), center=False)
+        >>> widget.go_to(hits[0].start, center=False)
         >>> widget.go_to(graph.annotations[0])
         """
         from gen import Annotation, Locus, SuperPosition  # noqa: PLC0415

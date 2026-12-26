@@ -22,19 +22,19 @@ class TransactionTests(RepositoryTestCase):
         return str(sequence)
 
     def test_edits_still_commit_immediately_outside_a_transaction(self):
-        self.graph.replace("vector:1-3", "TT", message="replace motif")
+        self.graph.replace((self.graph[1], self.graph[2]), "TT")
 
         self.assertEqual(self.sequence(), "ATTCGG")
         self.assertEqual(
             len(self.repository.get_operations()), self.base_operation_count + 1
         )
-        self.assertEqual(self.repository.get_operations()[0].message, "replace motif")
+        self.assertIn("vector: replace", self.repository.get_operations()[0].message)
 
     def test_repository_transaction_accepts_positional_and_keyword_messages(self):
         with self.repository.transaction("positional message"):
-            self.graph.replace("vector:1-3", "TT")
+            self.graph.replace((self.graph[1], self.graph[2]), "TT")
         with self.repository.transaction(message="keyword message"):
-            self.graph.replace("vector:4-6", "AA")
+            self.graph.replace((self.graph[4], self.graph[5]), "AA")
 
         self.assertEqual(
             [operation.message for operation in self.repository.get_operations()[:2]],
@@ -46,7 +46,7 @@ class TransactionTests(RepositoryTestCase):
 
         with self.assertRaisesRegex(RuntimeError, "dolt_commit requires a message"):
             with self.repository.transaction(""):
-                self.graph.replace("vector:1-3", "TT")
+                self.graph.replace((self.graph[1], self.graph[2]), "TT")
 
         self.assertEqual(self.sequence(), "AACCGG")
         self.assertEqual(len(self.repository.get_operations()), operation_count)
@@ -65,7 +65,7 @@ class TransactionTests(RepositoryTestCase):
 
         with self.assertRaisesRegex(ValueError, "abort transaction"):
             with self.repository.transaction("message on failed transaction"):
-                self.graph.replace("vector:1-3", "TT")
+                self.graph.replace((self.graph[1], self.graph[2]), "TT")
                 raise ValueError("abort transaction")
 
         self.assertEqual(self.sequence(), "AACCGG")
@@ -74,7 +74,7 @@ class TransactionTests(RepositoryTestCase):
 
     def test_explicit_commit_message_precedence_and_explicit_rollback(self):
         with self.repository.transaction("configured message") as transaction:
-            self.graph.replace("vector:1-3", "TT")
+            self.graph.replace((self.graph[1], self.graph[2]), "TT")
             committed = transaction.commit("explicit message")
 
         self.assertEqual(committed.message, "explicit message")
@@ -83,7 +83,7 @@ class TransactionTests(RepositoryTestCase):
         )
 
         with self.repository.transaction("configured default") as transaction:
-            self.graph.replace("vector:4-6", "AA")
+            self.graph.replace((self.graph[4], self.graph[5]), "AA")
             committed = transaction.commit()
 
         self.assertEqual(committed.message, "configured default")
@@ -92,16 +92,16 @@ class TransactionTests(RepositoryTestCase):
         )
 
         with self.repository.transaction() as transaction:
-            self.graph.replace("vector:1-3", "CC", message="recorded operation")
+            self.graph.replace((self.graph[1], self.graph[2]), "CC")
             committed = transaction.commit()
 
-        self.assertEqual(committed.message, "recorded operation")
+        self.assertIn("vector: replace", committed.message)
 
         head = self.repository.current_branch.head
         operation_count = len(self.repository.get_operations())
         sequence_before = self.sequence()
         with self.repository.transaction("ignored after rollback") as transaction:
-            self.graph.replace("vector:1-3", "CC")
+            self.graph.replace((self.graph[1], self.graph[2]), "CC")
             transaction.rollback()
 
         self.assertEqual(self.sequence(), sequence_before)
@@ -114,9 +114,9 @@ class TransactionTests(RepositoryTestCase):
         operation_count = len(self.repository.get_operations())
 
         with self.repository.transaction("outer commit message"):
-            self.graph.replace("vector:1-3", "TT", message="first edit")
+            self.graph.replace((self.graph[1], self.graph[2]), "TT")
             with self.repository.transaction("inner commit message"):
-                self.graph.replace("vector:4-6", "AA", message="second edit")
+                self.graph.replace((self.graph[4], self.graph[5]), "AA")
             self.assertEqual(len(self.repository.get_operations()), operation_count)
 
         self.assertEqual(len(self.repository.get_operations()), operation_count + 1)
@@ -130,7 +130,7 @@ class TransactionTests(RepositoryTestCase):
         sequence_before = self.sequence()
         with self.repository.transaction() as outer_transaction:
             with self.repository.transaction("inner message only"):
-                self.graph.replace("vector:1-3", "CC")
+                self.graph.replace((self.graph[1], self.graph[2]), "CC")
             outer_transaction.rollback()
 
         self.assertEqual(self.sequence(), sequence_before)
@@ -141,7 +141,7 @@ class TransactionTests(RepositoryTestCase):
         head = self.repository.current_branch.head
         operation_count = len(self.repository.get_operations())
         transaction = self.repository.transaction()
-        self.graph.replace("vector:1-3", "TT")
+        self.graph.replace((self.graph[1], self.graph[2]), "TT")
 
         self.assertEqual(self.sequence(), "ATTCGG")
         self.assertEqual(self.repository.current_branch.head, head)
@@ -154,7 +154,7 @@ class TransactionTests(RepositoryTestCase):
 
         head = self.repository.current_branch.head
         transaction = self.repository.transaction()
-        self.graph.replace("vector:4-6", "AA")
+        self.graph.replace((self.graph[4], self.graph[5]), "AA")
 
         self.assertEqual(self.sequence(), "ATTCAA")
         self.assertEqual(self.repository.current_branch.head, head)
@@ -170,7 +170,7 @@ class TransactionTests(RepositoryTestCase):
         head = self.repository.current_branch.head
         operation_count = len(self.repository.get_operations())
         transaction = self.graph.transaction()
-        self.graph.replace("vector:1-3", "TT")
+        self.graph.replace((self.graph[1], self.graph[2]), "TT")
 
         self.assertEqual(self.sequence(), "ATTCGG")
         self.assertEqual(self.repository.current_branch.head, head)
@@ -188,7 +188,7 @@ class TransactionTests(RepositoryTestCase):
         operation_count = len(self.repository.get_operations())
 
         self.repository.execute("BEGIN")
-        self.graph.replace("vector:1-3", "TT")
+        self.graph.replace((self.graph[1], self.graph[2]), "TT")
         self.assertEqual(self.sequence(), "ATTCGG")
         self.assertEqual(self.repository.current_branch.head, head)
         self.repository.execute("ROLLBACK")
@@ -241,11 +241,9 @@ class TransactionTests(RepositoryTestCase):
             "explicit branch reads should show committed assets only",
         )
 
-        self.graph.replace("vector:1-3", "TT", message="commit working set")
+        self.graph.replace((self.graph[1], self.graph[2]), "TT")
         self.assertEqual(len(self.repository.get_operations()), operation_count + 1)
-        self.assertEqual(
-            self.repository.get_operations()[0].message, "commit working set"
-        )
+        self.assertIn("vector: replace", self.repository.get_operations()[0].message)
         self.assertIn(
             "raw-transaction-notes.txt",
             {item.name for item in self.repository.get_assets()},
@@ -258,7 +256,7 @@ class TransactionTests(RepositoryTestCase):
 
         self.repository.execute("BEGIN")
         with self.repository.transaction() as transaction:
-            self.graph.replace("vector:1-3", "TT")
+            self.graph.replace((self.graph[1], self.graph[2]), "TT")
             self.assertIsNone(transaction.commit("inner savepoint"))
 
         self.assertEqual(self.sequence(), "ATTCGG")
@@ -279,8 +277,8 @@ class TransactionTests(RepositoryTestCase):
         )
 
         with self.repository.transaction() as transaction:
-            graph_handle.replace("vector:1-3", "TT")
-            graph_handle.replace("vector:4-6", "AA")
+            graph_handle.replace((graph_handle[1], graph_handle[2]), "TT")
+            graph_handle.replace((graph_handle[4], graph_handle[5]), "AA")
 
             self.assertEqual(self.sequence(graph_handle), "ATTCAA")
             [pending_graph] = self.repository.get_sequence_graphs(
@@ -302,7 +300,7 @@ class TransactionTests(RepositoryTestCase):
             self.assertEqual(self.sequence(graph_handle), "AACCGG")
             self.assertFalse(transaction.undo())
 
-            graph_handle.replace("vector:1-3", "TT")
+            graph_handle.replace((graph_handle[1], graph_handle[2]), "TT")
             committed = transaction.commit("trial accepted")
             self.assertIsNotNone(committed)
             self.assertEqual(committed.message, "trial accepted")
@@ -331,11 +329,11 @@ class TransactionTests(RepositoryTestCase):
         ]
 
         with self.repository.transaction() as transaction:
-            self.graph.replace("vector:1-3", "TT")
+            self.graph.replace((self.graph[1], self.graph[2]), "TT")
             self.assertEqual(self.sequence(), sequence_b)
-            self.graph.replace("vector:4-6", "AA")
+            self.graph.replace((self.graph[4], self.graph[5]), "AA")
             self.assertEqual(self.sequence(), sequence_c)
-            self.graph.replace("vector:1-3", "CC")
+            self.graph.replace((self.graph[1], self.graph[2]), "CC")
             self.assertEqual(self.sequence(), sequence_d)
 
             for expected_sequence in (sequence_c, sequence_b, sequence_a):
@@ -365,24 +363,24 @@ class TransactionTests(RepositoryTestCase):
 
     def test_normal_context_exit_commits_accumulated_operation_messages(self):
         with self.repository.transaction() as transaction:
-            self.graph.replace("vector:1-3", "TT", message="first retained edit")
-            self.graph.replace("vector:4-6", "AA", message="undone edit")
+            self.graph.replace((self.graph[1], self.graph[2]), "TT")
+            self.graph.replace((self.graph[4], self.graph[5]), "AA")
             self.assertTrue(transaction.undo())
-            self.graph.replace("vector:4-6", "CC", message="last retained edit")
+            self.graph.replace((self.graph[4], self.graph[5]), "CC")
 
         self.assertEqual(self.sequence(), "ATTCCC")
         self.assertEqual(
             len(self.repository.get_operations()), self.base_operation_count + 1
         )
-        self.assertEqual(
-            self.repository.get_operations()[0].message,
-            "first retained edit\nlast retained edit",
-        )
+        messages = self.repository.get_operations()[0].message.splitlines()
+        self.assertEqual(len(messages), 2)
+        for message in messages:
+            self.assertIn("vector: replace", message)
 
     def test_exception_context_exit_rolls_back_uncommitted_edits(self):
         with self.assertRaisesRegex(ValueError, "stop trial"):
             with self.repository.transaction():
-                self.graph.replace("vector:1-3", "TT")
+                self.graph.replace((self.graph[1], self.graph[2]), "TT")
                 raise ValueError("stop trial")
 
         self.assertEqual(self.sequence(), "AACCGG")
@@ -399,7 +397,7 @@ class TransactionTests(RepositoryTestCase):
         }
 
         with self.repository.transaction() as transaction:
-            self.graph.replace("vector:1-3", "TT")
+            self.graph.replace((self.graph[1], self.graph[2]), "TT")
             with self.assertRaises(RuntimeError):
                 self.repository.import_fasta(str(fasta), sample="parent")
 
@@ -575,7 +573,7 @@ class TransactionTests(RepositoryTestCase):
             self.repository.add_file(notes)
 
         with self.repository.transaction() as transaction:
-            self.graph.replace("vector:1-3", "TT")
+            self.graph.replace((self.graph[1], self.graph[2]), "TT")
             with self.assertRaisesRegex(RuntimeError, "already in the repository"):
                 self.repository.add_file(notes)
 
@@ -601,7 +599,7 @@ class TransactionTests(RepositoryTestCase):
             self.repository.import_annotations(str(annotation_file), name="genes")
 
         with self.repository.transaction() as transaction:
-            self.graph.replace("vector:1-3", "TT")
+            self.graph.replace((self.graph[1], self.graph[2]), "TT")
             trial_sequence = self.sequence()
             self.assertNotEqual(trial_sequence, base_sequence)
 
@@ -778,7 +776,7 @@ class TransactionTests(RepositoryTestCase):
         head = self.repository.current_branch.head
 
         with self.repository.transaction() as transaction:
-            self.graph.replace("vector:1-3", "TT")
+            self.graph.replace((self.graph[1], self.graph[2]), "TT")
             self.assertEqual(self.sequence(), "ATTCGG")
 
             remote = self.repository.add_remote("origin", "file:///tmp/origin")
@@ -844,9 +842,9 @@ class TransactionTests(RepositoryTestCase):
 
     def test_inner_transaction_commit_is_adopted_by_outer_commit(self):
         with self.repository.transaction() as outer_transaction:
-            self.graph.replace("vector:1-3", "TT")
+            self.graph.replace((self.graph[1], self.graph[2]), "TT")
             with self.repository.transaction() as inner_transaction:
-                self.graph.replace("vector:4-6", "AA")
+                self.graph.replace((self.graph[4], self.graph[5]), "AA")
                 self.assertIsNone(inner_transaction.commit("inner message"))
 
             self.assertEqual(self.sequence(), "ATTCAA")
@@ -857,25 +855,25 @@ class TransactionTests(RepositoryTestCase):
             self.assertIsNotNone(committed)
             self.assertEqual(committed.message, "outer batch")
 
-            self.graph.replace("vector:1-3", "GG", message="post commit write")
+            self.graph.replace((self.graph[1], self.graph[2]), "GG")
             self.assertEqual(self.sequence(), "AGGCAA")
             self.assertEqual(
                 len(self.repository.get_operations()), self.base_operation_count + 2
             )
 
         operations = self.repository.get_operations()
-        self.assertEqual(operations[0].message, "post commit write")
+        self.assertIn("vector: replace", operations[0].message)
         self.assertEqual(operations[1].message, "outer batch")
 
     def test_inner_rollback_preserves_outer_edits(self):
         with self.repository.transaction() as outer_transaction:
-            self.graph.replace("vector:1-3", "TT")
+            self.graph.replace((self.graph[1], self.graph[2]), "TT")
             with self.repository.transaction() as inner_transaction:
-                self.graph.replace("vector:4-6", "AA")
+                self.graph.replace((self.graph[4], self.graph[5]), "AA")
                 inner_transaction.rollback()
 
             self.assertEqual(self.sequence(), "ATTCGG")
-            self.graph.replace("vector:4-6", "CC")
+            self.graph.replace((self.graph[4], self.graph[5]), "CC")
             committed = outer_transaction.commit("outer edit after inner rollback")
 
         self.assertEqual(self.sequence(), "ATTCCC")
@@ -886,11 +884,11 @@ class TransactionTests(RepositoryTestCase):
 
     def test_three_nested_transactions_rollback_inner_and_commit_outer(self):
         with self.repository.transaction() as outer_transaction:
-            self.graph.replace("vector:1-3", "TT")
+            self.graph.replace((self.graph[1], self.graph[2]), "TT")
             with self.repository.transaction() as middle_transaction:
-                self.graph.replace("vector:4-6", "AA")
+                self.graph.replace((self.graph[4], self.graph[5]), "AA")
                 with self.repository.transaction() as inner_transaction:
-                    self.graph.replace("vector:1-3", "CC")
+                    self.graph.replace((self.graph[1], self.graph[2]), "CC")
                     inner_transaction.rollback()
                 self.assertEqual(self.sequence(), "ATTCAA")
                 self.assertIsNone(middle_transaction.commit("middle transaction"))
@@ -904,14 +902,14 @@ class TransactionTests(RepositoryTestCase):
 
     def test_inner_exception_rolls_back_only_inner_edits(self):
         with self.repository.transaction() as outer_transaction:
-            self.graph.replace("vector:1-3", "TT")
+            self.graph.replace((self.graph[1], self.graph[2]), "TT")
             with self.assertRaisesRegex(ValueError, "stop inner trial"):
                 with self.repository.transaction():
-                    self.graph.replace("vector:4-6", "AA")
+                    self.graph.replace((self.graph[4], self.graph[5]), "AA")
                     raise ValueError("stop inner trial")
 
             self.assertEqual(self.sequence(), "ATTCGG")
-            self.graph.replace("vector:4-6", "CC")
+            self.graph.replace((self.graph[4], self.graph[5]), "CC")
             committed = outer_transaction.commit("outer edit after inner exception")
 
         self.assertEqual(self.sequence(), "ATTCCC")
@@ -922,18 +920,18 @@ class TransactionTests(RepositoryTestCase):
 
     def test_undo_crossing_inner_boundary_reports_missing_savepoint(self):
         with self.repository.transaction() as outer_transaction:
-            self.graph.replace("vector:1-3", "TT")
-            self.graph.replace("vector:4-6", "AA")
+            self.graph.replace((self.graph[1], self.graph[2]), "TT")
+            self.graph.replace((self.graph[4], self.graph[5]), "AA")
             with self.assertRaisesRegex(
                 RuntimeError, "no such savepoint: gen_transaction"
             ):
                 with self.repository.transaction() as inner_transaction:
-                    self.graph.replace("vector:1-3", "CC")
+                    self.graph.replace((self.graph[1], self.graph[2]), "CC")
                     self.assertTrue(inner_transaction.undo())
                     self.assertTrue(inner_transaction.undo())
 
             self.assertEqual(self.sequence(), "ATTCGG")
-            self.graph.replace("vector:4-6", "CC")
+            self.graph.replace((self.graph[4], self.graph[5]), "CC")
             committed = outer_transaction.commit(
                 "outer survives invalid inner savepoint"
             )
@@ -946,11 +944,11 @@ class TransactionTests(RepositoryTestCase):
 
     def test_writes_after_explicit_rollback_use_autocommit_before_context_exit(self):
         with self.repository.transaction() as transaction:
-            self.graph.replace("vector:1-3", "TT")
+            self.graph.replace((self.graph[1], self.graph[2]), "TT")
             transaction.rollback()
 
             self.assertFalse(transaction.undo())
-            self.graph.replace("vector:4-6", "AA", message="write after rollback")
+            self.graph.replace((self.graph[4], self.graph[5]), "AA")
             self.repository.create_branch("after-rollback")
             self.repository.add_remote("after-rollback", "file:///tmp/after-rollback")
             self.repository.set_default_remote("after-rollback")
@@ -964,7 +962,7 @@ class TransactionTests(RepositoryTestCase):
 
     def test_open_transaction_drop_rolls_back_its_trial_edits(self):
         transaction = self.repository.transaction()
-        self.graph.replace("vector:1-3", "TT")
+        self.graph.replace((self.graph[1], self.graph[2]), "TT")
         self.assertEqual(self.sequence(), "ATTCGG")
 
         del transaction
@@ -975,11 +973,11 @@ class TransactionTests(RepositoryTestCase):
 
     def test_stale_transaction_drop_cannot_roll_back_a_later_transaction(self):
         stale_transaction = self.repository.transaction()
-        self.graph.replace("vector:1-3", "TT")
+        self.graph.replace((self.graph[1], self.graph[2]), "TT")
         stale_transaction.rollback()
 
         current_transaction = self.repository.transaction()
-        self.graph.replace("vector:4-6", "AA")
+        self.graph.replace((self.graph[4], self.graph[5]), "AA")
         del stale_transaction
         gc.collect()
 
@@ -991,7 +989,7 @@ class TransactionTests(RepositoryTestCase):
         head = self.repository.current_branch.head
         operation_count = len(self.repository.get_operations())
         transaction = self.repository.transaction()
-        self.graph.replace("vector:1-3", "TT")
+        self.graph.replace((self.graph[1], self.graph[2]), "TT")
         self.repository.execute("ROLLBACK")
 
         with self.assertRaisesRegex(RuntimeError, "no transaction is active"):
@@ -1003,12 +1001,12 @@ class TransactionTests(RepositoryTestCase):
 
     def test_stale_context_exit_cannot_clear_a_later_transaction(self):
         stale_transaction = self.repository.transaction()
-        self.graph.replace("vector:1-3", "TT")
+        self.graph.replace((self.graph[1], self.graph[2]), "TT")
         stale_transaction.rollback()
 
         current_transaction = self.repository.transaction()
         stale_transaction.__exit__(None, None, None)
-        self.graph.replace("vector:4-6", "AA")
+        self.graph.replace((self.graph[4], self.graph[5]), "AA")
         committed = current_transaction.commit("keep later edit")
         current_transaction.__exit__(None, None, None)
 

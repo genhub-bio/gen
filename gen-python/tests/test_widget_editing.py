@@ -14,15 +14,19 @@ class WidgetEditingTests(RepositoryTestCase):
         self.widget = self.graph.plot()
 
     def test_go_to_accepts_a_superposition(self):
-        alternative = self.graph.replace(self.locus, "TTTT", stack=True)
-        arm_ends = gen.SuperPosition(self.locus.end(), alternative.end())
+        alternative = self.graph.add_variant(
+            (self.locus.start, self.locus.end), "TTTT"
+        ).locus
+        arm_ends = gen.SuperPosition(self.locus.end, alternative.end)
 
         self.widget.go_to(arm_ends)
         self.widget.go_to(arm_ends, center=True)
 
     def test_show_accepts_a_superposition(self):
-        alternative = self.graph.replace(self.locus, "TTTT", stack=True)
-        positions = gen.SuperPosition(alternative.end(), self.locus.start())
+        alternative = self.graph.add_variant(
+            (self.locus.start, self.locus.end), "TTTT"
+        ).locus
+        positions = gen.SuperPosition(alternative.end, self.locus.start)
         self.widget = self.graph.plot(rows=16, cols=90, detail="full").hide_cursor()
 
         self.widget.show(positions, color="cyan", center=True)
@@ -36,7 +40,7 @@ class WidgetEditingTests(RepositoryTestCase):
         leftmost_column = min(cell["x"] for cell in highlighted)
 
         self.widget.clear_highlights()
-        self.widget.show(self.locus.start(), color="cyan", center=True)
+        self.widget.show(self.locus.start, color="cyan", center=True)
         [start_cell] = [
             cell
             for cell in self.widget.frame["cells"]

@@ -20,7 +20,7 @@ class RepositoryHistoryTests(RepositoryTestCase):
     def edit_vector(self, repository=None):
         repository = repository or self.repository
         [graph] = repository.get_sequence_graphs(name="vector", sample="parent")
-        graph.replace("vector:1-3", "TT", message="replace motif")
+        graph.replace((graph[1], graph[2]), "TT")
         return repository.get_operations()[0]
 
     def test_checkout_starts_branches_at_historical_operations_and_persists(self):
@@ -90,7 +90,7 @@ class RepositoryHistoryTests(RepositoryTestCase):
                 base_operation = repository.get_operations()[0]
                 repository.checkout("feature", create=True)
                 [graph] = repository.get_sequence_graphs(name="vector", sample="parent")
-                graph.replace("vector:1-3", "TT", message="replace motif")
+                graph.replace((graph[1], graph[2]), "TT")
                 operation = repository.get_operations()[0]
                 repository.checkout("main")
 
@@ -116,7 +116,7 @@ class RepositoryHistoryTests(RepositoryTestCase):
                 repository.import_sequence("AACCGG", name="vector", sample="parent")
                 base_operation = repository.get_operations()[0]
                 [graph] = repository.get_sequence_graphs(name="vector", sample="parent")
-                graph.replace("vector:1-3", "TT", message="replace motif")
+                graph.replace((graph[1], graph[2]), "TT")
                 reference = {
                     "operation": base_operation,
                     "hash": base_operation.id,

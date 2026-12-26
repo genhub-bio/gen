@@ -12,7 +12,7 @@ class LocusEditingTests(RepositoryTestCase):
         [self.locus] = self.graph.search("GGAACACA", sequence_kind="exact")
 
     def crossing_locus(self):
-        self.graph.replace("m123:20-22", "TT")
+        self.graph.replace((self.graph[20], self.graph[21]), "TT")
         [locus] = self.graph.search("CGTTAAC", sequence_kind="exact")
         self.assertEqual(len(self.node_runs(locus)), 3)
         return locus
@@ -34,8 +34,8 @@ class LocusEditingTests(RepositoryTestCase):
         for index in range(len(forward)):
             self.assert_same_graph_coordinate(forward[index], reverse[-index - 1])
             self.assertNotEqual(forward[index], reverse[-index - 1])
-        self.assertEqual(reverse[0], reverse.start())
-        self.assertEqual(reverse[-1], reverse.end())
+        self.assertEqual(reverse[0], reverse.start)
+        self.assertEqual(reverse[-1], reverse.end)
 
     def test_integer_indexing_across_slices(self):
         locus = self.crossing_locus()
@@ -44,8 +44,10 @@ class LocusEditingTests(RepositoryTestCase):
             position = locus[index]
             node, _ = self.node_runs(locus)[0 if index < 2 else 1 if index < 4 else 2]
             self.assertEqual(position.node._id, node._id)
-            self.assertEqual(position.node._sequence_start + position.offset, coordinate)
-            self.assertEqual(position, locus.slice(index, index + 1).start())
+            self.assertEqual(
+                position.node._sequence_start + position.offset, coordinate
+            )
+            self.assertEqual(position, locus.slice(index, index + 1).start)
         self.assertGreater(locus[4].node._sequence_start, 0)
 
     def test_slice_across_nodes(self):
@@ -69,7 +71,7 @@ class LocusEditingTests(RepositoryTestCase):
 
     def test_locus_equality_and_positions_survive_node_splitting(self):
         original = self.locus[1:6]
-        self.graph.replace("m123:3-5", "TT")
+        self.graph.replace((self.graph[3], self.graph[4]), "TT")
         [current] = self.graph.search("GGAACACA", sequence_kind="exact")
         self.assertEqual(self.locus, current)
         self.assertEqual(hash(self.locus), hash(current))
@@ -82,13 +84,13 @@ class LocusEditingTests(RepositoryTestCase):
 
     def test_annotation_roundtrip_uses_locus_identity(self):
         saved = gen.Annotation(self.locus, "saved")
-        self.graph.replace("m123:3-5", "TT")
+        self.graph.replace((self.graph[3], self.graph[4]), "TT")
         [current] = self.graph.search("GGAACACA", sequence_kind="exact")
         self.assertEqual(saved.locus, current)
         self.assertEqual(hash(saved.locus), hash(current))
         self.assertEqual(gen.Annotation(current, "current").locus, saved.locus)
         self.assertNotEqual(current, current.reverse_complement())
-        self.graph.replace(saved.locus[1:3], "TT")
+        self.graph.replace((saved.locus[1], saved.locus[2]), "TT")
         self.assertTrue(self.contains(self.graph, "GTTACACA"))
 
     def test_insert_before_and_after_indexed_positions(self):
@@ -109,16 +111,16 @@ class LocusEditingTests(RepositoryTestCase):
 
     def test_replace_and_delete_sliced_loci(self):
         locus = self.crossing_locus()
-        inserted = self.graph.replace(locus[1:6], "GG")
+        inserted = self.graph.replace((locus[1], locus[5]), "GG").locus
         self.assertEqual(len(inserted), 2)
         self.assertTrue(self.contains(self.graph, "ATCGATCGGCACACAGAGA"))
-        self.graph.delete(inserted[:])
+        self.graph.delete((inserted[0], inserted[-1]))
         self.assertTrue(self.contains(self.graph, "ATCGATCCACACAGAGA"))
 
     def test_replace_and_delete_reverse_slices(self):
         reverse = self.crossing_locus().reverse_complement()
-        inserted = self.graph.replace(reverse[1:6], "CC")
+        inserted = self.graph.replace((reverse[1], reverse[5]), "CC").locus
         self.assertEqual(inserted.strand, "-")
         self.assertTrue(self.contains(self.graph, "ATCGATCGGCACACAGAGA"))
-        self.graph.delete(inserted[:])
+        self.graph.delete((inserted[0], inserted[-1]))
         self.assertTrue(self.contains(self.graph, "ATCGATCCACACAGAGA"))

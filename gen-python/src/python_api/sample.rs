@@ -229,7 +229,8 @@ impl PySample {
     /// Examples
     /// --------
     /// >>> engineered = repo.get_sample("reference").copy("engineered")
-    /// >>> engineered[0].replace("chrI:1000-1006", "GGATCC")
+    /// >>> graph = engineered[0]
+    /// >>> graph.replace((graph[1000], graph[1005]), "GGATCC")
     #[pyo3(signature = (new_name, message=None))]
     fn copy(&self, new_name: String, message: Option<&str>) -> PyResult<PySample> {
         let context = &self.context;

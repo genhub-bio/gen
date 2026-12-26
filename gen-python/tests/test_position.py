@@ -26,12 +26,12 @@ class PositionTests(RepositoryTestCase):
 
     def test_stacked_edit_splits_path_and_saved_locus_nodes(self):
         span = self.graph[6:10]
-        reverse = span.reverse_complement().start()
-        self.graph.insert("TTA", before=span[2], stack=True)
+        reverse = span.reverse_complement().start
+        self.graph.add_insertion("TTA", before=span[2])
 
         left, right = span.nodes
-        self.assertEqual(span.start().node, left)
-        for position in (self.graph[9], span.end(), span[3], reverse):
+        self.assertEqual(span.start.node, left)
+        for position in (self.graph[9], span.end, span[3], reverse):
             self.assertEqual(position.node, right)
             self.assertEqual(position.offset, 1)
         self.assertEqual(reverse.strand, "-")
@@ -40,7 +40,7 @@ class PositionTests(RepositoryTestCase):
         position = self.graph[8]
         original = position.node
         with self.graph.transaction() as transaction:
-            self.graph.delete(self.graph[8:9])
+            self.graph.delete((position, position))
             with self.assertRaises(ValueError):
                 position.node
             with self.assertRaises(ValueError):
@@ -52,7 +52,7 @@ class PositionTests(RepositoryTestCase):
     def test_superposition_members_follow_their_attached_graph(self):
         previous = self.graph[7]
         position = self.graph[9]
-        self.graph.insert("TTA", after=previous, stack=True)
+        self.graph.add_insertion("TTA", after=previous)
         fork = previous + 1
         copied = self.graph.sample.copy("copy")[0]
         projected = (previous | position).on(copied)

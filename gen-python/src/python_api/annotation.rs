@@ -15,8 +15,8 @@ use super::{block_group::PySequenceGraph, graph_search::PyGraphLocus, hash_id::P
 ///
 /// Annotations come from imported GenBank files, from annotation files recorded with
 /// `Repository.import_annotations`, and from `SequenceGraph.add_annotation`. Read them from
-/// `SequenceGraph.annotations`. Pass an annotation, or its `locus`, to editing methods such as
-/// `SequenceGraph.replace` and `SequenceGraph.delete`, or to a widget's ``go_to()``.
+/// `SequenceGraph.annotations`. Use ``(annotation.locus.start, annotation.locus.end)``
+/// as the inclusive span for `SequenceGraph.replace` or `SequenceGraph.delete`.
 ///
 /// ``Annotation(locus, name)`` makes an annotation in memory only, for example to show a search hit
 /// in a plot; `SequenceGraph.add_annotation` stores one in the repository. ``len(annotation)`` is

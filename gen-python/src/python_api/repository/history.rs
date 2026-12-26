@@ -163,10 +163,10 @@ pub struct PyOperation {
 /// Examples
 /// --------
 /// >>> with repo.transaction("Swap the promoter") as transaction:
-/// ...     graph.replace(promoter, new_promoter)
-/// ...     graph.add_annotation(new_promoter_locus, "pTet")
+/// ...     replacement = graph.replace((promoter.start, promoter.end), new_promoter)
+/// ...     graph.add_annotation(replacement.locus, "pTet")
 /// >>> transaction = repo.transaction()
-/// >>> graph.delete("demo:4-8")
+/// >>> graph.delete((graph[4], graph[7]))
 /// >>> transaction.rollback()  # nothing is recorded
 #[gen_stub_pyclass]
 #[pyclass(name = "Transaction", unsendable)]
@@ -712,7 +712,7 @@ impl PyRepository {
     /// Examples
     /// --------
     /// >>> repo.checkout("golden-gate-site", create=True)
-    /// >>> graph.replace(site, "GGTCTC", message="Add a BsaI site")
+    /// >>> graph.replace((site.start, site.end), "GGTCTC")
     /// >>> repo.checkout("main")
     /// >>> repo.merge("golden-gate-site")
     #[pyo3(signature = (branch, *, create=false, exist_ok=false, start=None))]
@@ -1018,7 +1018,7 @@ impl PyRepository {
     /// Examples
     /// --------
     /// >>> before = repo.get_operations(limit=1)[0]
-    /// >>> graph.delete("demo:4-8")
+    /// >>> graph.delete((graph[4], graph[7]))
     /// >>> repo.reset(before)  # the deletion is gone
     fn reset(
         &self,

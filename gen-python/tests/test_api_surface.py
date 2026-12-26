@@ -159,21 +159,21 @@ class NodeAndPositionTests(RepositoryTestCase):
         [self.locus] = self.graph.search("GGAACACA", sequence_kind="exact")
 
     def test_node_reads_its_own_sequence(self):
-        node = self.locus.start().node
+        node = self.locus.start.node
         self.assertEqual(len(node.sequence), node.length)
         self.assertIn("GGAACACA", node.sequence)
         for graph_node in self.graph.to_dict()["nodes"]:
             self.assertEqual(len(graph_node.sequence), graph_node.length)
 
     def test_position_and_superposition_report_their_graph(self):
-        position = self.locus.start()
+        position = self.locus.start
         self.assertEqual(position.graph, self.graph)
-        self.assertEqual((position | self.locus.end()).graph, self.graph)
+        self.assertEqual((position | self.locus.end).graph, self.graph)
         self.assertFalse(hasattr(position, "sequence_graph"))
 
     def test_on_takes_a_graph(self):
         other = self.graph.sample.copy("other")[0]
-        self.assertEqual(self.locus.start().on(graph=other).graph, other)
+        self.assertEqual(self.locus.start.on(graph=other).graph, other)
 
     def test_locus_has_no_slices(self):
         self.assertFalse(hasattr(self.locus, "slices"))
@@ -446,7 +446,7 @@ class StitchTests(RepositoryTestCase):
 
     def test_stitched_locus_keeps_every_variant_inside_it(self):
         variant = self.left.sample.copy("variant")[0]
-        variant.replace("left:6-8", "TT", stack=True)
+        variant.add_variant((variant[6], variant[7]), "TT")
         stitched = self.repository.stitch(
             [variant.region("left:4-12"), self.right.region("right:0-2")],
             "joined",
@@ -456,7 +456,7 @@ class StitchTests(RepositoryTestCase):
 
     def test_stitching_a_multi_node_locus_keeps_a_current_path(self):
         edited = self.left.sample.copy("edited")[0]
-        edited.replace("left:6-8", "TT")
+        edited.replace((edited[6], edited[7]), "TT")
         stitched = self.repository.stitch(
             [edited.region("left:4-12"), self.right.region("right:0-2")],
             "joined",
@@ -505,7 +505,7 @@ class StitchTests(RepositoryTestCase):
 
     def test_stitched_locus_keeps_annotations_on_its_variants(self):
         variant = self.left.sample.copy("variant")[0]
-        variant.replace("left:6-8", "TT")
+        variant.replace((variant[6], variant[7]), "TT")
         variant.add_annotation(variant.locus(5, 9), "edited")
         stitched = self.repository.stitch(
             [variant.region("left:4-12")], "joined", "variants"
@@ -542,7 +542,7 @@ class SubgraphAndCoordinateTests(RepositoryTestCase):
         graph = self.copy
         original = graph[:]
         graph.insert("TT", before=graph[4])
-        graph.insert("G", after=graph[0], stack=True)
+        graph.add_insertion("G", after=graph[0])
         self.assertEqual(graph[:].sequence, "AAAATTCCCCGGGGTTTT")
         self.assertEqual(original.sequence, "AAAACCCCGGGGTTTT")
         self.assertIsInstance(graph[4], gen.Position)
@@ -555,7 +555,7 @@ class SubgraphAndCoordinateTests(RepositoryTestCase):
         self.assertEqual(graph[3:7][1].graph, graph)
         self.assertEqual(graph[-100:100], graph[:])
         self.assertEqual(graph[-4:], graph.locus(14, 18))
-        graph.delete(graph[4:6])
+        graph.delete((graph[4], graph[5]))
         self.assertEqual(graph[:], original)
 
     def test_graph_indexing_errors(self):
@@ -577,7 +577,7 @@ class SubgraphAndCoordinateTests(RepositoryTestCase):
         self.assertEqual(projected, self.copy[6])
         self.assertEqual(projected.graph, self.copy)
         self.assertEqual(projected - 1, self.copy[5])
-        self.copy.delete(self.copy[6:7])
+        self.copy.delete((self.copy[6], self.copy[6]))
         with self.assertRaisesRegex(ValueError, "copy.*deleted"):
             self.graph[4].on(self.copy)
 
@@ -605,21 +605,21 @@ class SubgraphAndCoordinateTests(RepositoryTestCase):
 
     def test_subgraph_from_locus_positions_uses_its_start_and_end(self):
         locus = self.graph.locus(4, 12)
-        child = self.graph.subgraph("sub", locus.start(), locus.end())
+        child = self.graph.subgraph("sub", locus.start, locus.end)
         self.assertEqual(self.sequences(child), ["CCCCGGGG"])
         self.assertEqual(child.sample.name, "sub")
 
     def test_subgraph_from_a_locus_of_another_graph(self):
         locus = self.graph.locus(2, 10)
-        self.copy.replace("seq:5-7", "TTT")
-        child = self.copy.subgraph("sub", locus.start(), locus.end())
+        self.copy.replace((self.copy[5], self.copy[6]), "TTT")
+        child = self.copy.subgraph("sub", locus.start, locus.end)
         self.assertEqual(self.sequences(child), ["AACTTTCGG"])
 
     def test_subgraph_from_positions_keeps_every_variant(self):
         locus = self.graph.locus(2, 14)
         variant = self.copy
-        variant.replace("seq:6-8", "TT", stack=True)
-        child = variant.subgraph("sub", locus.start(), locus.end())
+        variant.add_variant((variant[6], variant[7]), "TT")
+        child = variant.subgraph("sub", locus.start, locus.end)
         self.assertEqual(self.sequences(child), ["AACCCCGGGGTT", "AACCTTGGGGTT"])
 
     def test_subgraph_by_coordinates_still_works(self):
@@ -628,21 +628,21 @@ class SubgraphAndCoordinateTests(RepositoryTestCase):
     def test_subgraph_rejects_reverse_strand_locus_positions(self):
         locus = self.graph.locus(4, 12).reverse_complement()
         with self.assertRaises(ValueError):
-            self.graph.subgraph("sub", locus.start(), locus.end())
+            self.graph.subgraph("sub", locus.start, locus.end)
 
     def test_subgraph_fails_when_a_position_is_gone(self):
         locus = self.graph.locus(2, 10)
-        self.copy.delete("seq:8-12")
+        self.copy.delete((self.copy[8], self.copy[11]))
         with self.assertRaises(ValueError):
-            self.copy.subgraph("sub", locus.start(), locus.end())
+            self.copy.subgraph("sub", locus.start, locus.end)
 
     def test_subgraph_fails_when_the_end_cannot_be_reached(self):
         locus = self.graph.locus(2, 10)
         with self.assertRaises(ValueError):
-            self.graph.subgraph("sub", locus.end(), locus.start())
+            self.graph.subgraph("sub", locus.end, locus.start)
         other = self.repository.import_sequence("TTTTTTTT", name="other", sample="o")
         with self.assertRaises(ValueError):
-            other.subgraph("sub", locus.start(), locus.end())
+            other.subgraph("sub", locus.start, locus.end)
 
     def test_subgraph_rejects_other_argument_shapes(self):
         locus = self.graph.locus(2, 10)
@@ -669,17 +669,15 @@ class SubgraphAndCoordinateTests(RepositoryTestCase):
     def pathless_subgraph(self, new_sample):
         """A subgraph from a position off the current path, so it has no path of its own."""
         variant = self.graph.sample.copy(new_sample + "_source")[0]
-        inserted = variant.insert("GG", after=variant.locus(4, 6).start(), stack=True)
-        return variant.subgraph(
-            new_sample, inserted.start(), variant.locus(8, 10).end()
-        )
+        inserted = variant.add_insertion("GG", after=variant.locus(4, 6).start).locus
+        return variant.subgraph(new_sample, inserted.start, variant.locus(8, 10).end)
 
     def test_a_graph_without_a_current_path_cannot_be_stitched(self):
         pathless = self.pathless_subgraph("loose")
         self.assertEqual(self.sequences(pathless), ["GGCCCGG"])
         self.assertIsNone(self.export_path(pathless))
         locus = self.graph.locus(12, 16)
-        last = self.graph.subgraph("last", locus.start(), locus.end())
+        last = self.graph.subgraph("last", locus.start, locus.end)
         for parts in ([pathless], [last, pathless], [pathless, last]):
             with self.subTest(order=[part.sample.name for part in parts]):
                 with self.assertRaises(RuntimeError) as raised:

@@ -7,7 +7,10 @@ use gen_models::{locus::GraphLocus, node::Node};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
-use super::{block_group::PySequenceGraph, graph_search::PyGraphLocus, hash_id::PyHashId};
+use super::{
+    block_group::PySequenceGraph, graph_search::PyGraphLocus, hash_id::PyHashId,
+    position::PyPosition,
+};
 
 /// A stretch of stored sequence in a sequence graph, usable as a dict key.
 ///
@@ -17,7 +20,8 @@ use super::{block_group::PySequenceGraph, graph_search::PyGraphLocus, hash_id::P
 ///
 /// ``node[i]`` is the `Position` of base ``i`` of the node and ``node[i:j]`` the `Locus` of those
 /// bases, both read on the forward strand, so a node can name where to cut or edit. Negative
-/// indices count from the end, as for Python lists.
+/// indices count from the end, as for Python lists. ``node.start`` and ``node.end`` are its first
+/// and last positions.
 ///
 /// Examples
 /// --------
@@ -51,21 +55,32 @@ impl PyGraphNode {
         self
     }
 
-    /// The forward-strand locus covering the whole node, which indexing reads from.
-    fn locus(&self) -> PyGraphLocus {
-        let block = GraphNode {
+    pub(crate) fn block(&self) -> GraphNode {
+        GraphNode {
             node_id: self.node_id,
             sequence_start: self.sequence_start,
             sequence_end: self.sequence_end,
-        };
+        }
+    }
+
+    /// The forward-strand locus covering the whole node, which indexing reads from.
+    fn locus(&self) -> PyGraphLocus {
         let locus = GraphLocus {
-            slices: vec![GraphNodeSlice::full(block, Strand::Forward)],
+            slices: vec![GraphNodeSlice::full(self.block(), Strand::Forward)],
         };
         let context = self
             .sequence_graph
             .as_ref()
             .and_then(|sequence_graph| sequence_graph.context.clone());
         PyGraphLocus::with_context(locus, context).attached_to(self.sequence_graph.clone())
+    }
+
+    /// The source, the sink and junctions hold no bases, so they have no first or last position.
+    fn require_bases(&self) -> PyResult<()> {
+        if self.length() == 0 {
+            return Err(PyValueError::new_err("Node has no bases"));
+        }
+        Ok(())
     }
 }
 
@@ -91,6 +106,24 @@ impl PyGraphNode {
     #[gen_stub(skip)]
     fn id(&self) -> PyHashId {
         PyHashId::new(self.node_id)
+    }
+
+    /// The first `Position` of the node on the forward strand, the same as ``node[0]``.
+    ///
+    /// Raises ``ValueError`` if the node has no bases, such as ``graph.source.node``.
+    #[getter]
+    fn start(&self) -> PyResult<PyPosition> {
+        self.require_bases()?;
+        self.locus().start()
+    }
+
+    /// The last `Position` of the node on the forward strand, the same as ``node[-1]``.
+    ///
+    /// Raises ``ValueError`` if the node has no bases, such as ``graph.sink.node``.
+    #[getter]
+    fn end(&self) -> PyResult<PyPosition> {
+        self.require_bases()?;
+        self.locus().end()
     }
 
     /// The bases this node holds.

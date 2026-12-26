@@ -261,7 +261,7 @@ class TextGraphWidgetTests(unittest.TestCase):
         graph = repository.import_sequence("ACGT" * 400, name="chain", sample="s")
         locus = graph.region("chain:900-920")
         annotation = gen.Annotation(locus, "target")
-        targets = [locus, locus.start(), locus.start() | locus.end(), annotation]
+        targets = [locus, locus.start, locus.start | locus.end, annotation]
         for plot_source in [graph, repository.samples[0]]:
             for target in targets:
                 with self.subTest(source=type(plot_source), target=type(target)):
@@ -339,7 +339,7 @@ class TextGraphWidgetTests(unittest.TestCase):
             .scroll_up()
             .next_page()
             .prev_page()
-            .go_to(locus.start())
+            .go_to(locus.start)
             .show(locus)
             .clear_highlights()
             .refresh()
@@ -350,7 +350,7 @@ class TextGraphWidgetTests(unittest.TestCase):
     def test_left_aligned_show_frames_a_graph_that_fits_like_a_plain_plot(self):
         repository = gen.Repository(tempfile.mkdtemp())
         graph = repository.import_sequence("ACGTACGTAC", name="small", sample="s")
-        graph.replace("small:4-6", "TT", stack=True)
+        graph.add_variant((graph[4], graph[5]), "TT")
         rows, cols = 12, 60
         plain = graph.plot(rows=rows, cols=cols)
         hit = graph.search("TAC")[-1]

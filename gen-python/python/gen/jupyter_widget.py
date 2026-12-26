@@ -509,7 +509,7 @@ class GraphWidget(anywidget.AnyWidget):
         Parameters
         ----------
         target:
-            A ``Position`` (from ``locus.start()`` / ``locus.end()``), a
+            A ``Position`` (from ``locus.start`` / ``locus.end``), a
             ``SuperPosition`` (centers on its first position), a ``Locus``
             (from ``repo.search()``), or an ``Annotation`` object (e.g. from
             ``sequence_graph.annotations``).
@@ -523,7 +523,7 @@ class GraphWidget(anywidget.AnyWidget):
         ::
 
             matches = sequence_graph.search("ACGT")
-            widget.go_to(matches[0].start())
+            widget.go_to(matches[0].start)
             widget.go_to(matches[0])
             widget.go_to(matches[0], center=False)
 
@@ -575,7 +575,7 @@ class GraphWidget(anywidget.AnyWidget):
             records = sequence_graph.annotations
             widget.show(records[0])
 
-            widget.show(matches[0].start())
+            widget.show(matches[0].start)
         """
         if self._frozen:
             return self

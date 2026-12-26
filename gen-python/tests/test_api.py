@@ -34,6 +34,28 @@ class RepositoryTestCase(unittest.TestCase):
         for name in set(vars(self)) - kept:
             delattr(self, name)
 
+    def import_variants(
+        self, *records, sequence="AACCGGTT", sample="called", genotype="0/1"
+    ):
+        """Import VCF calls against a shared reference to exercise imported junctions."""
+        if "wild type" not in [item.name for item in self.repository.samples]:
+            self.repository.import_sequence(sequence, name="calls", sample="wild type")
+        lines = [
+            "##fileformat=VCFv4.2",
+            f"##contig=<ID=calls,length={len(sequence)}>",
+            '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
+            f"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample}",
+        ]
+        for position, reference, alternative, *override in records:
+            call = override[0] if override else genotype
+            lines.append(
+                f"calls\t{position}\t.\t{reference}\t{alternative}\t.\tPASS\t.\tGT\t{call}"
+            )
+        path = self.root / f"{sample}.vcf"
+        path.write_text("\n".join(lines) + "\n")
+        [result] = self.repository.update_with_vcf(str(path), reference="wild type")
+        return result[0]
+
     def graph_widget(self, controller):
         # Closing the comm alone can leave the database-backed controller alive.
         widget = GraphWidget(controller)

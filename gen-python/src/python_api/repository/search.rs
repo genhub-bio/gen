@@ -149,7 +149,7 @@ impl PyRepository {
                 let loci = matches
                     .into_iter()
                     .map(|locus| {
-                        PyGraphLocus::with_context(locus, Some(self.context.clone()))
+                        PyGraphLocus::from_search_hit(locus, self.context.clone())
                             .attached_to(Some(Rc::clone(&shared_graph)))
                     })
                     .collect();

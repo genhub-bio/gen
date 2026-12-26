@@ -14,6 +14,7 @@ except _PackageNotFoundError:
 
 # Directly from Rust
 from .gen import (
+    Allele,
     Annotation,
     Asset,
     Branch,
@@ -50,6 +51,7 @@ else:
 
 # Widgets are only ever returned by plot(), so they are not part of the public namespace.
 __all__ = [
+    "Allele",
     "Annotation",
     "Asset",
     "Branch",

@@ -23,8 +23,8 @@ use super::{
 ///
 /// A locus is what `SequenceGraph.search` finds, what `SequenceGraph.region` and
 /// `SequenceGraph.locus` name, and what an `Annotation` covers. It can run across node boundaries,
-/// through a variant or across an inversion. Pass it to editing methods such as
-/// `SequenceGraph.replace` and `SequenceGraph.delete`, or to a widget's ``go_to()``.
+/// through a variant or across an inversion. Use ``(hit.start, hit.end)``
+/// as the inclusive span for `SequenceGraph.replace` or `SequenceGraph.delete`.
 ///
 /// A locus behaves like a sequence of positions: ``len(locus)`` is its length in bases,
 /// ``locus[i]`` is the `Position` of base ``i`` and ``locus[a:b]`` is a shorter locus, counted in
@@ -47,8 +47,8 @@ use super::{
 #[derive(Clone)]
 pub struct PyGraphLocus {
     ranges: Vec<NodeRange>,
-    // Presentation snapshot only: preserves the nodes and local offsets exposed by slices
-    // and Positions. Editing, annotations, equality, and hashing use absolute ranges.
+    // The original slices preserve reading order for indexing and sequence reads.
+    // Attached positions resolve their node and offset against the current graph.
     presentation: GraphLocus,
     // Database connection used to read `.sequence` fresh on every access. `None` only for
     // loci built without a real Repository, such as internal Rust-side tests.
@@ -71,6 +71,19 @@ impl PyGraphLocus {
     /// Python should carry a context via [`Self::with_context`] so that `.sequence` works.
     pub fn from_locus(locus: GraphLocus) -> Self {
         Self::with_context(locus, None)
+    }
+
+    /// The matcher reports both strands in graph order. Python indexes a hit in
+    /// reading order, including when its endpoints become an edit interval.
+    pub(crate) fn from_search_hit(mut locus: GraphLocus, context: DbContext) -> Self {
+        if locus
+            .slices
+            .first()
+            .is_some_and(|slice| slice.strand == Strand::Reverse)
+        {
+            locus.slices.reverse();
+        }
+        Self::with_context(locus, Some(context))
     }
 
     pub fn with_context(locus: GraphLocus, context: Option<DbContext>) -> Self {
@@ -161,7 +174,7 @@ impl PyGraphLocus {
         self.position_at(offset).ok()
     }
 
-    /// Resolve a reading-order offset while retaining the block used to display the position.
+    /// Convert a reading-order offset into a stable position using the original slices.
     pub(crate) fn position_at(&self, offset: usize) -> PyResult<PyPosition> {
         let (slice, local_offset) = self
             .presentation
@@ -179,6 +192,7 @@ impl PyGraphLocus {
 #[pymethods]
 impl PyGraphLocus {
     /// The first `Position` of the locus, in reading order.
+    #[getter]
     pub(crate) fn start(&self) -> PyResult<PyPosition> {
         let slice = self
             .presentation
@@ -197,6 +211,7 @@ impl PyGraphLocus {
     }
 
     /// The last `Position` of the locus, in reading order.
+    #[getter]
     pub(crate) fn end(&self) -> PyResult<PyPosition> {
         let slice = self
             .presentation
@@ -561,17 +576,17 @@ for locus in (empty, zero_length):
             pass
         else:
             raise AssertionError('empty loci must reject access')
-    for endpoint in (locus.start, locus.end):
+    for endpoint in ('start', 'end'):
         try:
-            endpoint()
+            getattr(locus, endpoint)
         except ValueError:
             pass
         else:
             raise AssertionError('existing endpoint errors must be preserved')
 assert [mixed[i].offset for i in range(len(mixed))] == [2, 3, 8, 7, 6]
 assert [mixed[i].strand for i in range(len(mixed))] == ['+', '+', '-', '-', '-']
-assert mixed[0] == mixed.start()
-assert mixed[-1] == mixed.end()
+assert mixed[0] == mixed.start
+assert mixed[-1] == mixed.end
 assert mixed[2].node._sequence_start + mixed[2].offset == 108
 assert [mixed[1:4][i].offset for i in range(3)] == [3, 8, 7]
 "
