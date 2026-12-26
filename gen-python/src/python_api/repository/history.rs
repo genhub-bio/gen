@@ -236,8 +236,8 @@ impl PyOperation {
         )
     }
 
-    fn __hash__(&self) -> isize {
-        PyHashId::from_dolt(self.id).__hash__()
+    fn __hash__(&self, python: Python<'_>) -> PyResult<isize> {
+        Bound::new(python, PyHashId::from_dolt(self.id))?.hash()
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
@@ -491,8 +491,8 @@ impl PyAsset {
         )
     }
 
-    fn __hash__(&self) -> isize {
-        PyHashId::new(self.asset.id).__hash__()
+    fn __hash__(&self, python: Python<'_>) -> PyResult<isize> {
+        Bound::new(python, PyHashId::new(self.asset.id))?.hash()
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {

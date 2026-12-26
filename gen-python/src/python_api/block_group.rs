@@ -810,7 +810,7 @@ impl PySequenceGraph {
                 .iter()
                 .map(|w| {
                     let d = PyDict::new(py);
-                    d.set_item("edge_id", w.edge_id)?;
+                    d.set_item("edge_id", PyHashId::new(w.edge_id))?;
                     d.set_item("source_strand", w.source_strand.to_string())?;
                     d.set_item("target_strand", w.target_strand.to_string())?;
                     d.set_item("chromosome_index", w.chromosome_index)?;
@@ -949,7 +949,7 @@ impl PySequenceGraph {
                     .iter()
                     .map(|w| {
                         let d = PyDict::new(py);
-                        d.set_item("edge_id", w.edge_id)?;
+                        d.set_item("edge_id", PyHashId::new(w.edge_id))?;
                         d.set_item("source_strand", w.source_strand.to_string())?;
                         d.set_item("target_strand", w.target_strand.to_string())?;
                         d.set_item("chromosome_index", w.chromosome_index)?;
@@ -1012,7 +1012,7 @@ impl PySequenceGraph {
                     .iter()
                     .map(|w| {
                         let d = PyDict::new(py);
-                        d.set_item("edge_id", w.edge_id)?;
+                        d.set_item("edge_id", PyHashId::new(w.edge_id))?;
                         d.set_item("source_strand", w.source_strand.to_string())?;
                         d.set_item("target_strand", w.target_strand.to_string())?;
                         d.set_item("chromosome_index", w.chromosome_index)?;

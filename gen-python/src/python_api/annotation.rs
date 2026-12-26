@@ -183,8 +183,8 @@ impl PyAnnotation {
             .sum()
     }
 
-    fn __hash__(&self) -> isize {
-        PyHashId::new(self.inner.id).__hash__()
+    fn __hash__(&self, python: Python<'_>) -> PyResult<isize> {
+        Bound::new(python, PyHashId::new(self.inner.id))?.hash()
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {

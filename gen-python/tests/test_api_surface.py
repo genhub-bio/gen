@@ -59,6 +59,21 @@ class HashHandlingTests(RepositoryTestCase):
         )
         self.assertEqual({self.graph.id: "graph"}[self.graph.id], "graph")
 
+    def test_exported_edge_ids_are_hash_ids_with_value_equality(self):
+        def edge_ids():
+            return [
+                weight["edge_id"]
+                for weights in self.graph.to_dict()["edges"].values()
+                for weight in weights
+            ]
+
+        original = edge_ids()
+        self.assertTrue(original)
+        self.assertTrue(all(isinstance(edge, gen.HashId) for edge in original))
+        lookup = {edge: edge.to_bytes() for edge in original}
+        for edge in edge_ids():
+            self.assertEqual(lookup[edge], edge.to_bytes())
+
     def test_operation_ids_and_branch_heads_are_hash_ids(self):
         [operation, *_] = self.repository.get_operations()
         self.assertIsInstance(operation.id, gen.HashId)
