@@ -172,6 +172,38 @@ pub struct PySequenceGraph {
 }
 
 impl PySequenceGraph {
+    /// The entire current path, shared by graph indexing and allele composition.
+    pub(crate) fn current_locus(&self) -> PyResult<PyGraphLocus> {
+        let context = self.require_context("graph indexing")?;
+        let conn = context.graph().conn();
+        let path = current_path(conn, &self.id)?.ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "cannot index graph '{}' in sample '{}' because it has no current path",
+                self.name, self.sample_name
+            ))
+        })?;
+        // Read only coordinates. Sentinels and routing blocks do not contribute bases.
+        let slices = path
+            .coordinate_blocks(conn, None)
+            .into_iter()
+            .filter(|block| block.sequence_start < block.sequence_end)
+            .map(|block| {
+                GraphNodeSlice::full(
+                    GraphNode {
+                        node_id: block.node_id,
+                        sequence_start: block.sequence_start,
+                        sequence_end: block.sequence_end,
+                    },
+                    block.strand,
+                )
+            })
+            .collect();
+        Ok(
+            PyGraphLocus::with_context(GraphLocus { slices }, Some(context.clone()))
+                .attached_to(Some(Rc::new(self.clone()))),
+        )
+    }
+
     fn navigation_graph(&self, nodes: &[GraphNode]) -> PyResult<GenGraph> {
         let context = self.require_context("graph navigation")?;
         let graph = junctions::without_junctions(current_graph(context, &self.id)?);
@@ -242,12 +274,17 @@ impl PySequenceGraph {
         )
     }
 
-    fn boundary(&self, node_id: HashId) -> PyResult<PyPosition> {
-        let graph = current_graph(self.require_context("graph boundary")?, &self.id)?;
+    pub(crate) fn sentinel(graph: &GenGraph, node_id: HashId) -> PyResult<GraphNode> {
         let mut blocks = graph.nodes().filter(|block| block.node_id == node_id);
         let (Some(block), None) = (blocks.next(), blocks.next()) else {
             return Err(PyValueError::new_err("expected a unique graph sentinel"));
         };
+        Ok(block)
+    }
+
+    fn boundary(&self, node_id: HashId) -> PyResult<PyPosition> {
+        let graph = current_graph(self.require_context("graph boundary")?, &self.id)?;
+        let block = Self::sentinel(&graph, node_id)?;
         Ok(
             PyPosition::in_block(block, 0, Strand::Forward)
                 .attached_to(Some(Rc::new(self.clone()))),
@@ -605,33 +642,7 @@ impl PySequenceGraph {
     /// raises `IndexError`. A missing current path or a step other than 1 raises `ValueError`.
     #[gen_stub(override_return_type(type_repr = "Position | Locus", imports = ()))]
     fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let context = self.require_context("graph indexing")?;
-        let conn = context.graph().conn();
-        let path = current_path(conn, &self.id)?.ok_or_else(|| {
-            PyValueError::new_err(format!(
-                "cannot index graph '{}' in sample '{}' because it has no current path",
-                self.name, self.sample_name
-            ))
-        })?;
-        // Read only coordinates. Sentinels and routing blocks do not contribute bases.
-        let slices = path
-            .coordinate_blocks(conn, None)
-            .into_iter()
-            .filter(|block| block.sequence_start < block.sequence_end)
-            .map(|block| {
-                GraphNodeSlice::full(
-                    GraphNode {
-                        node_id: block.node_id,
-                        sequence_start: block.sequence_start,
-                        sequence_end: block.sequence_end,
-                    },
-                    block.strand,
-                )
-            })
-            .collect();
-        PyGraphLocus::with_context(GraphLocus { slices }, Some(context.clone()))
-            .attached_to(Some(Rc::new(self.clone())))
-            .__getitem__(key)
+        self.current_locus()?.__getitem__(key)
     }
 
     /// The `Locus` between two coordinates of the current path.

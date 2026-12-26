@@ -7,6 +7,7 @@ pub mod allele;
 pub mod annotation;
 pub(crate) mod annotation_transfer;
 pub mod block_group;
+mod compose;
 pub mod editing;
 pub mod graph_node;
 pub(crate) mod graph_read;

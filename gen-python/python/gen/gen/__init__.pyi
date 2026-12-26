@@ -3130,6 +3130,33 @@ class SequenceGraph:
         anywhere in this graph. In that case it copies the entire selection
         and its stored annotations.
         """
+    def compose(self, alleles: typing.Sequence[Allele]) -> Locus:
+        r"""
+        Follow the graph's current path except at the selected alleles.
+
+        Uses the same current path as ``graph[:]``. It must be nonempty and forward.
+        Introduced bases use the nearest connected flanks on the current path.
+        Deletions use their inclusive span. Repeated blocks, overlapping intervals
+        and disconnected selections raise ``ValueError``.
+        Adjacent deletions may share a bypass. A complete bypass returns an empty locus.
+        """
+    def compose_many(
+        self, combinations: typing.Sequence[typing.Sequence[Allele]]
+    ) -> builtins.list[Locus]:
+        r"""
+        Return one locus per selection, projecting the current path once.
+
+        Each selection follows the rules of ``compose``. An empty selection returns
+        the current path. Supply insertions at the same site in forward graph order.
+        Other edits can be given in any order.
+
+        Examples
+        --------
+        >>> reference = graph[:]
+        >>> a = graph.add_bypass(reference[1])
+        >>> b = graph.add_bypass(reference[2])
+        >>> current, first, both = graph.compose_many([[], [a], [a, b]])
+        """
 
 @typing.final
 class SuperPosition:

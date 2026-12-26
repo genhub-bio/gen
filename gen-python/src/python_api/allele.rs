@@ -21,10 +21,10 @@ use super::graph_search::PyGraphLocus;
 #[gen_stub_pyclass]
 #[pyclass(name = "Allele", unsendable, frozen, skip_from_py_object)]
 pub struct PyAllele {
-    value: AlleleValue,
+    pub(super) value: AlleleValue,
 }
 
-enum AlleleValue {
+pub(super) enum AlleleValue {
     Introduced(Py<PyGraphLocus>),
     Deleted(Py<PyTuple>),
 }
