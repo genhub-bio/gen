@@ -23,7 +23,7 @@ import anywidget
 import ipywidgets
 import traitlets
 
-from .ascii_render import frame_text
+from .png_image import PngImage
 
 # Default viewport dimensions (terminal columns × rows).
 DEFAULT_COLS = 60
@@ -32,20 +32,11 @@ DEFAULT_ROWS = 12
 
 _ESM = pathlib.Path(__file__).parent / "static" / "jupyter_widget.js"
 
-# Prefixed onto the text/plain fallback of a frozen widget only (not the live
-# widget's __repr__): a frozen output has no kernel or JS behind it, so unlike
-# an interactive display, there is nothing to inspect except this text. It
-# orients a reader (human or LLM) skimming the raw notebook JSON who has never
-# seen a Gen graph widget before.
-_FREEZE_TEXT_HINT = (
-    "# Gen graph widget, frozen to a static image for GitHub viewing.\n"
-    "# The text below is an ASCII rendering of the same frame: each character is one\n"
-    "# terminal cell from the Rust layout engine; UPPERCASE marks a highlighted\n"
-    "# annotation region, lowercase is unhighlighted sequence/graph structure.\n"
-    "# To interact with this graph instead of reading the ASCII, rerun the notebook's\n"
-    "# own cell (e.g. `sg.plot()` or `sample.plot()`) in a live Jupyter kernel; the\n"
-    "# returned GraphWidget supports .zoom_in()/.zoom_out(), .scroll_left()/.scroll_right()/\n"
-    "# .scroll_up()/.scroll_down(), and .next_page()/.prev_page() for multi-page samples.\n"
+# The widget's text/plain output. Notebooks store it next to the picture people see, so it says how
+# to get a readable drawing instead of repeating the graph as text.
+_WIDGET_TEXT = (
+    "Gen graph widget, shown as a picture in the notebook. To read the graph as text, use "
+    'plot(renderer="text"); for a PNG image, use plot(renderer="image").'
 )
 
 
@@ -88,9 +79,6 @@ class GraphWidget(anywidget.AnyWidget):
 
     # ── Traitlets synced with the frontend ────────────────────────────────────
 
-    # Keep the text fallback in Python; the Jupyter browser receives the PNG.
-    frame: dict = traitlets.Dict({})
-
     # Native PNG bytes preserve the renderer's cell geometry and graph details.
     # Anywidget sends synced bytes as a Jupyter binary buffer, not base64 JSON.
     viewport_png: bytes = traitlets.Bytes(b"").tag(sync=True)
@@ -122,7 +110,7 @@ class GraphWidget(anywidget.AnyWidget):
         ----------
         controller:
             A ``gen.PyGraphController`` instance.  Normally obtained via
-            ``sg.plot()``, ``sg.plot()``, or ``sample.plot()``.
+            ``sg.plot()`` or ``sample.plot()``.
         colors : callable | dict | list, optional
             Controls annotation colours loaded from the repository.
 
@@ -159,15 +147,8 @@ class GraphWidget(anywidget.AnyWidget):
     # ── Display ───────────────────────────────────────────────────────────────
 
     def __repr__(self) -> str:
-        """Render the current frame as plain ASCII/Unicode text.
-
-        This is what shows up as the `text/plain` fallback wherever the
-        widget JS can't run (nbconvert text/markdown export, `print()`, a
-        plain terminal). The frame is already a full character grid computed
-        server-side by the Rust renderer, so no separate rendering path is
-        needed.
-        """
-        return frame_text(self.frame, self.page_count, self.page_index)
+        """Say how to get a readable drawing, for `print()` and the `text/plain` output."""
+        return _WIDGET_TEXT
 
     def _ipython_display_(self, **kwargs):
         """Clone the controller and display an independent widget in this cell.
@@ -176,6 +157,9 @@ class GraphWidget(anywidget.AnyWidget):
         programmatic changes to the original widget (in another cell) do not
         affect previously displayed outputs.  Mouse interaction and canvas
         buttons work on the per-cell clone.
+
+        The output also carries a PNG of the opening view, which static viewers such as GitHub
+        show for a saved notebook where no kernel can draw the widget.
         """
         from IPython.display import display
 
@@ -188,15 +172,20 @@ class GraphWidget(anywidget.AnyWidget):
             colors=self._colors,
             sequence_graphs=self._sequence_graphs,
         )
+        png = PngImage(snapshot.viewport_png, snapshot.scale)._repr_png_()
+        image, size = png if isinstance(png, tuple) else (png, {})
         data = {
             "text/plain": repr(snapshot),
+            "image/png": base64.b64encode(image).decode("ascii"),
             "application/vnd.jupyter.widget-view+json": {
                 "version_major": 2,
                 "version_minor": 0,
                 "model_id": snapshot._model_id,
             },
         }
-        snapshot._display_handle = display(data, raw=True, display_id=True)
+        snapshot._display_handle = display(
+            data, metadata={"image/png": size}, raw=True, display_id=True
+        )
 
     # ── Internal helpers ──────────────────────────────────────────────────────
 
@@ -244,9 +233,7 @@ class GraphWidget(anywidget.AnyWidget):
         )
 
     def _render(self) -> None:
-        """Ask Rust for the browser frame and its pixel-aligned PNG fallback."""
-        frame_json = self._controller.render_frame(self.cols, self.rows)
-        self.frame = json.loads(frame_json)
+        """Ask Rust for the PNG the browser shows and its clickable cells."""
         logical_width, logical_height = self._controller.png_cell_size()
         self.cell_width = logical_width * self.scale
         self.cell_height = logical_height * self.scale
@@ -258,6 +245,11 @@ class GraphWidget(anywidget.AnyWidget):
             self._controller.render_hit_regions(self.cols, self.rows)
         )
         self.page_index = self._controller.page_index
+
+    @property
+    def frame(self) -> dict:
+        """The view as character cells. Drawn on request, since the browser only needs the PNG."""
+        return json.loads(self._controller.render_frame(self.cols, self.rows))
 
     def save_png(
         self,
@@ -341,7 +333,6 @@ class GraphWidget(anywidget.AnyWidget):
         if msg_type == "freeze":
             png = self.viewport_png
             data_url = self._png_data_url(png)
-            ascii_repr = repr(self)
             self._frozen = True
             if self._display_handle is not None and data_url:
                 # The frozen image keeps its logical size, however many pixels draw it.
@@ -354,7 +345,7 @@ class GraphWidget(anywidget.AnyWidget):
                             f'<img src="{data_url}" '
                             f'style="display:block;font-family:monospace{size}" />'
                         ),
-                        "text/plain": _FREEZE_TEXT_HINT + ascii_repr,
+                        "text/plain": repr(self),
                     },
                     raw=True,
                 )

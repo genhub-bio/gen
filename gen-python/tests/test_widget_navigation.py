@@ -17,14 +17,16 @@ class WidgetNavigationTests(RepositoryTestCase):
         self.sample = self.repository.import_fasta(str(FIXTURES / "simple.fa"))
         self.graph = self.sample[0]
         [self.locus] = self.graph.search("GGAACACA", sequence_kind="exact")
-        self.widget = self.graph.plot()
+        self.widget = self.graph.plot(renderer="text")
 
     def test_go_to_and_show_center_their_target_by_default(self):
         for name in ("go_to", "show"):
             with self.subTest(name=name):
 
                 def frame(**options):
-                    widget = self.graph.plot(rows=16, cols=30, detail="full")
+                    widget = self.graph.plot(
+                        renderer="text", rows=16, cols=30, detail="full"
+                    )
                     return getattr(widget, name)(self.locus, **options).frame
 
                 self.assertEqual(frame(), frame(center=True))
@@ -46,7 +48,9 @@ class WidgetNavigationTests(RepositoryTestCase):
         )
 
     def test_show_accepts_a_position(self):
-        self.widget = self.graph.plot(rows=16, cols=90, detail="full").hide_cursor()
+        self.widget = self.graph.plot(
+            renderer="text", rows=16, cols=90, detail="full"
+        ).hide_cursor()
         self.widget.go_to(self.locus.start, center=True)
         before = {(cell["x"], cell["y"]): cell for cell in self.widget.frame["cells"]}
 
@@ -67,7 +71,9 @@ class WidgetNavigationTests(RepositoryTestCase):
         self.widget.go_to(arm_ends, center=True)
 
     def test_show_accepts_a_superposition(self):
-        self.widget = self.graph.plot(rows=16, cols=90, detail="full").hide_cursor()
+        self.widget = self.graph.plot(
+            renderer="text", rows=16, cols=90, detail="full"
+        ).hide_cursor()
         arm_ends = gen.SuperPosition(self.locus.start, self.locus.end)
         self.widget.go_to(self.locus.start, center=True)
         before = {(cell["x"], cell["y"]): cell for cell in self.widget.frame["cells"]}
@@ -88,7 +94,9 @@ class WidgetNavigationTests(RepositoryTestCase):
         self.assertEqual({cell["bg"] for cell in changed}, {"#00cccc"})
 
     def test_show_locus_highlights_only_its_sequence_cells(self):
-        self.widget = self.graph.plot(rows=16, cols=90, detail="full").hide_cursor()
+        self.widget = self.graph.plot(
+            renderer="text", rows=16, cols=90, detail="full"
+        ).hide_cursor()
         self.widget.go_to(self.locus, center=True)
         before = {(cell["x"], cell["y"]): cell for cell in self.widget.frame["cells"]}
 
@@ -110,7 +118,9 @@ class WidgetNavigationTests(RepositoryTestCase):
         self.assertEqual(self.widget.frame["cells"], list(before.values()))
 
     def test_show_annotation_highlights_its_sequence_cells(self):
-        self.widget = self.graph.plot(rows=16, cols=90, detail="full").hide_cursor()
+        self.widget = self.graph.plot(
+            renderer="text", rows=16, cols=90, detail="full"
+        ).hide_cursor()
         annotation = gen.Annotation(self.locus, "temporary")
 
         self.widget.show(annotation, color="yellow", center=True)
@@ -137,7 +147,9 @@ class WidgetNavigationTests(RepositoryTestCase):
             name="truncated_highlight",
         )
         [locus] = graph.search("CGTACGTT", sequence_kind="exact")
-        widget = graph.plot(rows=16, cols=90, detail="compact").hide_cursor()
+        widget = graph.plot(
+            renderer="text", rows=16, cols=90, detail="compact"
+        ).hide_cursor()
         widget.go_to(locus, center=True)
         before = {(cell["x"], cell["y"]): cell for cell in widget.frame["cells"]}
 
@@ -155,7 +167,7 @@ class WidgetNavigationTests(RepositoryTestCase):
         [locus] = graph.search("cde", sequence_kind="exact")
         graph.add_annotation(locus, "bar")
 
-        widget = graph.plot().show_labels()
+        widget = graph.plot(renderer="text").show_labels()
         cells = widget.frame["cells"]
         self.assertIn("bar", "".join(cell["text"] for cell in cells))
         self.assertIn("h", [cell["text"] for cell in cells])
@@ -173,7 +185,9 @@ class WidgetLabelTests(RepositoryTestCase):
         self.graph = self.repository.import_sequence(sequence, name="labelled")
         self.locus = self.graph.region("labelled:40-60")
         self.graph.add_annotation(self.locus, self.NAME)
-        self.widget = self.graph.plot(rows=16, cols=90, detail="compact").hide_cursor()
+        self.widget = self.graph.plot(
+            renderer="text", rows=16, cols=90, detail="compact"
+        ).hide_cursor()
 
     def text(self):
         return "".join(cell["text"] for cell in self.widget.frame["cells"])
@@ -232,7 +246,7 @@ class WidgetCursorAndZoomTests(RepositoryTestCase):
         graph = self.graph = self.repository.import_sequence(self.sequence, name="long")
         self.needle = self.sequence[self.NEEDLE_START : self.NEEDLE_START + 12]
         [self.locus] = graph.search(self.needle, sequence_kind="exact")
-        self.widget = graph.plot(rows=10, cols=90)
+        self.widget = graph.plot(renderer="text", rows=10, cols=90)
 
     def cells(self):
         return {(cell["x"], cell["y"]): cell for cell in self.widget.frame["cells"]}

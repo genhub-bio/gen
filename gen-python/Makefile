@@ -6,6 +6,7 @@ VENV_PYTEST := $(VENV)/bin/pytest
 VENV_JUPYTER := $(VENV)/bin/jupyter
 VENV_PIP := $(VENV)/bin/pip
 VENV_PLAYWRIGHT := $(VENV)/bin/playwright
+RENDERER ?= image
 STUB_FILE := python/gen/gen/__init__.pyi
 DOCS_BUILD := docs/_build/html
 DOCS_SINGLE := docs/_build/singlehtml
@@ -20,7 +21,7 @@ help:
 	@echo "                        installed extension's public API (tests/*.py)"
 	@echo "  notebook-clear-output Clear outputs from example notebooks in place"
 	@echo "  notebook-test         Build via the root Makefile's 'python' target, then run notebook tests"
-	@echo "  notebook-freeze       Execute example notebooks with text graph output, clearing any that take over 5 minutes"
+	@echo "  notebook-freeze       Execute example notebooks and save their graphs as images (RENDERER=text for text and no images), clearing any that take over 5 minutes"
 	@echo "  stubs                 Regenerate the Python type stubs from the Rust annotations"
 	@echo "  stubs-check           Fail if the committed stubs are stale (leaves files untouched)"
 	@echo "  docs                  Build the Sphinx API docs into $(DOCS_BUILD), failing on any warning"
@@ -78,9 +79,10 @@ notebook-test:
 	$(MAKE) -C .. python
 	$(VENV_PYTEST) --nbmake --nbmake-timeout=120 examples/
 
-# Execute example notebooks with text graph output. Pass NOTEBOOKS to select files.
+# Execute example notebooks and save their graphs as images, or as text without any images with RENDERER=text.
+# Pass NOTEBOOKS to select files.
 notebook-freeze:
 	$(MAKE) -C .. python
-	$(VENV_PYTHON) scripts/freeze_notebooks.py $(NOTEBOOKS)
+	$(VENV_PYTHON) scripts/freeze_notebooks.py --renderer=$(RENDERER) $(NOTEBOOKS)
 
 test: notebook-clear-output bindings-test api-test notebook-test

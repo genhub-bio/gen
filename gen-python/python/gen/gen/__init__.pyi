@@ -1977,31 +1977,34 @@ class Sample:
         colors: typing.Optional[typing.Any] = None,
         show_history: builtins.bool = False,
         align_path: builtins.bool = True,
-        interactive: builtins.bool = True,
         *,
+        renderer: typing.Literal["text", "image", "widget"] | None = None,
         go_to: Position | SuperPosition | Locus | Annotation | None = None,
         scale: builtins.int = 2,
     ) -> typing.Any:
         r"""
-        Draw this sample as a widget that pages through its sequence graphs.
+        Draw this sample as an interactive widget, as text or as a PNG image.
 
-        The widget is the same as that of `SequenceGraph.plot`, with ``next_page()`` and
-        ``prev_page()`` to move between graphs. A static PNG shows the first graph.
+        The renderers are those of `SequenceGraph.plot`. The widget and the text drawing page
+        through the sample's sequence graphs with ``next_page()`` and ``prev_page()``. An image
+        shows the first graph.
 
         Parameters
         ----------
         rows : int, optional
-            Height of the view in text rows. Defaults to 12 for a widget and 24 for a static PNG.
+            Height of the view in text rows. Defaults to 24 for an image and 12 otherwise.
         cols : int, optional
-            Width of the view in text columns. Defaults to 60 for a widget and 400 for a static PNG.
+            Width of the view in text columns. Defaults to 400 for an image and 60
+            otherwise.
         colors : callable or dict or list, optional
             Colors for the annotations, as in `SequenceGraph.plot`.
         show_history : bool, default False
             Also draw the connections that edits retired, dimmed.
         align_path : bool, default True
             Draw the current path as one straight row, with variants branching above and below it.
-        interactive : bool, default True
-            Return a static PNG image of the first graph instead of a widget when ``False``.
+        renderer : {"widget", "text", "image"}, optional
+            What to return, as in `SequenceGraph.plot`. Defaults to the widget in Jupyter and
+            to text elsewhere.
         go_to : Position or SuperPosition or Locus or Annotation, optional
             Move the view to this target before drawing.
         scale : int, default 2
@@ -2010,7 +2013,14 @@ class Sample:
         Returns
         -------
         GraphWidget or TextGraphWidget or PngImage
-            The widget, or a PNG image when ``interactive=False``.
+            The drawing made by the ``"widget"``, ``"text"`` or ``"image"`` renderer.
+
+        Raises
+        ------
+        RuntimeError
+            If ``renderer="widget"`` is used outside a live Jupyter kernel.
+        ImportError
+            If the widget is drawn in Jupyter without the ``jupyter`` extra.
         """
     def __repr__(self) -> builtins.str: ...
     def copy(
@@ -2286,28 +2296,28 @@ class SequenceGraph:
         colors: typing.Optional[typing.Any] = None,
         show_history: builtins.bool = False,
         align_path: builtins.bool = True,
-        interactive: builtins.bool = True,
         *,
+        renderer: typing.Literal["text", "image", "widget"] | None = None,
         go_to: Position | SuperPosition | Locus | Annotation | None = None,
         scale: builtins.int = 2,
     ) -> typing.Any:
         r"""
-        Draw this sequence graph, as an interactive widget or a static PNG.
+        Draw this sequence graph as an interactive widget, as text or as a PNG image.
 
-        In a Jupyter notebook with the ``jupyter`` extra installed this returns the interactive
-        widget. Anywhere else, such as a terminal or a script, it returns a text widget that draws
-        the graph as text. Both have the same navigation methods, such as ``go_to()``, ``show()``
-        and ``save_png(path)``; see :doc:`/api/widgets`. ``save_png`` writes the current view to a
-        file and needs no Jupyter packages.
+        In a Jupyter notebook this returns the interactive widget, which needs the ``jupyter`` extra.
+        Anywhere else, such as a terminal, a script or an AI agent's Python session, it returns a
+        text drawing. ``renderer`` chooses one explicitly, or a PNG image. The widget and the text drawing have the same
+        navigation methods, such as ``go_to()``, ``show()`` and ``save_png(path)``; see
+        :doc:`/api/widgets`.
 
         Parameters
         ----------
         rows : int, optional
-            Height of the view in text rows. Defaults to 12 for a widget and 24 for a static PNG.
+            Height of the view in text rows. Defaults to 24 for an image and 12 otherwise.
         cols : int, optional
-            Width of the view in text columns. Defaults to 60 for a widget and 400 for a static PNG.
-            A static PNG is cropped to its content, so the wider default captures more of the graph
-            without adding blank margins.
+            Width of the view in text columns. Defaults to 400 for an image and 60
+            otherwise. An image is cropped to its content, so the wider default captures more of
+            the graph without adding blank margins.
         detail : {"minimal", "compact", "normal", "full"}, optional
             How much of each node to show. ``"minimal"`` shows the smallest representation,
             ``"compact"`` shortened nodes without annotation names, ``"normal"`` shortened nodes
@@ -2327,10 +2337,14 @@ class SequenceGraph:
         align_path : bool, default True
             Draw the current path as one straight row, with variants branching above and below it
             and annotations below the sequence. Without a current path, no row is aligned.
-        interactive : bool, default True
-            Return a static PNG image instead of a widget when ``False``.
+        renderer : {"widget", "text", "image"}, optional
+            What to return. ``"widget"`` is the interactive Jupyter widget, ``"text"`` a drawing in
+            characters to print and navigate, and ``"image"`` a PNG image that notebooks display
+            and ``save_png(path)`` writes to a file. Text and images work anywhere and need no
+            Jupyter packages. Defaults to the environment variable ``GEN_PLOT_RENDERER`` if it is
+            set, and otherwise to ``"widget"`` in Jupyter and ``"text"`` elsewhere.
         go_to : Position or SuperPosition or Locus or Annotation, optional
-            Move the view to this target before drawing, also for a static PNG.
+            Move the view to this target before drawing, with any renderer.
         scale : int, default 2
             Image pixels per screen pixel, from 1 to 8. A scale of 2 draws PNGs twice as wide and
             tall and shows them at the same size, which is sharper on high-density screens. PNGs are
@@ -2339,13 +2353,21 @@ class SequenceGraph:
         Returns
         -------
         GraphWidget or TextGraphWidget or PngImage
-            The widget, or a PNG image that notebooks display when ``interactive=False``.
+            The drawing made by the ``"widget"``, ``"text"`` or ``"image"`` renderer.
+
+        Raises
+        ------
+        RuntimeError
+            If ``renderer="widget"`` is used outside a live Jupyter kernel.
+        ImportError
+            If the widget is drawn in Jupyter without the ``jupyter`` extra.
 
         Examples
         --------
         >>> widget = graph.plot(detail="full", go_to=graph.search("CCCGGG")[0])
         >>> widget.save_png("orf.png")
-        >>> graph.plot(interactive=False)  # a PNG image
+        >>> print(graph.plot(renderer="text"))
+        >>> graph.plot(renderer="image").save_png("graph.png")
         """
     def search(
         self, query: builtins.str, sequence_kind: builtins.str = "dna"

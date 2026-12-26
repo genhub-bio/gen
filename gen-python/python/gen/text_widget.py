@@ -1,87 +1,32 @@
-"""Dependency-free textual fallback for the Gen graph viewer."""
+"""Dependency-free text drawing of a graph, behind ``plot(renderer="text")``."""
 
 from __future__ import annotations
 
 import json
 import os
-import sys
 from typing import Self
 
 from .ascii_render import frame_text
 from .png_image import PngImage
 
 
-def _in_jupyter_kernel() -> bool:
-    """Return whether this process is running inside a live Jupyter kernel."""
-    try:
-        from IPython import get_ipython
-    except ImportError:
-        return False
-    ipython = get_ipython()
-    if ipython is None:
-        return False
-    if ipython.__class__.__name__ == "ZMQInteractiveShell":
-        return True
-    return sys.platform == "emscripten" and callable(
-        getattr(ipython, "send_comm", None)
-    )
-
-
-# Shown to a notebook user who has a live kernel but installed gen without the
-# jupyter extra: the fix is one command, so the hint stays short.
-_INSTALL_HINT = (
-    "# Gen graph textual output (the optional Jupyter widget is not installed).\n"
-    "# To include the notebook widget, please reinstall as gen[jupyter].\n"
-)
-
-# Shown everywhere outside a live Jupyter kernel (plain scripts, terminals, AI
-# agent tool calls). The Jupyter extra may be installed, but no browser canvas
-# can be displayed in this session, so orient a reader to the ASCII grid.
-_TEXT_FALLBACK_HINT = (
-    "# AI agents: Gen SequenceGraph textual output below. It represents a population or\n"
-    "# library of sequences: read it left to right, where nodes are sequence fragments\n"
-    "# and solid edges are the ways fragments can be joined into full paths. A node\n"
-    "# shows its complete sequence, a truncated one with an ellipsis where sequence is\n"
-    "# omitted, or (most minimal view) just a filled circle. For an image file instead\n"
-    '# of text, call widget.save_png("plot.png"). Omit these # lines when showing the\n'
-    "# graph to a user; paste the frame in a code fence.\n"
-)
-
-# Text fallback output can occur many times in one notebook or agent session.
-# Show the orientation once, when the first frame is actually displayed, then
-# keep later frames compact. A module global naturally lasts for the current
-# Python process (and therefore the current Jupyter kernel).
-_text_fallback_hint_shown = False
-
-
-def _text_fallback_hint() -> str:
-    """Return the one-time explanation for the first displayed text frame."""
-    global _text_fallback_hint_shown
-
-    # A notebook frozen with text plots chose text on purpose, so a hint to install the
-    # widget would only mislead its readers.
-    if os.environ.get("GEN_NOTEBOOK_TEXT_OUTPUT") == "1" or _text_fallback_hint_shown:
-        return ""
-    _text_fallback_hint_shown = True
-    return _INSTALL_HINT if _in_jupyter_kernel() else _TEXT_FALLBACK_HINT
-
-
 class TextGraphWidget:
-    """A drawing of a sequence graph as text, returned by `SequenceGraph.plot` outside Jupyter.
+    """A drawing of a sequence graph as text, returned by ``plot(renderer="text")``.
 
-    It is what ``plot()`` returns in a terminal, a script or an AI agent's Python session, and in
-    Jupyter without the ``jupyter`` extra. Printing it, or ending a notebook cell with it, shows
-    the current view. Its methods change the view and return the widget, so calls can be chained,
+    It works anywhere, such as in a terminal, a script or an AI agent's Python session. Printing
+    it, or ending a notebook cell with it, shows the current view. Its methods change the view and return the widget, so calls can be chained,
     and `save_png` writes the view as an image. The interactive Jupyter widget has the same
     methods.
 
     Examples
     --------
-    >>> widget = graph.plot()
+    >>> widget = graph.plot(renderer="text")
     >>> print(widget.go_to(graph.search("GAATTC")[0]).zoom_in())
     """
 
-    def __init__(self, controller, *, colors=None, sequence_graphs=(), **kwargs):
+    def __init__(
+        self, controller, *, colors=None, sequence_graphs=(), draw=True, **kwargs
+    ):
         self._controller = controller
         self._sequence_graphs = sequence_graphs
         self._colors = colors
@@ -93,13 +38,12 @@ class TextGraphWidget:
         self.page_index = 0
         self.frame = {}
         self._load_initial_annotations()
-        self._render()
+        if draw:
+            self._render()
 
     def __repr__(self) -> str:
         """Return the current native render frame as readable plain text."""
-        return _text_fallback_hint() + frame_text(
-            self.frame, self.page_count, self.page_index
-        )
+        return frame_text(self.frame, self.page_count, self.page_index)
 
     def _load_initial_annotations(self) -> None:
         """Apply the same annotation loading policy as the interactive widget."""
@@ -221,6 +165,12 @@ class TextGraphWidget:
         >>> widget.go_to(hits[0].start, center=False)
         >>> widget.go_to(graph.annotations[0])
         """
+        self._move_to(target, center)
+        self._render()
+        return self
+
+    def _move_to(self, target, center: bool) -> None:
+        """Move the view without drawing it."""
         from gen import Annotation, Locus, SuperPosition  # noqa: PLC0415
 
         if isinstance(target, Annotation):
@@ -231,8 +181,6 @@ class TextGraphWidget:
             self._controller.go_to_pos(target.positions[0], center)
         else:
             self._controller.go_to_pos(target, center)
-        self._render()
-        return self
 
     def show(self, target, color: str | None = None, *, center: bool = True) -> Self:
         """Move the view to a target and highlight it.
@@ -331,7 +279,7 @@ class TextGraphWidget:
 
         Examples
         --------
-        >>> graph.plot(detail="full").save_png("graph.png", cols=200, scale=3)
+        >>> graph.plot(renderer="text", detail="full").save_png("graph.png", cols=200, scale=3)
         """
         image = self._render_png(cols=cols, rows=rows, scale=scale)
         with open(path, "wb") as handle:
@@ -425,3 +373,13 @@ class TextGraphWidget:
         self._controller.clear_all_annotations()
         self._render()
         return self
+
+
+def draw_image(controller, *, go_to=None, **options) -> PngImage:
+    """Draw a graph as an image, for ``plot(renderer="image")``, without also drawing it as text."""
+    widget = TextGraphWidget(controller, draw=False, **options)
+    if go_to is not None:
+        # Navigation works from a drawn layout, so there has to be one first.
+        widget._render()
+        widget._move_to(go_to, center=True)
+    return widget._render_png()

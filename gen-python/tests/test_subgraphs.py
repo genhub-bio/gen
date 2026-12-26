@@ -236,7 +236,7 @@ class ChunksTests(RepositoryTestCase):
         self.assertEqual(inherited.id, bridge.id)
         self.assertEqual(inherited.name, "bridge")
         self.assertEqual(inherited.locus, bridge.locus)
-        self.assertNotIn("..bridge", str(child.plot(detail="full")))
+        self.assertNotIn("..bridge", str(child.plot(renderer="text", detail="full")))
 
     def test_clipped_names_follow_feature_strand_and_persist_across_copies(self):
         region = self.graph[2:10]
@@ -256,7 +256,7 @@ class ChunksTests(RepositoryTestCase):
             [a.name for a in middle.annotations],
             ["..forward..", "..reverse..", "exact"],
         )
-        rendered = str(middle.plot(detail="full", rows=20))
+        rendered = str(middle.plot(renderer="text", detail="full", rows=20))
         self.assertIn("..forward..", rendered)
         self.assertIn("..reverse..", rendered)
         copied = middle.subgraph("nested", 1, 3, relabel_nodes=True)

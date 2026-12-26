@@ -13,7 +13,9 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 use crate::python_api::{
     block_group::PySequenceGraph,
-    jupyter_widget::{PlotOptions, PyGraphController, WidgetOptions, build_widget},
+    jupyter_widget::{
+        PlotOptions, PyGraphController, Renderer, WidgetOptions, build_widget, display_widget,
+    },
     repository::run_context_operation_write,
     utils::block_group_err_to_pyerr,
 };
@@ -112,25 +114,28 @@ impl PySample {
         )
     }
 
-    /// Draw this sample as a widget that pages through its sequence graphs.
+    /// Draw this sample as an interactive widget, as text or as a PNG image.
     ///
-    /// The widget is the same as that of `SequenceGraph.plot`, with ``next_page()`` and
-    /// ``prev_page()`` to move between graphs. A static PNG shows the first graph.
+    /// The renderers are those of `SequenceGraph.plot`. The widget and the text drawing page
+    /// through the sample's sequence graphs with ``next_page()`` and ``prev_page()``. An image
+    /// shows the first graph.
     ///
     /// Parameters
     /// ----------
     /// rows : int, optional
-    ///     Height of the view in text rows. Defaults to 12 for a widget and 24 for a static PNG.
+    ///     Height of the view in text rows. Defaults to 24 for an image and 12 otherwise.
     /// cols : int, optional
-    ///     Width of the view in text columns. Defaults to 60 for a widget and 400 for a static PNG.
+    ///     Width of the view in text columns. Defaults to 400 for an image and 60
+    ///     otherwise.
     /// colors : callable or dict or list, optional
     ///     Colors for the annotations, as in `SequenceGraph.plot`.
     /// show_history : bool, default False
     ///     Also draw the connections that edits retired, dimmed.
     /// align_path : bool, default True
     ///     Draw the current path as one straight row, with variants branching above and below it.
-    /// interactive : bool, default True
-    ///     Return a static PNG image of the first graph instead of a widget when ``False``.
+    /// renderer : {"widget", "text", "image"}, optional
+    ///     What to return, as in `SequenceGraph.plot`. Defaults to the widget in Jupyter and
+    ///     to text elsewhere.
     /// go_to : Position or SuperPosition or Locus or Annotation, optional
     ///     Move the view to this target before drawing.
     /// scale : int, default 2
@@ -139,8 +144,15 @@ impl PySample {
     /// Returns
     /// -------
     /// GraphWidget or TextGraphWidget or PngImage
-    ///     The widget, or a PNG image when ``interactive=False``.
-    #[pyo3(signature = (rows=None, cols=None, colors=None, show_history=false, align_path=true, interactive=true, *, go_to=None, scale=2))]
+    ///     The drawing made by the ``"widget"``, ``"text"`` or ``"image"`` renderer.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If ``renderer="widget"`` is used outside a live Jupyter kernel.
+    /// ImportError
+    ///     If the widget is drawn in Jupyter without the ``jupyter`` extra.
+    #[pyo3(signature = (rows=None, cols=None, colors=None, show_history=false, align_path=true, *, renderer=None, go_to=None, scale=2))]
     fn plot(
         slf: &Bound<'_, PySample>,
         rows: Option<u32>,
@@ -148,12 +160,14 @@ impl PySample {
         colors: Option<Py<PyAny>>,
         show_history: bool,
         align_path: bool,
-        interactive: bool,
+        #[gen_stub(override_type(type_repr = "typing.Literal['text', 'image', 'widget'] | None", imports = ("typing")))]
+        renderer: Option<&str>,
         #[gen_stub(override_type(type_repr = "Position | SuperPosition | Locus | Annotation | None", imports = ()))]
         go_to: Option<Py<PyAny>>,
         scale: usize,
     ) -> PyResult<Py<PyAny>> {
         let py = slf.py();
+        let renderer = Renderer::resolve(py, renderer)?;
         let sequence_graphs = slf.borrow().load_sequence_graphs();
         let ctrl = PyGraphController::for_sample(
             &sequence_graphs,
@@ -170,7 +184,7 @@ impl PySample {
                 rows,
                 cols,
                 colors,
-                interactive,
+                renderer,
                 go_to,
                 scale,
             },
@@ -181,10 +195,7 @@ impl PySample {
     /// IPython display hook — called when a cell ends with a Sample.
     #[gen_stub(skip)]
     fn _ipython_display_(slf: &Bound<'_, PySample>) -> PyResult<()> {
-        let py = slf.py();
-        let widget = slf.call_method0("plot")?;
-        PyModule::import(py, "IPython.display")?.call_method1("display", (widget,))?;
-        Ok(())
+        display_widget(slf.as_any())
     }
 
     fn __repr__(&self) -> String {

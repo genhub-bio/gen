@@ -164,7 +164,7 @@ class GeneralApiTests(RepositoryTestCase):
     def test_annotation_tracks_and_temporary_highlight_controls(self):
         graph = self.repository.import_genbank(str(FIXTURES / "puc19.gb"))[0]
         annotation = graph.annotations[0]
-        widget = self.graph_widget(graph.plot()._controller)
+        widget = self.graph_widget(graph.plot(renderer="text")._controller)
         names = widget.tracks
         self.assertTrue(names)
         widget.hide_all_tracks()

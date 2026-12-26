@@ -11,7 +11,7 @@ class WidgetEditingTests(RepositoryTestCase):
         self.sample = self.repository.import_fasta(str(FIXTURES / "simple.fa"))
         self.graph = self.sample[0]
         [self.locus] = self.graph.search("GGAACACA", sequence_kind="exact")
-        self.widget = self.graph.plot()
+        self.widget = self.graph.plot(renderer="text")
 
     def test_go_to_accepts_a_superposition(self):
         alternative = self.graph.add_variant(
@@ -27,7 +27,9 @@ class WidgetEditingTests(RepositoryTestCase):
             (self.locus.start, self.locus.end), "TTTT"
         ).locus
         positions = gen.SuperPosition(alternative.end, self.locus.start)
-        self.widget = self.graph.plot(rows=16, cols=90, detail="full").hide_cursor()
+        self.widget = self.graph.plot(
+            renderer="text", rows=16, cols=90, detail="full"
+        ).hide_cursor()
 
         self.widget.show(positions, color="cyan", center=True)
         highlighted = [

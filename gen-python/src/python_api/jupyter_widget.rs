@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, env};
 
 pub(crate) use r#gen::views::graph_session::PlotOptions;
 use r#gen::views::{
@@ -360,11 +360,9 @@ fn page_ref_for_sequence_graph(sg: &PySequenceGraph, options: PlotOptions) -> Py
     ))
 }
 
-/// Controller backing a `GraphWidget`.
+/// Controller backing the drawings returned by `sg.plot()` and `sample.plot()`.
 ///
-/// Not intended for direct use from Python — users should call
-/// `repo.plot(sg)`, `sg.plot()`, or `sample.plot()`, all of which return a
-/// `GraphWidget`.
+/// Not intended for direct use from Python.
 ///
 /// Pages through one or more sequence graphs; a plain single-graph widget is
 /// just the common case of one page, with the page index hidden from the
@@ -759,6 +757,55 @@ fn static_viewport(rows: Option<u32>, cols: Option<u32>) -> (u32, u32) {
     (rows.unwrap_or(STATIC_ROWS), cols.unwrap_or(STATIC_COLS))
 }
 
+/// What `plot` returns, named by its `renderer` argument.
+///
+/// Asking for a widget that cannot be shown is an error that names the other renderers, so scripts
+/// and AI agents learn what to ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Renderer {
+    /// A navigable drawing in characters, which works anywhere.
+    Text,
+    /// A detached PNG.
+    Image,
+    /// The interactive notebook widget, which needs a live Jupyter kernel.
+    Widget,
+}
+
+/// Names the renderer of plots that do not name one. It lets a notebook written for the widget be
+/// executed with text drawings, as `make notebook-freeze RENDERER=text` does.
+const RENDERER_VARIABLE: &str = "GEN_PLOT_RENDERER";
+
+impl Renderer {
+    /// Resolve the `renderer` argument: the caller's choice, then the environment, then the widget
+    /// in a live Jupyter kernel and text anywhere else.
+    pub(crate) fn resolve(py: Python<'_>, argument: Option<&str>) -> PyResult<Self> {
+        if let Some(name) = argument {
+            return Self::parse(name, "renderer");
+        }
+        if let Ok(name) = env::var(RENDERER_VARIABLE)
+            && !name.is_empty()
+        {
+            return Self::parse(&name, RENDERER_VARIABLE);
+        }
+        let in_kernel: bool = py
+            .import("gen._renderers")?
+            .call_method0("in_jupyter_kernel")?
+            .extract()?;
+        Ok(if in_kernel { Self::Widget } else { Self::Text })
+    }
+
+    fn parse(name: &str, setting: &str) -> PyResult<Self> {
+        match name {
+            "text" => Ok(Self::Text),
+            "image" => Ok(Self::Image),
+            "widget" => Ok(Self::Widget),
+            _ => Err(PyValueError::new_err(format!(
+                "{setting} must be \"text\", \"image\" or \"widget\", got {name:?}"
+            ))),
+        }
+    }
+}
+
 /// Presentation options shared by graph and sample plots.
 pub(crate) struct WidgetOptions {
     /// Viewport height in cells; absent values use the presentation's default.
@@ -767,15 +814,15 @@ pub(crate) struct WidgetOptions {
     pub cols: Option<u32>,
     /// Optional annotation color mapping or callback.
     pub colors: Option<Py<PyAny>>,
-    /// Return a navigable widget instead of a detached PNG.
-    pub interactive: bool,
+    /// What to return: a text drawing, a detached PNG or the notebook widget.
+    pub renderer: Renderer,
     /// Initial navigation target, dispatched through the widget's shared API.
     pub go_to: Option<Py<PyAny>>,
     /// Image pixels per logical pixel in the widget's PNGs.
     pub scale: usize,
 }
 
-/// Instantiate a widget or render a static PNG from a controller and optional viewport.
+/// Instantiate a text or notebook widget, or render a static PNG, from a controller and optional viewport.
 /// Shared by `PySequenceGraph::plot` and `PySample::plot`.
 pub(crate) fn build_widget(
     py: Python<'_>,
@@ -787,24 +834,17 @@ pub(crate) fn build_widget(
         rows,
         cols,
         colors,
-        interactive,
+        renderer,
         go_to,
         scale,
     } = options;
     let scale = validated_png_scale(scale).map_err(session_error)?;
-    let gen_module = py.import("gen")?;
-    let widget_class = if interactive {
-        gen_module.getattr("GraphWidget")?
-    } else {
-        gen_module.getattr("TextGraphWidget")?
-    };
-    // Interactive defaults stay on the Python widget classes, which the terminal
-    // text fallback shares. Only the static path overrides them.
-    let (rows, cols) = if interactive {
-        (rows, cols)
-    } else {
+    // The default size of both widgets stays on their Python classes. Only an image overrides it.
+    let (rows, cols) = if renderer == Renderer::Image {
         let (rows, cols) = static_viewport(rows, cols);
         (Some(rows), Some(cols))
+    } else {
+        (rows, cols)
     };
     let kwargs = PyDict::new(py);
     if let Some(r) = rows {
@@ -818,15 +858,34 @@ pub(crate) fn build_widget(
     }
     kwargs.set_item("sequence_graphs", sequence_graphs.to_vec())?;
     kwargs.set_item("scale", scale)?;
+    let widget_class = match renderer {
+        Renderer::Widget => py
+            .import("gen._renderers")?
+            .call_method0("interactive_widget_class")?,
+        Renderer::Text => py.import("gen.text_widget")?.getattr("TextGraphWidget")?,
+        Renderer::Image => {
+            kwargs.set_item("go_to", go_to)?;
+            let image = py
+                .import("gen.text_widget")?
+                .getattr("draw_image")?
+                .call((ctrl,), Some(&kwargs))?;
+            return Ok(image.into());
+        }
+    };
     let widget = widget_class.call((ctrl,), Some(&kwargs))?;
     if let Some(target) = go_to {
         widget.call_method1("go_to", (target,))?;
     }
-    if interactive {
-        Ok(widget.into())
-    } else {
-        Ok(widget.call_method0("_render_png")?.into())
-    }
+    Ok(widget.into())
+}
+
+/// Show the plot of a graph or sample that ends a notebook cell or an IPython prompt.
+pub(crate) fn display_widget(source: &Bound<'_, PyAny>) -> PyResult<()> {
+    let py = source.py();
+    let widget = source.call_method0("plot")?;
+    py.import("IPython.display")?
+        .call_method1("display", (widget,))?;
+    Ok(())
 }
 
 #[cfg(test)]
