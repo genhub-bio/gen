@@ -1,6 +1,6 @@
 ---
 name: gen-sequences
-description: Use for any task that reads, edits, designs, compares or tracks DNA, RNA or protein sequences in Python - plasmids, genomes, constructs, variants (VCF), annotations (GenBank, GFF, BED), FASTA/GenBank/GFA files, combinatorial or pooled libraries, branches, history, cloning and syncing - or whenever a `.gen` directory exists. Gen (the `gen` Python package) stores sequences as version-controlled graphs, so import, edit, branch, compare and export through Gen. Do NOT export to FASTA and edit with Biopython, sed or string slicing; that loses history, annotations and alternatives. If `import gen` fails, run `python -m pip install gen`.
+description: Use for any task that reads, edits, designs, compares or tracks DNA, RNA or protein sequences in Python - plasmids, genomes, constructs, variants (VCF), annotations (GenBank, GFF, BED), FASTA/GenBank/GFA files, combinatorial or pooled libraries, reverse translation, codon optimization with DNA Chisel, branches, history, cloning and syncing - or whenever a `.gen` directory exists. Gen (the `gen` Python package) stores sequences as version-controlled graphs, so import, edit, branch, compare and export through Gen. Do NOT export to FASTA and edit with Biopython, sed or string slicing; that loses history, annotations and alternatives. If `import gen` fails, run `python -m pip install gen`.
 ---
 
 # Gen sequences
@@ -11,10 +11,11 @@ description: Use for any task that reads, edits, designs, compares or tracks DNA
 python -c "import gen" || python -m pip install gen     # same interpreter you will run scripts with
 ```
 
-Use `python -m pip`, not bare `pip`, so the package lands in the interpreter that runs your
-code. The `gen[jupyter]` extra is only for notebooks. If Gen cannot be installed (no network
-or no permission), tell the user. Do not reimplement its operations with Biopython, `sed` or
-string slicing.
+Use `python -m pip` with the interpreter that runs your code. For interactive notebook
+widgets install `python -m pip install "gen[jupyter]"`. For reverse translation with
+DNA Chisel use `python -m pip install "gen[codon]"`. For both use
+`python -m pip install "gen[all]"`. If Gen cannot be installed, tell the user.
+Do not reimplement its operations with Biopython, `sed` or string slicing.
 
 ## The model
 
@@ -23,18 +24,27 @@ so edit through Gen and read the result back as strings. Do not export to FASTA,
 with `sed`/Biopython/string slicing and re-import: that loses history, annotations and
 alternatives. Biopython is fine for parsing records you then hand to `repo.import_sequence()`.
 
-A **sequence graph can hold many sequences**: after a library import, `stack=True` edit or
-VCF, one graph has many paths. `graph.all_sequences()` returns every distinct path as a `Sequence`
-(`str(sequence)` is its bases). It builds the whole list, so avoid it on very large libraries. `locus.sequence` is the string for one region. A `Sample`
+A **sequence graph can hold many sequences**. A library import, `add_variant()` call or
+VCF update can introduce many paths. `graph.all_sequences()` returns one `Sequence`
+per distinct spelling. Read its bases with `str(sequence)`. Gen builds the whole list,
+so avoid it on very large libraries. `locus.sequence` is the string for one region. A `Sample`
 is a repository-bound, live view of graphs sharing a sample name and collection. Its list accessors
 query current membership; each iteration uses the graphs present when it starts. A `Repository`
 holds graph data, collections, branches and history.
 
+Use `repo.get_sample(name)` for a sample that already has graphs. Before the first
+import, `repo.new_sample(name)` gives you an empty view without reserving the name.
+Both checks are scoped to the selected collection. Read `repo.samples` for populated
+samples and `repo.branches` for branch objects. Both are properties.
+
 Before using a method you have not used, check its real signature. Do not guess method
 names, argument names or return types.
 
-1. One method: `help(gen.Repository.update_with_vcf)`.
-2. The whole API at a glance: read the installed type stub.
+1. Inspect a method with `help(gen.SequenceGraph.replace)`. For workspace selection
+   and VCF sample handling, see the verified examples in [version-control.md](references/version-control.md)
+   and [files.md](references/files.md).
+2. For the compiled classes, read the installed type stub. For widget methods, use
+   `help(type(widget))`. The widgets are implemented in Python.
    ```bash
    find "$(python -c 'import gen, pathlib; print(pathlib.Path(gen.__file__).parent)')" -name '*.pyi'
    ```
@@ -50,26 +60,36 @@ loci so alternatives and annotations survive. Use strings only to inspect the re
 |---|---|
 | load or save sequence files (FASTA, GenBank, GFA, VCF, GFF/BED, library CSV), or keep a non-sequence file | [references/files.md](references/files.md) |
 | search or inspect sequence, navigate nodes and routes | [positions.md](references/positions.md) |
-| edit, apply variants, translate, annotate or build a combinatorial library | [design.md](references/design.md) and [positions.md](references/positions.md) |
-| extract, chunk, stitch, splice or plan assembly | [assembly.md](references/assembly.md) in addition to both editing references |
+| edit, apply variants, translate DNA to protein, annotate or build a combinatorial library | [design.md](references/design.md) and [positions.md](references/positions.md) |
+| reverse translate a protein graph or library, optimize codons, project selected paths onto DNA or use DNA Chisel constraints and objectives | [codon-optimization.md](references/codon-optimization.md) for the `gen[codon]` install check and examples |
+| plan molecular cloning (Golden Gate, Gibson assembly or homologous recombination) | [Plan a library assembly](references/assembly.md#plan-a-library-assembly) in addition to both editing references |
+| extract, chunk, stitch or splice graphs | [assembly.md](references/assembly.md) in addition to both editing references |
 | branch, merge, undo, inspect history, clone, push or pull | [references/version-control.md](references/version-control.md) |
 | show or inspect a graph, or give the user a picture of one | [references/visualize.md](references/visualize.md) |
 | run `gen` shell commands, or do something only the CLI offers | [references/cli.md](references/cli.md) |
 
-Minimal end-to-end shape:
+This example assumes a fresh workspace and a FASTA record named `vector` with at least
+eight bases. Pass the directory containing `.gen` to `Repository`. With no argument it
+opens or initializes the current directory, even inside another workspace.
 
 ```python
 import gen
 
-repo = gen.Repository("workspace")                          # open or create
-sample = repo.import_fasta("plasmid.fa", sample="parent")   # files.md
-repo.checkout("swap-promoter", create=True, exist_ok=True)  # version-control.md
-design = sample.copy("design")                              # design.md
-graph = design[0]
-locus = graph.replace("vector:4-8", "ACAC", message="swap motif")
-print(graph.plot())                                         # visualize.md
-graph.export_fasta("design.fa")                             # files.md (whole sample)
+repo = gen.Repository("workspace")
+repo.import_fasta("plasmid.fa", sample="parent")  # commit the baseline before branching
+repo.checkout("swap-promoter", create=True)
+sample = repo.get_sample("parent")
+with repo.transaction("Swap promoter in design"):
+    design = sample.copy("design")
+    graph = design["vector"]
+    allele = graph.replace((graph[4], graph[7]), "ACAC")
+    assert allele.locus.sequence == "ACAC"
+print(graph.plot(renderer="text"))
+graph.export_fasta("design.fa")  # whole sample
 ```
+
+The baseline import is a separate history entry. Checkout happens before the design
+transaction. The copy, edit and check belong together. Export only after commit.
 
 For [assembly](references/assembly.md), keep one design’s name across separate samples
 when splitting for buildability. Name independent components separately. Use `splice()`
@@ -77,35 +97,53 @@ when a destination keeps its identity and `stitch()` when peers form a new graph
 
 ## Rules that prevent mistakes
 
-- For library imports and updates, use `merge_ends=True` to share common ends at internal column
-  boundaries. A part annotation can span several nodes. See [design.md](references/design.md).
+- For [library assembly](references/assembly.md#plan-a-library-assembly), consider
+  `merge_ends=True` at design time. Inspect `mandatory_nodes()` on the intended routes
+  and count distinct sequences per piece. A part annotation can span several nodes.
 
-- Coordinates are `"<name>:<start>-<end>"`, 0-based, half-open. `locus.end()` is the last
+- Coordinates are `"<name>:<start>-<end>"`, 0-based, half-open. `locus.end` is the last
   *included* base. `graph.locus()` excludes an integer end but includes a position end.
-  `graph.start()` and `graph.end()` sit outside the bases. Use `Locus`/`Position` objects as targets after edits.
-- Insert takes keyword `before=` or `after=` positions, not both. Choose routes by combining
-  positions into a `SuperPosition` with `|`. Replace a span between positions instead of inserting.
-- `stack=True` keeps original routes as alternatives; default edits supersede them. An edit
-  applies to every route through its coordinates. Inserting before the first or after the last
-  base of a stacked edit's original sequence raises `ValueError`, since the alternative shares
-  those points; insert inside it or at the alternative's ends.
+  `graph.start` and `graph.end` cover every first and last base. `graph.source` and
+  `graph.sink` sit outside the bases.
+- `replace()`, `delete()`, `add_variant()` and `add_bypass()` take a single `Position`
+  or an **inclusive** `(start, end)` tuple of positions or superpositions.
+  Use `graph.replace(p, "A")` for one base. For a locus, pass `(locus.start, locus.end)`.
+- `insert()` and `add_insertion()` take `before=`, `after=`, or both. Each named position
+  needs an adjacent match. Gen resolves shared junctions as needed.
+- These six edits return an `Allele`. Read `.locus` for introduced bases or `.span` for
+  the requested deletion or bypass. To annotate introduced bases, pass `allele.locus` to
+  `graph.add_annotation()`. Deletions cannot be annotated.
+- A `SuperPosition` acts as one boundary, whether built with `|` or returned by a walk.
+  One insertion joins every selected source to every selected destination through one
+  node. Replacement and deletion can also join previously separate flanks. Use separate
+  calls to preserve independent pairings. See [positions.md](references/positions.md).
+- Use `add_variant`, `add_insertion`, `add_bypass` or `add_subgraph` to retain original routes.
+- To [attach a library](references/assembly.md#replace-a-span-or-insert-a-library),
+  import it in a separate sample with `repo.import_library()` or `repo.import_library_files()`.
+  Set `merge_ends` on import. Use `graph.splice()` for replacement or insertion and
+  `graph.add_subgraph()` to keep the original routes. Both take exclusive forward
+  flanks, edit in place and return `None`.
 - Graph-level exports cover the **whole sample**, not only that graph.
-- Mutating calls record operations automatically in SQLite autocommit mode. Use
-  `repo.transaction()` or `graph.transaction()` to group edits, imports or updates into one history
-  entry on successful exit; nested transactions use SQLite savepoints, and exceptions or
-  `transaction.rollback()` roll back the active scope. See
-  [references/version-control.md](references/version-control.md). `repo.get_operations()` is the
-  committed audit trail.
+- Group each design step, including `sample.copy()`, edits, annotations and checks, in
+  `with repo.transaction("Describe the design") as transaction:`. Use handles from
+  that repository connection. Normal exit commits the step as one history entry.
+  Let exceptions leave the block to roll it back. A standalone edit commits immediately.
+- For a trial, put `transaction.rollback()` last inside the block. Rerun without that
+  line to keep the result. Use `transaction.commit("...")` last only to override the
+  message. Without `with`, forgetting to commit before the process ends silently loses
+  the edits. Python skips `assert` under `-O`, so use explicit checks that raise for
+  scripts that may run with optimization. See [repository transactions](references/version-control.md#repository-transactions).
 - `graph.region()` does not mutate. `sample.copy()` records an operation by default but leaves the
   original sample untouched. Inspect the return type before chaining:
-  VCF updates return `list[Sample]`, most other updates return one `Sample`.
-- Cells that mutate fail when re-run ("already exists"). `import_sequence(..., exist_ok=True)` can
-  reuse an existing graph only when its sequence matches. `sample.copy()` errors if its destination
-  name already exists; `checkout(..., create=True, exist_ok=True)` switches to the existing branch.
+  VCF updates return `list[Sample]`. Other file updates return one `Sample`.
+- Re-running edits can apply them twice. Reusing names can also fail.
+  `import_sequence(..., exist_ok=True)` reuses a graph only for a single matching
+  sequence and, if supplied, a matching type. `sample.copy()` requires a new name.
+  `checkout(..., create=True, exist_ok=True)` switches to an existing branch.
 - Don't switch to the CLI after a `TypeError`; check the signature with `help()` or the stub.
 - Python is the default. Use the CLI only for what Python lacks (`gen diff`, `gen view-diff`,
   patches, `gen transform`, `gen propagate-annotations`), or when the user wants shell
-  commands or Python is unavailable. `references/cli.md` maps every CLI command to its Python
-  call and has the command recipes. Both work on the same `.gen` workspace.
+  commands or Python is unavailable. `references/cli.md` maps common commands to Python
+  and gives shell recipes. Both work on the same `.gen` workspace.
 - Gen exposes sequence context; primer thermodynamics, specificity and functional predictions
   need domain tools.
