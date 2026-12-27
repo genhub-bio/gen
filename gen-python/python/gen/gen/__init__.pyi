@@ -2863,55 +2863,58 @@ class SequenceGraph:
         --------
         >>> promoter = graph.add_annotation(graph.locus(0, 35), "promoter", track="parts")
         """
-    def translate_annotation(
+    def translate(
         self,
-        region: str | Annotation | None = None,
-        output_collection: typing.Optional[builtins.str] = None,
-        name: typing.Optional[builtins.str] = None,
+        start: typing.Optional[Position] = None,
+        *,
         strand: typing.Optional[builtins.str] = None,
         frame: builtins.int = 0,
         codon_table: builtins.int = 1,
-        start: typing.Optional[builtins.int] = None,
+        name: typing.Optional[builtins.str] = None,
+        output_collection: typing.Optional[builtins.str] = None,
     ) -> SequenceGraph:
         r"""
-        Translate a coding sequence into a new protein sequence graph.
+        Translate the whole graph or start at one base and follow every route from it.
 
-        Translation starts at ``start``, or at the start of ``region``, and reads codon by codon to
-        the first in-frame stop codon. Variants inside the coding sequence become variants of the
-        protein, so a graph with alternative alleles translates into a protein graph with the
-        alternative amino acids. The protein graph is added to this graph's sample.
+        Each route ends at its first in-frame stop (included as ``*``) or the graph boundary.
+        A frameshift can therefore shorten one protein and extend another. Translation from
+        ``feature.locus.start`` follows the graph past the feature's end if necessary and
+        does not splice separate segments.
 
         Parameters
         ----------
-        region : str or Annotation, optional
-            What to translate. A string names a path of this sequence graph or, failing that, one of
-            its annotations. An `Annotation` from `annotations` is used directly. When omitted, the
-            whole graph is translated from ``start``.
+        start : Position, optional
+            First base to read, on its own strand. Omit to include every starting branch.
+            ``graph[0]`` selects only the first base of the current path.
+        strand : {"forward", "reverse"}, optional
+            Direction for whole-graph translation. Defaults to forward.
+        frame : {0, 1, 2}, default 0
+            Number of bases already read in the initial codon. Skip any incomplete codon.
+        codon_table : int, default 1
+            NCBI genetic code number.
+        name : str, optional
+            Name of the protein graph. Defaults to ``"{graph.name} (protein)"``.
         output_collection : str, optional
             Collection for the protein graph. Defaults to this graph's collection.
-        name : str, optional
-            Name of the protein graph. Defaults to ``"{region} (protein)"``.
-        strand : {"forward", "reverse"}, optional
-            Strand to read. Inferred from the annotation when omitted.
-        frame : {0, 1, 2}, default 0
-            Reading frame offset from the start.
-        codon_table : int, default 1
-            NCBI genetic code number. 1 is the standard code, 11 the bacterial and plastid code.
-        start : int, optional
-            0-based coordinate along the current path to start from. Defaults to 0, and is ignored
-            when ``region`` names an annotation, which supplies its own start.
 
         Returns
         -------
         SequenceGraph
-            The protein sequence graph.
+            A new protein graph stored in the same sample.
+
+        Raises
+        ------
+        TypeError
+            If ``start`` is a `SuperPosition` or any other value besides a single `Position` or None.
+        ValueError
+            If the start is a graph terminal, the base cannot be found, or both
+            ``start`` and ``strand`` are given.
 
         Examples
         --------
-        >>> bla = graph.get_annotation("bla", kind="gene")
-        >>> protein = graph.translate_annotation(bla)
-        >>> protein.all_sequences()[0].sequence[:10]
-        'MSIQHFRVAL'
+        >>> protein = graph.translate()
+        >>> gene = graph.get_annotation("bla", kind="gene")
+        >>> protein = graph.translate(start=gene.locus.start, name="Bla")
         """
     def resolve_junctions(
         self,

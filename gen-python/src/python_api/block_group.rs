@@ -9,10 +9,9 @@ use r#gen::{
     core::HashId,
     exports::{fasta::export_fasta, genbank::export_genbank, gfa::export_gfa},
     graphs::{
+        NodePoint,
         graph_search::{GenGraphMatcher, SeedIndex, SequenceKind},
-        translation::{
-            TranslationError, translate_annotation, translate_block_group, translate_from_path,
-        },
+        translation::{TranslationError, translate_block_group, translate_from_position},
     },
     views::{
         annotation_files::load_annotation_file_entries,
@@ -106,12 +105,14 @@ where
     run_context_operation_write(
         context,
         |_| {
-            let protein_block_group =
-                translate().map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+            let protein_block_group = translate().map_err(|error| match error {
+                TranslationError::NodeError(_) => PyValueError::new_err(error.to_string()),
+                _ => PyRuntimeError::new_err(error.to_string()),
+            })?;
             let operation_summary = OperationSummary::new(
                 OperationInfo {
                     files: vec![],
-                    description: "translate annotation".to_string(),
+                    description: "translate sequence graph".to_string(),
                 },
                 format!(
                     " {}: protein sequence graph derived from {label}",
@@ -1527,136 +1528,85 @@ impl PySequenceGraph {
         )
     }
 
-    /// Translate a coding sequence into a new protein sequence graph.
+    /// Translate the whole graph or start at one base and follow every route from it.
     ///
-    /// Translation starts at ``start``, or at the start of ``region``, and reads codon by codon to
-    /// the first in-frame stop codon. Variants inside the coding sequence become variants of the
-    /// protein, so a graph with alternative alleles translates into a protein graph with the
-    /// alternative amino acids. The protein graph is added to this graph's sample.
+    /// Each route ends at its first in-frame stop (included as ``*``) or the graph boundary.
+    /// A frameshift can therefore shorten one protein and extend another. Translation from
+    /// ``feature.locus.start`` follows the graph past the feature's end if necessary and
+    /// does not splice separate segments.
     ///
     /// Parameters
     /// ----------
-    /// region : str or Annotation, optional
-    ///     What to translate. A string names a path of this sequence graph or, failing that, one of
-    ///     its annotations. An `Annotation` from `annotations` is used directly. When omitted, the
-    ///     whole graph is translated from ``start``.
+    /// start : Position, optional
+    ///     First base to read, on its own strand. Omit to include every starting branch.
+    ///     ``graph[0]`` selects only the first base of the current path.
+    /// strand : {"forward", "reverse"}, optional
+    ///     Direction for whole-graph translation. Defaults to forward.
+    /// frame : {0, 1, 2}, default 0
+    ///     Number of bases already read in the initial codon. Skip any incomplete codon.
+    /// codon_table : int, default 1
+    ///     NCBI genetic code number.
+    /// name : str, optional
+    ///     Name of the protein graph. Defaults to ``"{graph.name} (protein)"``.
     /// output_collection : str, optional
     ///     Collection for the protein graph. Defaults to this graph's collection.
-    /// name : str, optional
-    ///     Name of the protein graph. Defaults to ``"{region} (protein)"``.
-    /// strand : {"forward", "reverse"}, optional
-    ///     Strand to read. Inferred from the annotation when omitted.
-    /// frame : {0, 1, 2}, default 0
-    ///     Reading frame offset from the start.
-    /// codon_table : int, default 1
-    ///     NCBI genetic code number. 1 is the standard code, 11 the bacterial and plastid code.
-    /// start : int, optional
-    ///     0-based coordinate along the current path to start from. Defaults to 0, and is ignored
-    ///     when ``region`` names an annotation, which supplies its own start.
     ///
     /// Returns
     /// -------
     /// SequenceGraph
-    ///     The protein sequence graph.
+    ///     A new protein graph stored in the same sample.
+    ///
+    /// Raises
+    /// ------
+    /// TypeError
+    ///     If ``start`` is a `SuperPosition` or any other value besides a single `Position` or None.
+    /// ValueError
+    ///     If the start is a graph terminal, the base cannot be found, or both
+    ///     ``start`` and ``strand`` are given.
     ///
     /// Examples
     /// --------
-    /// >>> bla = graph.get_annotation("bla", kind="gene")
-    /// >>> protein = graph.translate_annotation(bla)
-    /// >>> protein.all_sequences()[0].sequence[:10]
-    /// 'MSIQHFRVAL'
-    #[pyo3(signature = (region=None, output_collection=None, name=None, strand=None, frame=0, codon_table=1, start=None))]
-    #[expect(clippy::too_many_arguments, reason = "mirrors underlying API")]
-    fn translate_annotation(
+    /// >>> protein = graph.translate()
+    /// >>> gene = graph.get_annotation("bla", kind="gene")
+    /// >>> protein = graph.translate(start=gene.locus.start, name="Bla")
+    #[pyo3(signature = (start=None, *, strand=None, frame=0, codon_table=1, name=None, output_collection=None))]
+    fn translate(
         &self,
-        #[gen_stub(override_type(type_repr = "str | Annotation | None", imports = ()))]
-        region: Option<Bound<'_, PyAny>>,
-        output_collection: Option<&str>,
-        name: Option<&str>,
+        start: Option<PyRef<'_, PyPosition>>,
         strand: Option<&str>,
         frame: u8,
         codon_table: u8,
-        start: Option<i64>,
+        name: Option<&str>,
+        output_collection: Option<&str>,
     ) -> PyResult<PySequenceGraph> {
-        let ctx = self.require_context("translate_annotation()")?;
-        let conn = ctx.graph().conn();
-
-        let out_collection = output_collection.unwrap_or(&self.collection_name);
-
-        let params = build_translation_params(out_collection, name, strand, frame, codon_table)?;
-
-        let protein_bg = match region {
-            None => {
-                let label = self.name.clone();
-                let bg_id = self.id;
-                if let Some(start) = start {
-                    run_translation_operation(ctx, &label, || {
-                        translate_from_path(conn, ctx.workspace(), &bg_id, start, params)
-                    })
-                } else {
-                    run_translation_operation(ctx, &label, || {
-                        translate_block_group(conn, ctx.workspace(), &bg_id, params)
-                    })
-                }
+        if start.is_some() && strand.is_some() {
+            return Err(PyValueError::new_err(
+                "start already specifies the reading direction, omit strand",
+            ));
+        }
+        let context = self.require_context("translate()")?;
+        let conn = context.graph().conn();
+        let workspace = context.workspace();
+        let params = build_translation_params(
+            output_collection.unwrap_or(&self.collection_name),
+            name,
+            strand,
+            frame,
+            codon_table,
+        )?;
+        let protein = run_translation_operation(context, &self.name, || match start {
+            Some(start) => {
+                let position = start.position;
+                let point = NodePoint {
+                    id: position.node_id,
+                    coordinate: position.coordinate,
+                    strand: position.strand,
+                };
+                translate_from_position(conn, workspace, &self.id, &point, params)
             }
-            Some(region) => {
-                if let Ok(ann) = region.extract::<PyRef<PyAnnotation>>() {
-                    let annotation = ann.inner.clone();
-                    run_translation_operation(ctx, &annotation.name, || {
-                        translate_annotation(
-                            conn,
-                            ctx.workspace(),
-                            &annotation,
-                            Some(&self.id),
-                            params,
-                        )
-                    })
-                } else if let Ok(region_str) = region.extract::<&str>() {
-                    // Resolution scoped to self: named path first, then annotation in lineage.
-                    let path = BlockGroup::get_path_by_name(conn, &self.id, region_str)
-                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-
-                    if path.is_some() {
-                        let coordinate = start.unwrap_or(0);
-                        run_translation_operation(ctx, region_str, || {
-                            translate_from_path(conn, ctx.workspace(), &self.id, coordinate, params)
-                        })
-                    } else {
-                        let annotation = Annotation::query_with_lineage(
-                            conn,
-                            &self.collection_name,
-                            &self.sample_name,
-                            &self.name,
-                        )
-                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
-                        .into_iter()
-                        .find(|a| a.name.eq_ignore_ascii_case(region_str))
-                        .ok_or_else(|| {
-                            PyRuntimeError::new_err(format!(
-                                "no path or annotation named '{region_str}' in sequence graph '{}'",
-                                self.name
-                            ))
-                        })?;
-
-                        run_translation_operation(ctx, region_str, || {
-                            translate_annotation(
-                                conn,
-                                ctx.workspace(),
-                                &annotation,
-                                Some(&self.id),
-                                params,
-                            )
-                        })
-                    }
-                } else {
-                    return Err(PyRuntimeError::new_err(
-                        "region must be a string or Annotation object",
-                    ));
-                }
-            }
-        }?;
-
-        Ok(self.to_py_block_group(protein_bg))
+            None => translate_block_group(conn, workspace, &self.id, params),
+        })?;
+        Ok(self.to_py_block_group(protein))
     }
 }
 

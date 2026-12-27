@@ -505,7 +505,7 @@ class TransactionTests(RepositoryTestCase):
         head = self.repository.current_branch.head
 
         with self.repository.transaction() as transaction:
-            protein_graph = dna_graph.translate_annotation(name="gene protein")
+            protein_graph = dna_graph.translate(name="gene protein")
             self.assertEqual(self.sequence(protein_graph), "*")
             [pending_protein] = self.repository.get_sequence_graphs(
                 name="gene protein", sample="translation"
