@@ -17,6 +17,7 @@ pub mod jupyter_widget;
 pub mod locus;
 pub mod position;
 pub mod repository;
+mod reverse_translation;
 pub mod sample;
 pub mod sequence;
 pub(crate) mod subgraph;

@@ -137,7 +137,8 @@ impl CodonTable {
         })
     }
 
-    fn translate_codon(&self, codon: &[u8]) -> u8 {
+    /// Translate the first triplet, returning `X` for incomplete or ambiguous input.
+    pub fn translate_codon(&self, codon: &[u8]) -> u8 {
         if codon.len() < 3 {
             return b'X';
         }

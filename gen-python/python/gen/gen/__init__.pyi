@@ -2,6 +2,7 @@
 # ruff: noqa: E501, F401, F403, F405
 
 import builtins
+import collections.abc
 import os
 import pathlib
 import typing
@@ -1209,6 +1210,7 @@ class Repository:
         collection: typing.Optional[builtins.str] = None,
         *,
         exist_ok: builtins.bool = False,
+        sequence_type: typing.Optional[builtins.str] = None,
     ) -> SequenceGraph:
         r"""
         Add one sequence, given in Python, as a new sequence graph.
@@ -1232,7 +1234,10 @@ class Repository:
             Collection to add it to. Defaults to the repository's default collection.
         exist_ok : bool, default False
             If the sample already holds a graph of this name with exactly this sequence, return it
-            instead of raising.
+            instead of raising. An explicitly supplied sequence type must also match.
+        sequence_type : str, optional
+            Molecule type to store with the sequence. Defaults to ``"DNA"``.
+            Use ``"AA"`` for a protein.
 
         Returns
         -------
@@ -1251,6 +1256,7 @@ class Repository:
         >>> from Bio.SeqRecord import SeqRecord
         >>> from Bio.Seq import Seq
         >>> graph = repo.import_sequence(SeqRecord(Seq("ATGAAATAG"), id="orf1"), sample="designs")
+        >>> protein = repo.import_sequence("MKKW", name="toy", sequence_type="AA")
         """
     def import_reference_sequence(
         self,
@@ -2915,6 +2921,116 @@ class SequenceGraph:
         >>> protein = graph.translate()
         >>> gene = graph.get_annotation("bla", kind="gene")
         >>> protein = graph.translate(start=gene.locus.start, name="Bla")
+        """
+    def reverse_translate(
+        self,
+        *,
+        constraints: collections.abc.Iterable[typing.Any] | None = None,
+        objectives: collections.abc.Iterable[typing.Any] | None = None,
+        codon_table: builtins.int = 1,
+        output_collection: typing.Optional[builtins.str] = None,
+        name: typing.Optional[builtins.str] = None,
+        seed: typing.Optional[builtins.int] = None,
+    ) -> SequenceGraph:
+        r"""
+        Reverse translate a protein graph into DNA with DNA Chisel.
+
+        Install the optional dependency with ``python -m pip install "gen[codon]"``.
+        Gen preserves the amino acid sequence on each route. It optimizes the
+        current path first. Without a live current path, it favors chromosome-zero
+        edges, then fewer edges. Shared residues keep their assigned codons as
+        Gen covers remaining residues and deletions with representative paths.
+
+        Use `SequenceGraph.reverse_translate_with_paths` to check specific
+        combinations and get their DNA sequences in order. If DNA Chisel
+        raises ``NoSolutionError`` or a check fails, Gen saves no DNA graph.
+
+        Parameters
+        ----------
+        constraints : iterable, optional
+            Required DNA Chisel specifications from ``gen.codon_optimization``.
+            Locations use DNA coordinates on each complete path. Only whole-sequence
+            ``AvoidPattern`` constraints with ``EnzymeSitePattern`` get an additional
+            graph-wide check, including junctions on unselected paths.
+        objectives : iterable, optional
+            Preferences to optimize while satisfying the constraints. For codon
+            usage, pass ``CodonOptimize`` with a species or a custom ``codon_usage_table``.
+        codon_table : int, default 1
+            NCBI genetic code number.
+        output_collection : str, optional
+            Destination collection. Defaults to this graph's collection.
+        name : str, optional
+            Name of the DNA graph. Defaults to ``"{graph.name} (DNA)"``.
+        seed : int, optional
+            Unsigned 32-bit integer to replay the starting codons and DNA Chisel
+            search with the same inputs and dependency versions. Omit for a fresh run.
+
+        Returns
+        -------
+        SequenceGraph
+            A new DNA graph with the same sample name and all live variants.
+            Gen stores only the reference as a named path.
+
+        Raises
+        ------
+        ImportError
+            If DNA Chisel is missing.
+        ValueError
+            For an unsupported residue, unknown genetic code or failed graph-wide check.
+
+        Examples
+        --------
+        >>> from gen.codon_optimization import CodonOptimize
+        >>> protein = repo.import_sequence("MKKW", name="peptide", sequence_type="AA")
+        >>> dna = protein.reverse_translate(
+        ...     objectives=[CodonOptimize(species="s_cerevisiae")], seed=42
+        ... )
+        """
+    def reverse_translate_with_paths(
+        self,
+        paths: collections.abc.Iterable[Locus],
+        *,
+        constraints: collections.abc.Iterable[typing.Any] | None = None,
+        objectives: collections.abc.Iterable[typing.Any] | None = None,
+        codon_table: builtins.int = 1,
+        output_collection: typing.Optional[builtins.str] = None,
+        name: typing.Optional[builtins.str] = None,
+        seed: typing.Optional[builtins.int] = None,
+    ) -> tuple[SequenceGraph, builtins.list[Locus]]:
+        r"""
+        Reverse translate the graph and return the DNA graph and its projected paths.
+
+        Pass an iterable of nonempty, live forward `Locus` objects from this
+        graph, for example the result of `SequenceGraph.compose_many`. After the
+        reference, Gen processes the loci in caller order. Put a combination
+        first to optimize its new codons together.
+        Assigned codons stay fixed, so order can affect success. Gen checks each
+        distinct combination, then covers remaining residues and deletions with
+        complete paths. Empty input uses the same representatives as
+        `SequenceGraph.reverse_translate`.
+
+        Partial loci retain their chosen variants. Gen checks complete routes
+        with reference flanks where possible, then clips the result. A locus
+        that also forms a complete terminal bypass counts as complete.
+        Only global restriction enzyme site constraints get a graph-wide check.
+
+        The DNA graph retains all live variants and stores only the reference
+        as a named path. The returned list of DNA loci preserves input order,
+        duplicates and exact routes, with three bases per residue. A failed
+        check leaves no derived graph.
+
+        Accepts the same options as `SequenceGraph.reverse_translate`, including ``seed`` for
+        reproducible starting codons and optimization. Install DNA Chisel
+        with ``python -m pip install "gen[codon]"``.
+
+        Examples
+        --------
+        >>> protein = repo.import_sequence("MKKW", name="toy", sequence_type="AA")
+        >>> variant = protein.add_variant(protein[1], "F")
+        >>> paths = protein.compose_many([[], [variant]])
+        >>> dna, (original, edited) = protein.reverse_translate_with_paths(paths, seed=42)
+        >>> original == dna[:]
+        True
         """
     def resolve_junctions(
         self,

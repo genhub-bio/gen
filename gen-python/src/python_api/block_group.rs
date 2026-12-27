@@ -27,8 +27,10 @@ use gen_models::{
     annotations::{Annotation, AnnotationGroupSample},
     block_group::BlockGroup,
     db::DbContext,
+    edge::Edge,
     locus::GraphLocus,
     operations::{OperationInfo, OperationSummary},
+    path::Path,
     region::Region,
 };
 use petgraph::{
@@ -64,6 +66,7 @@ use super::{
         Position, PyPosition, PySuperPosition, adjacent_blocks, positions_of, require_blocks,
     },
     repository::{history::PyTransaction, run_context_operation_write},
+    reverse_translation::{ReverseTranslationOptions, backtranslate, path_inputs},
     sample::PySample,
     sequence::PySequence,
     subgraph::create_piece,
@@ -183,9 +186,16 @@ impl PySequenceGraph {
                 self.name, self.sample_name
             ))
         })?;
+        let edges = Path::edges_for_path(conn, &path.id, None);
+        Ok(self.locus_from_path_edges(&edges))
+    }
+
+    pub(super) fn locus_from_path_edges<'a>(
+        &self,
+        edges: impl IntoIterator<Item = &'a Edge>,
+    ) -> PyGraphLocus {
         // Read only coordinates. Sentinels and routing blocks do not contribute bases.
-        let slices = path
-            .coordinate_blocks(conn, None)
+        let slices = Path::coordinate_blocks_from_edges(edges)
             .into_iter()
             .filter(|block| block.sequence_start < block.sequence_end)
             .map(|block| {
@@ -199,10 +209,8 @@ impl PySequenceGraph {
                 )
             })
             .collect();
-        Ok(
-            PyGraphLocus::with_context(GraphLocus { slices }, Some(context.clone()))
-                .attached_to(Some(Rc::new(self.clone()))),
-        )
+        PyGraphLocus::with_context(GraphLocus { slices }, self.context.clone())
+            .attached_to(Some(Rc::new(self.clone())))
     }
 
     fn navigation_graph(&self, nodes: &[GraphNode]) -> PyResult<GenGraph> {
@@ -1607,6 +1615,162 @@ impl PySequenceGraph {
             None => translate_block_group(conn, workspace, &self.id, params),
         })?;
         Ok(self.to_py_block_group(protein))
+    }
+
+    /// Reverse translate a protein graph into DNA with DNA Chisel.
+    ///
+    /// Install the optional dependency with ``python -m pip install "gen[codon]"``.
+    /// Gen preserves the amino acid sequence on each route. It optimizes the
+    /// current path first. Without a live current path, it favors chromosome-zero
+    /// edges, then fewer edges. Shared residues keep their assigned codons as
+    /// Gen covers remaining residues and deletions with representative paths.
+    ///
+    /// Use `SequenceGraph.reverse_translate_with_paths` to check specific
+    /// combinations and get their DNA sequences in order. If DNA Chisel
+    /// raises ``NoSolutionError`` or a check fails, Gen saves no DNA graph.
+    ///
+    /// Parameters
+    /// ----------
+    /// constraints : iterable, optional
+    ///     Required DNA Chisel specifications from ``gen.codon_optimization``.
+    ///     Locations use DNA coordinates on each complete path. Only whole-sequence
+    ///     ``AvoidPattern`` constraints with ``EnzymeSitePattern`` get an additional
+    ///     graph-wide check, including junctions on unselected paths.
+    /// objectives : iterable, optional
+    ///     Preferences to optimize while satisfying the constraints. For codon
+    ///     usage, pass ``CodonOptimize`` with a species or a custom ``codon_usage_table``.
+    /// codon_table : int, default 1
+    ///     NCBI genetic code number.
+    /// output_collection : str, optional
+    ///     Destination collection. Defaults to this graph's collection.
+    /// name : str, optional
+    ///     Name of the DNA graph. Defaults to ``"{graph.name} (DNA)"``.
+    /// seed : int, optional
+    ///     Unsigned 32-bit integer to replay the starting codons and DNA Chisel
+    ///     search with the same inputs and dependency versions. Omit for a fresh run.
+    ///
+    /// Returns
+    /// -------
+    /// SequenceGraph
+    ///     A new DNA graph with the same sample name and all live variants.
+    ///     Gen stores only the reference as a named path.
+    ///
+    /// Raises
+    /// ------
+    /// ImportError
+    ///     If DNA Chisel is missing.
+    /// ValueError
+    ///     For an unsupported residue, unknown genetic code or failed graph-wide check.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from gen.codon_optimization import CodonOptimize
+    /// >>> protein = repo.import_sequence("MKKW", name="peptide", sequence_type="AA")
+    /// >>> dna = protein.reverse_translate(
+    /// ...     objectives=[CodonOptimize(species="s_cerevisiae")], seed=42
+    /// ... )
+    #[pyo3(signature = (*, constraints=None, objectives=None, codon_table=1, output_collection=None, name=None, seed=None))]
+    fn reverse_translate<'py>(
+        slf: PyRef<'py, Self>,
+        #[gen_stub(override_type(type_repr = "collections.abc.Iterable[typing.Any] | None", imports = ("collections.abc", "typing")))]
+        constraints: Option<Bound<'py, PyAny>>,
+        #[gen_stub(override_type(type_repr = "collections.abc.Iterable[typing.Any] | None", imports = ("collections.abc", "typing")))]
+        objectives: Option<Bound<'py, PyAny>>,
+        codon_table: u8,
+        output_collection: Option<&str>,
+        name: Option<&str>,
+        seed: Option<u32>,
+    ) -> PyResult<Self> {
+        let (graph, _) = backtranslate(
+            slf.py(),
+            &slf,
+            ReverseTranslationOptions {
+                constraints,
+                objectives,
+                codon_table,
+                output_collection: output_collection.unwrap_or(&slf.collection_name),
+                name,
+                seed,
+            },
+            &[],
+        )?;
+        Ok(slf.to_py_block_group(graph))
+    }
+
+    /// Reverse translate the graph and return the DNA graph and its projected paths.
+    ///
+    /// Pass an iterable of nonempty, live forward `Locus` objects from this
+    /// graph, for example the result of `SequenceGraph.compose_many`. After the
+    /// reference, Gen processes the loci in caller order. Put a combination
+    /// first to optimize its new codons together.
+    /// Assigned codons stay fixed, so order can affect success. Gen checks each
+    /// distinct combination, then covers remaining residues and deletions with
+    /// complete paths. Empty input uses the same representatives as
+    /// `SequenceGraph.reverse_translate`.
+    ///
+    /// Partial loci retain their chosen variants. Gen checks complete routes
+    /// with reference flanks where possible, then clips the result. A locus
+    /// that also forms a complete terminal bypass counts as complete.
+    /// Only global restriction enzyme site constraints get a graph-wide check.
+    ///
+    /// The DNA graph retains all live variants and stores only the reference
+    /// as a named path. The returned list of DNA loci preserves input order,
+    /// duplicates and exact routes, with three bases per residue. A failed
+    /// check leaves no derived graph.
+    ///
+    /// Accepts the same options as `SequenceGraph.reverse_translate`, including ``seed`` for
+    /// reproducible starting codons and optimization. Install DNA Chisel
+    /// with ``python -m pip install "gen[codon]"``.
+    ///
+    /// Examples
+    /// --------
+    /// >>> protein = repo.import_sequence("MKKW", name="toy", sequence_type="AA")
+    /// >>> variant = protein.add_variant(protein[1], "F")
+    /// >>> paths = protein.compose_many([[], [variant]])
+    /// >>> dna, (original, edited) = protein.reverse_translate_with_paths(paths, seed=42)
+    /// >>> original == dna[:]
+    /// True
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "PyO3 exposes paths and the six reverse_translate options as separate arguments"
+    )]
+    #[pyo3(signature = (paths, *, constraints=None, objectives=None, codon_table=1, output_collection=None, name=None, seed=None))]
+    fn reverse_translate_with_paths<'py>(
+        &self,
+        #[gen_stub(override_type(type_repr = "collections.abc.Iterable[Locus]", imports = ("collections.abc")))]
+        paths: &Bound<'py, PyAny>,
+        #[gen_stub(override_type(type_repr = "collections.abc.Iterable[typing.Any] | None", imports = ("collections.abc", "typing")))]
+        constraints: Option<Bound<'py, PyAny>>,
+        #[gen_stub(override_type(type_repr = "collections.abc.Iterable[typing.Any] | None", imports = ("collections.abc", "typing")))]
+        objectives: Option<Bound<'py, PyAny>>,
+        codon_table: u8,
+        output_collection: Option<&str>,
+        name: Option<&str>,
+        seed: Option<u32>,
+    ) -> PyResult<(PySequenceGraph, Vec<PyGraphLocus>)> {
+        let (graph, projected) = backtranslate(
+            paths.py(),
+            self,
+            ReverseTranslationOptions {
+                constraints,
+                objectives,
+                codon_table,
+                output_collection: output_collection.unwrap_or(&self.collection_name),
+                name,
+                seed,
+            },
+            &path_inputs(paths)?,
+        )?;
+        let dna = self.to_py_block_group(graph);
+        let owner = Rc::new(dna.clone());
+        let paths = projected
+            .into_iter()
+            .map(|locus| {
+                PyGraphLocus::with_context(locus, dna.context.clone())
+                    .attached_to(Some(Rc::clone(&owner)))
+            })
+            .collect();
+        Ok((dna, paths))
     }
 }
 
