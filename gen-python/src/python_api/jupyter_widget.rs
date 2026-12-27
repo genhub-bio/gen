@@ -180,6 +180,7 @@ fn annotation_to_span(annotation: &PyAnnotation) -> AnnotationSpan {
     AnnotationSpan {
         id: annotation.inner.id,
         name: annotation.inner.name.clone(),
+        feature_type: annotation.kind().map(str::to_string),
         segments: annotation.ann_segments.clone(),
     }
 }
@@ -276,6 +277,7 @@ impl PyPageExt for GraphPage {
         let span = AnnotationSpan {
             id: HashId::random_str(),
             name: String::new(),
+            feature_type: None,
             segments: positions
                 .iter()
                 .map(|position| AnnotationSegment {
@@ -1213,6 +1215,7 @@ mod tests {
             content: OverlayContent::Span(AnnotationSpan {
                 id: HashId::convert_str("gene"),
                 name: "gene".to_string(),
+                feature_type: None,
                 segments: [source, target]
                     .iter()
                     .map(|node| AnnotationSegment {
@@ -1361,6 +1364,7 @@ mod tests {
             .any(|node| node.node_id == far_node_id);
         assert!(!loaded_before, "the first batch should not reach n75");
         let annotation = PyAnnotation {
+            file_kind: None,
             inner: Annotation {
                 id: HashId::convert_str("far"),
                 name: "far".to_string(),
@@ -1409,6 +1413,7 @@ mod tests {
             .expect("should create a controller");
         let before = rendered_text(&mut controller);
         let annotation = PyAnnotation {
+            file_kind: None,
             inner: Annotation {
                 id: HashId::convert_str("missing"),
                 name: "missing".to_string(),

@@ -65,7 +65,8 @@ class Annotation:
 
     Annotations come from imported GenBank files, from annotation files recorded with
     `Repository.import_annotations`, and from `SequenceGraph.add_annotation`. Read them from
-    `SequenceGraph.annotations`. Use ``(annotation.locus.start, annotation.locus.end)``
+    `SequenceGraph.annotations`, or get one by name with `SequenceGraph.get_annotation`. Use
+    ``(annotation.locus.start, annotation.locus.end)``
     as the inclusive span for `SequenceGraph.replace` or `SequenceGraph.delete`.
 
     ``Annotation(locus, name)`` makes an annotation in memory only, for example to show a search hit
@@ -81,7 +82,7 @@ class Annotation:
 
     Examples
     --------
-    >>> bla = next(a for a in plasmid.annotations if a.name == "bla")
+    >>> bla = plasmid.get_annotation("bla", kind="gene")
     >>> len(bla), bla.track
     >>> plasmid.plot(go_to=bla)
     """
@@ -109,6 +110,15 @@ class Annotation:
         an annotation made with ``Annotation(locus, name)``.
         """
     @property
+    def kind(self) -> typing.Optional[builtins.str]:
+        r"""
+        The feature type, such as ``"CDS"`` or ``"gene"``, or ``None`` when there is none.
+
+        It comes from the feature key of a GenBank file or the type column of a GFF file. BED
+        features have none, and neither do annotations made with `SequenceGraph.add_annotation` or
+        ``Annotation(locus, name)``. Case is kept as written in the file.
+        """
+    @property
     def metadata(self) -> typing.Optional[typing.Any]:
         r"""
         The annotation's other data, such as its feature type and qualifiers, as a dict, or
@@ -122,7 +132,8 @@ class Annotation:
 
         Examples
         --------
-        >>> cds = [a for a in plasmid.annotations if a.metadata and a.metadata["kind"] == "CDS"]
+        >>> bla = plasmid.get_annotation("bla", kind="gene")
+        >>> qualifiers = {q["key"]: q["value"] for q in bla.metadata["qualifiers"]}
         """
     def __new__(cls, locus: Locus, name: builtins.str) -> Annotation:
         r"""
@@ -1477,11 +1488,16 @@ class Repository:
         Raises
         ------
         ValueError
-            If the sample has no sequence graphs in that collection.
+            If the sample has no sequence graphs in that collection. The message names any other
+            collections that have a sample of this name.
 
         See Also
         --------
         sample : Get a sample whether or not it holds graphs yet.
+
+        Examples
+        --------
+        >>> chromosome = repo.get_sample("S288C")["chrI"]
         """
     def sample(
         self, name: builtins.str, collection: typing.Optional[builtins.str] = None
@@ -1928,7 +1944,8 @@ class Sample:
     with `Repository.get_sample` or `Repository.sample`, or from `SequenceGraph.sample`.
 
     A sample acts like a read-only list of its `SequenceGraph` objects: index it, iterate over it
-    and take its ``len()``. It reads the repository each time, so it sees graphs added after it was
+    and take its ``len()``. A graph can also be looked up by name, as in ``sample["chrI"]``, and
+    ``"chrI" in sample`` tests whether it is there. It reads the repository each time, so it sees graphs added after it was
     created, and it can exist before any graph does.
 
     Examples
@@ -1936,7 +1953,8 @@ class Sample:
     >>> sample = repo.import_fasta("genome.fa", sample="S288C")
     >>> len(sample)
     16
-    >>> chromosome = sample[0]
+    >>> first = sample[0]
+    >>> chromosome = sample["chrI"]
     >>> names = [graph.name for graph in sample]
     """
     @property
@@ -1968,7 +1986,16 @@ class Sample:
             If the sample does not exist.
         """
     def __len__(self) -> builtins.int: ...
-    def __getitem__(self, index: builtins.int) -> SequenceGraph: ...
+    def __getitem__(self, key: int | str) -> SequenceGraph:
+        r"""
+        One sequence graph, by position or by name.
+
+        Raises ``IndexError`` for a position out of range and ``KeyError`` for an unknown name.
+        """
+    def __contains__(self, item: typing.Any) -> builtins.bool:
+        r"""
+        Whether the sample holds a sequence graph, given as a `SequenceGraph` or by name.
+        """
     def __iter__(self) -> SampleIterator: ...
     def plot(
         self,
@@ -2217,6 +2244,11 @@ class SequenceGraph:
         -------
         list of Annotation
             The annotations.
+
+        See Also
+        --------
+        get_annotation : The one annotation with a given name.
+        get_annotations : The annotations with a given name, kind or track.
 
         Examples
         --------
@@ -2729,6 +2761,79 @@ class SequenceGraph:
         filename : str
             Path of the GenBank file to write.
         """
+    def get_annotations(
+        self,
+        name: typing.Optional[builtins.str] = None,
+        *,
+        kind: typing.Optional[builtins.str] = None,
+        track: typing.Optional[builtins.str] = None,
+    ) -> builtins.list[Annotation]:
+        r"""
+        The annotations of this sequence graph that match every given filter.
+
+        With no arguments, this is the same list as `annotations`.
+
+        Parameters
+        ----------
+        name : str, optional
+            Keep only annotations with exactly this name.
+        kind : str, optional
+            Keep only annotations of this feature type, such as ``"CDS"``. See `Annotation.kind`.
+        track : str, optional
+            Keep only annotations in this track, such as the name of an imported file.
+
+        Returns
+        -------
+        list of Annotation
+            The matching annotations. Empty when nothing matches.
+
+        See Also
+        --------
+        get_annotation : The one annotation with a given name.
+
+        Examples
+        --------
+        >>> coding = plasmid.get_annotations(kind="CDS")
+        """
+    def get_annotation(
+        self,
+        name: builtins.str,
+        *,
+        kind: typing.Optional[builtins.str] = None,
+        track: typing.Optional[builtins.str] = None,
+    ) -> Annotation:
+        r"""
+        The one annotation with a given name.
+
+        Names often repeat within a graph. In pUC19, for example, ``bla`` names both a gene and its
+        signal peptide. Rather than pick one of several matches, this raises an error that lists
+        them. Narrow the choice with ``kind`` or ``track``, or take the whole list from
+        `get_annotations`.
+
+        Parameters
+        ----------
+        name : str
+            Exact name of the annotation.
+        kind : str, optional
+            Feature type it must have, such as ``"CDS"``. See `Annotation.kind`.
+        track : str, optional
+            Track it must be in, such as the name of an imported file.
+
+        Returns
+        -------
+        Annotation
+            The annotation.
+
+        Raises
+        ------
+        ValueError
+            If no annotation matches, or more than one does.
+
+        Examples
+        --------
+        >>> bla = plasmid.get_annotation("bla", kind="gene")
+        >>> plasmid.replace((bla.locus.start, bla.locus.end), "ATGTAA")
+        """
     def add_annotation(
         self, target: Locus, name: builtins.str, track: builtins.str = "default"
     ) -> Annotation:
@@ -2803,7 +2908,7 @@ class SequenceGraph:
 
         Examples
         --------
-        >>> bla = next(a for a in graph.annotations if a.name == "bla")
+        >>> bla = graph.get_annotation("bla", kind="gene")
         >>> protein = graph.translate_annotation(bla)
         >>> protein.all_sequences()[0].sequence[:10]
         'MSIQHFRVAL'

@@ -198,6 +198,7 @@ fn annotation_record(conn: &GraphConnection, annotation: &Annotation, graph: &Ge
     let span = AnnotationSpan {
         id: annotation.id,
         name: annotation.name.clone(),
+        feature_type: annotation.feature_type().map(str::to_string),
         segments: segments.clone(),
     };
     let locus_robj: Robj =

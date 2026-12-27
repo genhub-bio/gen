@@ -45,7 +45,7 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 use super::{
     allele::PyAllele,
-    annotation::PyAnnotation,
+    annotation::{PyAnnotation, annotation_lookup_error},
     editing::{
         TargetInterval, TargetSite, delete_span, derive_fragment, insert_at_positions, junctions,
         replace_span, span_between, splice_graph,
@@ -1272,11 +1272,18 @@ impl PySequenceGraph {
     /// list of Annotation
     ///     The annotations.
     ///
+    /// See Also
+    /// --------
+    /// get_annotation : The one annotation with a given name.
+    /// get_annotations : The annotations with a given name, kind or track.
+    ///
     /// Examples
     /// --------
     /// >>> names = [annotation.name for annotation in graph.annotations]
-    #[getter]
-    fn annotations(&self) -> PyResult<Vec<PyAnnotation>> {
+    // PyO3 derives its wrapper names from the Rust name, so a getter called `annotations` would
+    // clash with the `get_annotations` method.
+    #[getter(annotations)]
+    fn all_annotations(&self) -> PyResult<Vec<PyAnnotation>> {
         let ctx = self.require_context("annotations")?;
         let conn = ctx.graph().conn();
         let bg_id = self.id;
@@ -1291,6 +1298,7 @@ impl PySequenceGraph {
         let mut result: Vec<PyAnnotation> = annotations
             .into_iter()
             .map(|a| PyAnnotation {
+                file_kind: None,
                 ann_segments: annotation_segments(conn, &a, None),
                 inner: a,
                 context: Some(ctx.clone()),
@@ -1322,6 +1330,96 @@ impl PySequenceGraph {
         }
         result.extend(self.file_annotations(ctx)?);
         Ok(result)
+    }
+
+    /// The annotations of this sequence graph that match every given filter.
+    ///
+    /// With no arguments, this is the same list as `annotations`.
+    ///
+    /// Parameters
+    /// ----------
+    /// name : str, optional
+    ///     Keep only annotations with exactly this name.
+    /// kind : str, optional
+    ///     Keep only annotations of this feature type, such as ``"CDS"``. See `Annotation.kind`.
+    /// track : str, optional
+    ///     Keep only annotations in this track, such as the name of an imported file.
+    ///
+    /// Returns
+    /// -------
+    /// list of Annotation
+    ///     The matching annotations. Empty when nothing matches.
+    ///
+    /// See Also
+    /// --------
+    /// get_annotation : The one annotation with a given name.
+    ///
+    /// Examples
+    /// --------
+    /// >>> coding = plasmid.get_annotations(kind="CDS")
+    #[pyo3(signature = (name=None, *, kind=None, track=None))]
+    fn get_annotations(
+        &self,
+        name: Option<&str>,
+        kind: Option<&str>,
+        track: Option<&str>,
+    ) -> PyResult<Vec<PyAnnotation>> {
+        let mut annotations = self.all_annotations()?;
+        annotations.retain(|annotation| annotation.matches(name, kind, track));
+        Ok(annotations)
+    }
+
+    /// The one annotation with a given name.
+    ///
+    /// Names often repeat within a graph. In pUC19, for example, ``bla`` names both a gene and its
+    /// signal peptide. Rather than pick one of several matches, this raises an error that lists
+    /// them. Narrow the choice with ``kind`` or ``track``, or take the whole list from
+    /// `get_annotations`.
+    ///
+    /// Parameters
+    /// ----------
+    /// name : str
+    ///     Exact name of the annotation.
+    /// kind : str, optional
+    ///     Feature type it must have, such as ``"CDS"``. See `Annotation.kind`.
+    /// track : str, optional
+    ///     Track it must be in, such as the name of an imported file.
+    ///
+    /// Returns
+    /// -------
+    /// Annotation
+    ///     The annotation.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If no annotation matches, or more than one does.
+    ///
+    /// Examples
+    /// --------
+    /// >>> bla = plasmid.get_annotation("bla", kind="gene")
+    /// >>> plasmid.replace((bla.locus.start, bla.locus.end), "ATGTAA")
+    #[pyo3(signature = (name, *, kind=None, track=None))]
+    fn get_annotation(
+        &self,
+        name: &str,
+        kind: Option<&str>,
+        track: Option<&str>,
+    ) -> PyResult<PyAnnotation> {
+        let annotations = self.all_annotations()?;
+        let mut matches = annotations
+            .iter()
+            .filter(|annotation| annotation.matches(Some(name), kind, track));
+        match (matches.next(), matches.next()) {
+            (Some(annotation), None) => Ok(annotation.clone()),
+            _ => Err(PyValueError::new_err(annotation_lookup_error(
+                &annotations,
+                &self.name,
+                name,
+                kind,
+                track,
+            ))),
+        }
     }
 
     /// Add a named annotation over a span of this sequence graph.
@@ -1406,6 +1504,7 @@ impl PySequenceGraph {
                 AnnotationGroupSample::create(conn, track, &self.sample_name)
                     .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
                 let result = PyAnnotation {
+                    file_kind: None,
                     inner: annotation,
                     context: Some(context.clone()),
                     ann_segments: annotation_segments.clone(),
@@ -1462,7 +1561,7 @@ impl PySequenceGraph {
     ///
     /// Examples
     /// --------
-    /// >>> bla = next(a for a in graph.annotations if a.name == "bla")
+    /// >>> bla = graph.get_annotation("bla", kind="gene")
     /// >>> protein = graph.translate_annotation(bla)
     /// >>> protein.all_sequences()[0].sequence[:10]
     /// 'MSIQHFRVAL'

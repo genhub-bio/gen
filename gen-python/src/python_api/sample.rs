@@ -6,7 +6,7 @@ use gen_models::{
     sample_lineage::SampleLineage,
 };
 use pyo3::{
-    exceptions::{PyIndexError, PyRuntimeError, PyValueError},
+    exceptions::{PyIndexError, PyKeyError, PyRuntimeError, PyTypeError, PyValueError},
     prelude::*,
 };
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
@@ -17,7 +17,7 @@ use crate::python_api::{
         PlotOptions, PyGraphController, Renderer, WidgetOptions, build_widget, display_widget,
     },
     repository::run_context_operation_write,
-    utils::block_group_err_to_pyerr,
+    utils::{block_group_err_to_pyerr, listed},
 };
 
 mod metadata;
@@ -29,7 +29,8 @@ mod metadata;
 /// with `Repository.get_sample` or `Repository.sample`, or from `SequenceGraph.sample`.
 ///
 /// A sample acts like a read-only list of its `SequenceGraph` objects: index it, iterate over it
-/// and take its ``len()``. It reads the repository each time, so it sees graphs added after it was
+/// and take its ``len()``. A graph can also be looked up by name, as in ``sample["chrI"]``, and
+/// ``"chrI" in sample`` tests whether it is there. It reads the repository each time, so it sees graphs added after it was
 /// created, and it can exist before any graph does.
 ///
 /// Examples
@@ -37,7 +38,8 @@ mod metadata;
 /// >>> sample = repo.import_fasta("genome.fa", sample="S288C")
 /// >>> len(sample)
 /// 16
-/// >>> chromosome = sample[0]
+/// >>> first = sample[0]
+/// >>> chromosome = sample["chrI"]
 /// >>> names = [graph.name for graph in sample]
 #[gen_stub_pyclass]
 #[pyclass(name = "Sample", unsendable, from_py_object)]
@@ -78,6 +80,36 @@ impl PySample {
         })
         .collect()
     }
+
+    /// The only graph called `name`. Graphs derived from different parents can share a name.
+    fn graph_named(
+        &self,
+        sequence_graphs: Vec<PySequenceGraph>,
+        name: &str,
+    ) -> PyResult<PySequenceGraph> {
+        let mut matches = sequence_graphs.iter().filter(|graph| graph.name == name);
+        match (matches.next(), matches.next()) {
+            (Some(graph), None) => Ok(graph.clone()),
+            (Some(_), Some(_)) => Err(PyKeyError::new_err(format!(
+                "sample '{}' has several sequence graphs named '{name}'; list them with \
+                 get_sequence_graphs(name=, sample=) or index by position",
+                self.sample_name
+            ))),
+            (None, _) if sequence_graphs.is_empty() => Err(PyKeyError::new_err(format!(
+                "sample '{}' has no sequence graphs",
+                self.sample_name
+            ))),
+            (None, _) => Err(PyKeyError::new_err(format!(
+                "sample '{}' has no sequence graph named '{name}'; its graphs are: {}",
+                self.sample_name,
+                listed(
+                    sequence_graphs
+                        .iter()
+                        .map(|graph| format!("'{}'", graph.name))
+                )
+            ))),
+        }
+    }
 }
 
 #[gen_stub_pymethods]
@@ -93,14 +125,42 @@ impl PySample {
         self.load_sequence_graphs().len()
     }
 
-    fn __getitem__(&self, index: isize) -> PyResult<PySequenceGraph> {
+    /// One sequence graph, by position or by name.
+    ///
+    /// Raises ``IndexError`` for a position out of range and ``KeyError`` for an unknown name.
+    fn __getitem__(
+        &self,
+        #[gen_stub(override_type(type_repr = "int | str", imports = ()))] key: &Bound<'_, PyAny>,
+    ) -> PyResult<PySequenceGraph> {
         let sequence_graphs = self.load_sequence_graphs();
+        if let Ok(name) = key.extract::<String>() {
+            return self.graph_named(sequence_graphs, &name);
+        }
+        let index = key.extract::<isize>().map_err(|_| {
+            PyTypeError::new_err("a Sample is indexed by a position or a sequence graph name")
+        })?;
         let len = sequence_graphs.len() as isize;
         let i = if index < 0 { index + len } else { index };
         if i < 0 || i >= len {
             return Err(PyIndexError::new_err("Sample index out of range"));
         }
         Ok(sequence_graphs[i as usize].clone())
+    }
+
+    /// Whether the sample holds a sequence graph, given as a `SequenceGraph` or by name.
+    fn __contains__(&self, item: &Bound<'_, PyAny>) -> bool {
+        let sequence_graphs = self.load_sequence_graphs();
+        if let Ok(name) = item.extract::<String>() {
+            return sequence_graphs.iter().any(|graph| graph.name == name);
+        }
+        item.extract::<PyRef<PySequenceGraph>>().is_ok_and(|item| {
+            sequence_graphs.iter().any(|graph| {
+                graph.id == item.id
+                    && graph.collection_name == item.collection_name
+                    && graph.sample_name == item.sample_name
+                    && graph.name == item.name
+            })
+        })
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyResult<Py<PySampleIter>> {
@@ -331,5 +391,81 @@ impl PySampleIter {
         let bg = slf.block_groups.get(slf.index).cloned();
         slf.index += 1;
         bg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use r#gen::test_helpers::setup_gen_on_disk;
+    use gen_core::HashId;
+    use gen_models::{
+        block_group::{BlockGroup, NewBlockGroup},
+        collection::Collection,
+        db::GraphConnection,
+        sample::{NewSample, Sample},
+    };
+    use pyo3::{Python, exceptions::PyKeyError, types::PyString};
+
+    use super::PySample;
+
+    fn create_graph(
+        conn: &GraphConnection,
+        sample_name: &str,
+        parent_block_group_id: Option<&HashId>,
+    ) -> BlockGroup {
+        BlockGroup::create(
+            conn,
+            NewBlockGroup {
+                collection_name: "test",
+                sample_name,
+                name: "chr1",
+                parent_block_group_id,
+                ..Default::default()
+            },
+        )
+        .expect("should create sequence graph")
+    }
+
+    /// Graphs derived from several parents can share a name within one sample.
+    #[test]
+    fn test_graph_name_shared_by_two_parents_is_a_key_error() {
+        let test_context = setup_gen_on_disk();
+        let context = test_context.db_context();
+        let conn = context.graph().conn();
+        Collection::create(conn, "test").expect("should create collection");
+        for name in ["first", "second", "child"] {
+            Sample::get_or_create(
+                conn,
+                NewSample {
+                    name,
+                    ..Default::default()
+                },
+            )
+            .expect("should create sample");
+        }
+        for parent in [
+            create_graph(conn, "first", None),
+            create_graph(conn, "second", None),
+        ] {
+            create_graph(conn, "child", Some(&parent.id));
+        }
+
+        Python::initialize();
+        Python::attach(|python| {
+            let name = PyString::new(python, "chr1").into_any();
+            let sample = |sample_name: &str| {
+                PySample::new("test".to_string(), sample_name.to_string(), context.clone())
+            };
+            assert!(sample("first").__getitem__(&name).is_ok());
+
+            let child = sample("child");
+            assert!(child.__contains__(&name));
+            let error = child
+                .__getitem__(&name)
+                .err()
+                .expect("should reject an ambiguous name");
+            assert!(error.is_instance_of::<PyKeyError>(python));
+            assert!(error.to_string().contains("several sequence graphs"));
+        });
     }
 }

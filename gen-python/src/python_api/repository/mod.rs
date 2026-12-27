@@ -1,4 +1,4 @@
-use std::{fs, path::PathBuf};
+use std::{collections::BTreeSet, fs, path::PathBuf};
 
 use r#gen::{get_config_connection, get_connection_for_branch};
 use gen_core::{DoltHashId, HashId, config::Workspace};
@@ -23,7 +23,7 @@ use super::{
     block_group::PySequenceGraph,
     hash_id::PyHashId,
     sample::PySample,
-    utils::{block_group_err_to_pyerr, path_to_py_path, py_query, sqlite_err_to_pyerr},
+    utils::{block_group_err_to_pyerr, listed, path_to_py_path, py_query, sqlite_err_to_pyerr},
 };
 
 pub mod exports;
@@ -496,11 +496,16 @@ impl PyRepository {
     /// Raises
     /// ------
     /// ValueError
-    ///     If the sample has no sequence graphs in that collection.
+    ///     If the sample has no sequence graphs in that collection. The message names any other
+    ///     collections that have a sample of this name.
     ///
     /// See Also
     /// --------
     /// sample : Get a sample whether or not it holds graphs yet.
+    ///
+    /// Examples
+    /// --------
+    /// >>> chromosome = repo.get_sample("S288C")["chrI"]
     #[pyo3(signature = (name, collection=None))]
     fn get_sample(&self, name: &str, collection: Option<&str>) -> PyResult<PySample> {
         let collection = collection
@@ -509,9 +514,21 @@ impl PyRepository {
         let sample = self.block_groups_in_sample(&collection, name);
         if Sample::get_block_groups(self.context.graph().conn(), &collection, name, None).is_empty()
         {
-            return Err(PyValueError::new_err(format!(
-                "sample '{name}' has no sequence graphs in collection '{collection}'"
-            )));
+            let mut message =
+                format!("sample '{name}' has no sequence graphs in collection '{collection}'");
+            let elsewhere: BTreeSet<String> = self
+                .samples()?
+                .into_iter()
+                .filter(|sample| sample.sample_name == name)
+                .map(|sample| sample.collection_name)
+                .collect();
+            if !elsewhere.is_empty() {
+                message.push_str(&format!(
+                    "; pass collection= to use the one in: {}",
+                    listed(elsewhere.iter().map(|collection| format!("'{collection}'")))
+                ));
+            }
+            return Err(PyValueError::new_err(message));
         }
         Ok(sample)
     }
