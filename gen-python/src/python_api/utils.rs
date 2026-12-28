@@ -130,6 +130,17 @@ pub fn py_query(py: Python<'_>, conn: &Connection, query: &str) -> PyResult<Vec<
     Ok(rows)
 }
 
+/// Join candidates for an error message, cutting off long lists such as the genes of a genome.
+pub(crate) fn listed(items: impl ExactSizeIterator<Item = String>) -> String {
+    const SHOWN: usize = 20;
+    let hidden = items.len().saturating_sub(SHOWN);
+    let mut text = items.take(SHOWN).collect::<Vec<_>>().join(", ");
+    if hidden > 0 {
+        text.push_str(&format!(" and {hidden} more"));
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use std::{env::current_dir, path::Path};

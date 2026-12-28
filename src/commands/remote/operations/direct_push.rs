@@ -221,9 +221,12 @@ pub(super) fn run_push_graph_transfer(
     } = request;
     let mut last_error = None;
     let mut expected_session_identity: Option<PushCapabilityRenewal> = None;
-    for attempt in 0..2 {
+    for attempt in 0..DIRECT_GRAPH_TRANSFER_ATTEMPTS {
         if attempt > 0 {
-            progress.println("Retrying direct object-storage graph transfer (attempt 2/2)...");
+            progress.println(&format!(
+                "Retrying direct object-storage graph transfer (attempt {}/{DIRECT_GRAPH_TRANSFER_ATTEMPTS})...",
+                attempt + 1,
+            ));
         }
         let authorization_result = {
             let _heartbeat = progress.heartbeat("requesting GenHub direct-push capability");
@@ -300,7 +303,7 @@ pub(super) fn run_push_graph_transfer(
                 restore_canonical_url(graph, remote);
                 return Ok(renewal);
             }
-            Err(error) if attempt == 0 && error.is_authorization_error() => {
+            Err(error) if should_retry_direct_graph_transfer(&error, attempt) => {
                 restore_canonical_url(graph, remote);
                 last_error = Some(error);
             }
@@ -348,8 +351,16 @@ pub(super) fn run_push_graph_transfer(
     }
     restore_canonical_url(graph, remote);
     Err(Box::new(
-        last_error.expect("should retain authorization error"),
+        last_error.expect("should retain a retryable graph transfer error"),
     ))
+}
+
+const DIRECT_GRAPH_TRANSFER_ATTEMPTS: usize = 2;
+
+fn should_retry_direct_graph_transfer(error: &PushGraphTransferError, attempt: usize) -> bool {
+    attempt == 0
+        && (error.is_authorization_error()
+            || error.is_retryable_staged_block_put_transport_failure())
 }
 
 #[cfg(test)]

@@ -152,6 +152,38 @@ test_that("library import works from files and in-memory parts", {
   ), silent = TRUE))
 })
 
+test_that("merged library ends preserve full part annotations", {
+  repo <- setup_repository()
+  columns <- list(c(a = "ATT", b = "CTT"), c(c = "AAC", d = "AAG"))
+  graph <- import_library(repo, "merged", columns, merge_ends = TRUE)
+  annotations <- graph$list_annotations()
+  names(annotations) <- vapply(annotations, function(a) a$name, character(1))
+  expect_length(annotations, 4)
+  expect_length(annotations$b$segments, 2)
+  expect_equal(annotations$b$segments[[2]], annotations$a$segments[[2]])
+  expect_equal(annotations$c$segments[[1]], annotations$d$segments[[1]])
+  bare <- repo$import_library("bare", columns, merge_ends = TRUE, annotate_parts = FALSE)
+  expect_length(bare$list_annotations(), 0)
+  files <- repo$import_library_files("files", fixture_path("affix_parts.fa"),
+                                     fixture_path("affix_layout.csv"), merge_ends = TRUE)
+  expect_true(any(vapply(files$list_annotations(), function(a) length(a$segments) > 1, logical(1))))
+})
+
+test_that("library updates share ends for both input formats", {
+  repo <- setup_repository()
+  repo$import_fasta(fixture_path("simple.fa"), sample = "parent")
+  columns <- list(c(a = "ATT", b = "CTT"), c(c = "AAC", d = "AAG"))
+  memory <- update_with_library(repo, "parent", "memory", "m123:7-20", columns,
+                                merge_ends = TRUE)
+  files <- repo$update_with_library_files("parent", "files", "m123:7-20",
+                                          fixture_path("affix_layout.csv"),
+                                          fixture_path("affix_parts.fa"), merge_ends = TRUE)
+  for (sample in list(memory, files)) {
+    annotations <- sample[[1]]$list_annotations()
+    expect_true(any(vapply(annotations, function(a) length(a$segments) > 1, logical(1))))
+  }
+})
+
 test_that("sequence update bindings work", {
   repo <- setup_repository()
   repo$import_fasta(fixture_path("simple.fa"), sample = "sample-a")

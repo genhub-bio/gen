@@ -8,7 +8,7 @@ use gen_models::{
 use crate::{
     commands::{cli_context::CliContext, commit_operation, get_default_collection},
     graphs::combinatorial_library::parse_library,
-    imports::library::import_library,
+    imports::library::{LibraryImportOptions, import_library_with_options},
 };
 
 /// Import Library files
@@ -17,6 +17,9 @@ pub struct Command {
     /// The name of the library
     #[clap(index = 1)]
     library_name: String,
+    /// Share common suffixes and prefixes at internal column boundaries
+    #[arg(long)]
+    merge_ends: bool,
     /// Override the Dolt commit message
     #[arg(short = 'm', long)]
     message: Option<String>,
@@ -76,14 +79,18 @@ pub fn execute(cli_context: &CliContext, cmd: Command) -> Result<()> {
         return Err(e.into());
     }
 
-    match import_library(
+    match import_library_with_options(
         context,
         collection_name,
         sample_name,
         &cmd.library_name,
         parts_list,
-        Some(&parts_path),
-        Some(&library_path),
+        LibraryImportOptions {
+            parts_file_path: Some(&parts_path),
+            library_file_path: Some(&library_path),
+            merge_ends: cmd.merge_ends,
+            ..Default::default()
+        },
     ) {
         Ok(operation_summary) => {
             conn.execute("END TRANSACTION", [])?;

@@ -100,4 +100,7 @@ jobs:
       - name: Test notebooks
         env:
           DOCKER_CONFIG: ${{ runner.temp }}/docker-anonymous
-        run: $VENV_BIN/pytest --nbmake --nbmake-timeout=120 .
+        # The Pichia notebook needs gen[codon] and downloads a codon table, so run it by hand.
+        run: >-
+          $VENV_BIN/pytest --nbmake --nbmake-timeout=120
+          --ignore=gen-python/examples/pichia_codon_optimization.ipynb .

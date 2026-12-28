@@ -1,10 +1,7 @@
 """Dependency-free rendering of a native RenderedFrame as ASCII/Unicode text.
 
-Shared by ``jupyter_widget.GraphWidget.__repr__`` (the ``text/plain``
-fallback used whenever the widget JS can't run) and
-``text_widget.TextGraphWidget`` (used without the extra or outside a live
-Jupyter kernel). Neither caller's import requirements apply here: this module
-must stay free of anywidget/ipywidgets/traitlets imports.
+Used by ``text_widget.TextGraphWidget``, which works without the ``jupyter``
+extra, so this module must stay free of anywidget/ipywidgets/traitlets imports.
 """
 
 from __future__ import annotations

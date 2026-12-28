@@ -17,7 +17,9 @@ use super::{
     DirectStorageProvider,
     capability::PushCapabilityRenewal,
     ensure_graph_remote, is_non_fast_forward_push_error, push_graph_branch,
-    push_session::{PushGraphTransferError, safe_graph_error_context},
+    push_session::{
+        DIRECT_PUSH_STAGE_PHASE, DOLT_PUSH_PHASE, PushGraphTransferError, safe_graph_error_context,
+    },
 };
 use crate::commands::remote::progress::TransferProgress;
 
@@ -246,10 +248,7 @@ fn push_graph_through_direct_session_inner(
                 let push_error = if is_non_fast_forward_push_error(&error) {
                     PushGraphTransferError::NonFastForward
                 } else {
-                    PushGraphTransferError::database(
-                        "running Dolt push to direct object-storage remote",
-                        error,
-                    )
+                    PushGraphTransferError::database(DOLT_PUSH_PHASE, error)
                 };
                 return Err(close_session_after_graph_failure(
                     session, progress, push_error,
@@ -266,7 +265,7 @@ fn push_graph_through_direct_session_inner(
                 let _heartbeat =
                     progress.heartbeat("staging graph blocks and accepting the session");
                 session.stage_request().map_err(|error| {
-                    PushGraphTransferError::database("staging direct-push operation", error)
+                    PushGraphTransferError::database(DIRECT_PUSH_STAGE_PHASE, error)
                 })
             };
             if let Err(primary_error) = stage_result {
@@ -344,8 +343,8 @@ mod tests {
     };
 
     use super::{
-        PushGraphTransferError, is_stale_accepted_session_error, preserve_graph_error_after_close,
-        safe_graph_error_context,
+        DOLT_PUSH_PHASE, PushGraphTransferError, is_stale_accepted_session_error,
+        preserve_graph_error_after_close, safe_graph_error_context,
     };
 
     #[test]
@@ -381,6 +380,22 @@ mod tests {
         assert!(!cleanup_context.contains("secret"));
         assert!(!error.to_string().contains("access_token"));
         assert!(!error.to_string().contains("signed"));
+    }
+
+    #[test]
+    fn test_browser_staged_block_failure_is_retryable_after_session_close() {
+        let primary = PushGraphTransferError::database(DOLT_PUSH_PHASE, SqlError::InvalidQuery);
+        let failure = StorageFailure {
+            phase: StorageFailurePhase::StageBlockPut,
+            cause: StorageFailureCause::SqliteCode(rusqlite::ffi::SQLITE_ERROR),
+        };
+        let error = preserve_graph_error_after_close(
+            primary,
+            Err(PushGraphTransferError::StorageFailure(failure)),
+        );
+
+        assert!(error.is_retryable_staged_block_put_transport_failure());
+        assert!(!error.is_terminal());
     }
 
     #[test]

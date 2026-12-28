@@ -10,6 +10,8 @@ use petgraph::graphmap::DiGraphMap;
 pub struct AnnotationSpan {
     pub id: HashId,
     pub name: String,
+    /// The feature type, such as `CDS`, when the annotation's source states one.
+    pub feature_type: Option<String>,
     pub segments: Vec<AnnotationSegment>,
 }
 
@@ -33,6 +35,7 @@ pub fn annotation_span_from_graph_locus(locus: &GraphLocus, name: &str) -> Annot
     AnnotationSpan {
         id: HashId::convert_str(name),
         name: name.to_string(),
+        feature_type: None,
         segments,
     }
 }
@@ -300,6 +303,7 @@ mod tests {
         let span = AnnotationSpan {
             id: HashId::convert_str("deleted_gene"),
             name: "deleted_gene".to_string(),
+            feature_type: None,
             segments: vec![AnnotationSegment {
                 node_id: node.node_id,
                 range: Range { start: 20, end: 20 },
@@ -316,6 +320,7 @@ mod tests {
         let span = AnnotationSpan {
             id: HashId::convert_str("x"),
             name: "x".into(),
+            feature_type: None,
             segments: vec![],
         };
         assert!(graph_locus_from_annotation_span(&span, &LoadedNodeSlices::new(&graph)).is_none());
@@ -362,6 +367,7 @@ mod tests {
         let span = AnnotationSpan {
             id: HashId::convert_str("source"),
             name: "source".into(),
+            feature_type: None,
             segments: vec![
                 make_segment("split-node", 0, 395, Strand::Forward),
                 make_segment("split-node", 483, 2686, Strand::Forward),
@@ -396,6 +402,7 @@ mod tests {
         let span = AnnotationSpan {
             id: HashId::convert_str("source"),
             name: "source".into(),
+            feature_type: None,
             segments: vec![make_segment("split-node", 300, 600, Strand::Forward)],
         };
 
@@ -423,6 +430,7 @@ mod tests {
         let span = AnnotationSpan {
             id: HashId::convert_str("x"),
             name: "my_gene".into(),
+            feature_type: None,
             segments: vec![make_segment("n1", 0, 10, Strand::Forward)],
         };
         assert_eq!(span_label_text(&span), "my_gene›");
@@ -433,6 +441,7 @@ mod tests {
         let span = AnnotationSpan {
             id: HashId::convert_str("x"),
             name: "my_gene".into(),
+            feature_type: None,
             segments: vec![make_segment("n1", 0, 10, Strand::Reverse)],
         };
         assert_eq!(span_label_text(&span), "‹my_gene");
@@ -443,6 +452,7 @@ mod tests {
         let span = AnnotationSpan {
             id: HashId::convert_str("x"),
             name: "my_gene".into(),
+            feature_type: None,
             segments: vec![
                 make_segment("n1", 0, 10, Strand::Forward),
                 make_segment("n2", 0, 10, Strand::Reverse),
@@ -456,6 +466,7 @@ mod tests {
         let span = AnnotationSpan {
             id: HashId::convert_str("x"),
             name: "my_gene".into(),
+            feature_type: None,
             segments: vec![],
         };
         assert_eq!(span_label_text(&span), "my_gene");
@@ -468,6 +479,7 @@ mod tests {
         let span = AnnotationSpan {
             id: HashId::convert_str("x"),
             name: "x".into(),
+            feature_type: None,
             segments: vec![make_segment("n1", 0, 10, Strand::Forward)],
         };
         assert!(span_is_single_node(&span, &LoadedNodeSlices::new(&graph)));
@@ -480,6 +492,7 @@ mod tests {
         let span = AnnotationSpan {
             id: HashId::convert_str("x"),
             name: "x".into(),
+            feature_type: None,
             segments: vec![
                 make_segment("n1", 0, 10, Strand::Forward),
                 make_segment("n1", 10, 20, Strand::Forward),
@@ -496,6 +509,7 @@ mod tests {
         let span = AnnotationSpan {
             id: HashId::convert_str("x"),
             name: "x".into(),
+            feature_type: None,
             segments: vec![
                 make_segment("n1", 0, 10, Strand::Forward),
                 make_segment("n2", 0, 10, Strand::Forward),
@@ -510,6 +524,7 @@ mod tests {
         let span = AnnotationSpan {
             id: HashId::convert_str("x"),
             name: "x".into(),
+            feature_type: None,
             segments: vec![],
         };
         assert!(span_is_single_node(&span, &LoadedNodeSlices::new(&graph)));
@@ -534,6 +549,7 @@ mod tests {
         let span = AnnotationSpan {
             id: HashId::convert_str("x"),
             name: "x".into(),
+            feature_type: None,
             segments: vec![
                 make_segment("split-node", 5, 10, Strand::Forward),
                 make_segment("split-node", 10, 15, Strand::Forward),

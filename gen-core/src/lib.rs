@@ -28,6 +28,9 @@ pub use strand::Strand;
 pub static NO_CHROMOSOME_INDEX: i64 = -1;
 pub static PRESERVE_EDIT_SITE_CHROMOSOME_INDEX: i64 = -2;
 pub static INDETERMINATE_CHROMOSOME_INDEX: i64 = -3;
+/// A same-coordinate record that keeps a locally resolved port from routing through a junction.
+/// The direct connections at this port are stored separately.
+pub static RESOLVED_JUNCTION_CHROMOSOME_INDEX: i64 = -4;
 /// Number of bytes in a native Dolt commit hash.
 pub const DOLT_HASH_SIZE: usize = 20;
 /// Number of bytes in a Gen domain identifier.

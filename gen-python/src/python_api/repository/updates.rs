@@ -2,17 +2,15 @@ use std::path::Path;
 
 use r#gen::{
     fasta::FastaError,
-    graphs::combinatorial_library::parse_library,
     updates::{
         fasta::update_with_fasta,
         gaf::update_with_gaf,
         genbank::update_with_genbank,
         gfa::update_with_gfa,
-        library::update_with_library,
         vcf::{VcfError, update_with_vcf},
     },
 };
-use gen_models::{errors::OperationError, sample::Sample};
+use gen_models::errors::OperationError;
 use pyo3::{
     exceptions::{PyFileNotFoundError, PyRuntimeError},
     prelude::*,
@@ -20,11 +18,7 @@ use pyo3::{
 use pyo3_stub_gen::derive::gen_stub_pymethods;
 
 use super::{PyRepository, run_context_operation_write};
-use crate::python_api::{
-    sample::PySample,
-    sequence::{PySequence, library_parts},
-    utils::absolute_path_string,
-};
+use crate::python_api::{sample::PySample, utils::absolute_path_string};
 
 #[gen_stub_pymethods]
 #[pymethods]
@@ -226,13 +220,14 @@ impl PyRepository {
     /// reference : str or list of str, optional
     ///     The reference sample, or samples, the variants are applied to.
     /// genotype : str, optional
-    ///     Genotype, such as ``"0/1"`` or ``"1"``, to use for every variant when the VCF has no
-    ///     genotype columns of its own. Give ``sample`` with it.
+    ///     Fixed genotype, such as ``"0/1"`` or ``"1"``, to use for every variant. Give
+    ///     ``sample`` with it. Together these override any genotype columns in the file.
     /// sample : str, optional
-    ///     Only apply this VCF sample column, or, for a VCF without genotype columns, the name of
-    ///     the sample to create.
+    ///     Output sample name for a fixed genotype. Without ``genotype``, Gen processes
+    ///     all sample columns. Select the desired sample by name in the returned list.
     /// in_place : bool, default False
-    ///     Edit the reference sample itself instead of creating new samples.
+    ///     Apply variants using coordinates in the existing target graphs. This does
+    ///     not change which samples receive the updates.
     /// collection : str, optional
     ///     Collection of the samples. Defaults to the repository's default collection.
     ///
@@ -383,124 +378,6 @@ impl PyRepository {
                 ))
             },
             |err| PyRuntimeError::new_err(format!("Failed to update from '{}': {err}", filename)),
-        )
-    }
-
-    /// Replace a region of a sample with a combinatorial library, as a new sample.
-    ///
-    /// Parameters
-    /// ----------
-    /// sample : str or None
-    ///     The sample to start from, or ``None`` for the default sample.
-    /// new_sample_name : str
-    ///     Name of the sample to create for the result.
-    /// path_name : str
-    ///     The region to replace, such as ``"plasmid:120-480"``.
-    /// parts_list : list of list of Sequence
-    ///     The library's columns in order, each a list of named `Sequence` alternatives, as in
-    ///     `import_library`.
-    /// collection : str, optional
-    ///     Collection of the samples. Defaults to the repository's default collection.
-    ///
-    /// Returns
-    /// -------
-    /// Sample
-    ///     The new sample.
-    #[pyo3(signature = (sample, new_sample_name, path_name, parts_list, collection=None))]
-    fn update_with_library(
-        &self,
-        sample: Option<String>,
-        new_sample_name: String,
-        path_name: String,
-        parts_list: Vec<Vec<PySequence>>,
-        collection: Option<String>,
-    ) -> PyResult<PySample> {
-        let collection = collection.unwrap_or_else(|| self.get_default_collection());
-        let sample = sample.unwrap_or_else(|| Sample::DEFAULT_NAME.to_string());
-        let rust_parts_list = library_parts(&parts_list)?;
-        run_context_operation_write(
-            &self.context,
-            |ctx| {
-                let operation_summary = update_with_library(
-                    ctx,
-                    &collection,
-                    &sample,
-                    &new_sample_name,
-                    &path_name,
-                    rust_parts_list.clone(),
-                    None,
-                    None,
-                )
-                .map_err(|e| PyRuntimeError::new_err(format!("Update failed: {e}")))?;
-                Ok((
-                    self.block_groups_in_sample(&collection, &new_sample_name),
-                    operation_summary,
-                ))
-            },
-            |err| PyRuntimeError::new_err(format!("Update failed: {err}")),
-        )
-    }
-
-    /// Replace a region of a sample with a combinatorial library read from files, as a new sample.
-    ///
-    /// The same as `update_with_library`, with the parts and columns read from files as in
-    /// `import_library_files`.
-    ///
-    /// Parameters
-    /// ----------
-    /// sample : str
-    ///     The sample to start from.
-    /// new_sample : str
-    ///     Name of the sample to create for the result.
-    /// path_name : str
-    ///     The region to replace, such as ``"plasmid:120-480"``.
-    /// library : str
-    ///     Path of a CSV file without a header, one column per slot listing part names in rows.
-    ///     Relative paths are resolved against the current working directory.
-    /// parts : str
-    ///     Path of a FASTA file of named parts.
-    /// collection : str, optional
-    ///     Collection of the samples. Defaults to the repository's default collection.
-    ///
-    /// Returns
-    /// -------
-    /// Sample
-    ///     The new sample.
-    #[pyo3(signature = (sample, new_sample, path_name, library, parts, collection=None))]
-    fn update_with_library_files(
-        &self,
-        sample: String,
-        new_sample: String,
-        path_name: String,
-        library: String,
-        parts: String,
-        collection: Option<String>,
-    ) -> PyResult<PySample> {
-        let parts = absolute_path_string(&parts)?;
-        let library = absolute_path_string(&library)?;
-        let parts_list = parse_library(&parts, &library)
-            .map_err(|_| PyRuntimeError::new_err("Couldn't parse library files."))?;
-        let collection = collection.unwrap_or_else(|| self.get_default_collection());
-        run_context_operation_write(
-            &self.context,
-            |ctx| {
-                let operation_summary = update_with_library(
-                    ctx,
-                    &collection,
-                    &sample,
-                    &new_sample,
-                    &path_name,
-                    parts_list.clone(),
-                    Some(&parts),
-                    Some(&library),
-                )
-                .map_err(|e| PyRuntimeError::new_err(format!("Update failed: {e}")))?;
-                Ok((
-                    self.block_groups_in_sample(&collection, &new_sample),
-                    operation_summary,
-                ))
-            },
-            |err| PyRuntimeError::new_err(format!("Update failed: {err}")),
         )
     }
 }

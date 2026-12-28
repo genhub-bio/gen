@@ -1516,7 +1516,7 @@ class NotebookSession:
         if current_branch is None:
             raise NotebookSessionError("The repository has no checked out branch")
         current_name = current_branch.name
-        known_branches = {branch.name for branch in self.repository.get_branches()}
+        known_branches = {branch.name for branch in self.repository.branches}
 
         if create_branch:
             if target_branch in known_branches:

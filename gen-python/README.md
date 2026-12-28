@@ -8,8 +8,12 @@ full reference is at [gen.readthedocs.io](https://gen.readthedocs.io).
 The package installs the `gen` command-line client and exposes the full Gen data
 model — repositories, sequence graphs, import/export pipelines — from Python and
 Jupyter notebooks. An optional Jupyter widget provides interactive graph
-visualization. Plotting falls back to a readable textual rendering without the
-extra or outside a live Jupyter kernel, including terminal and AI REPL sessions.
+visualization. Terminals, scripts and AI agents get a text drawing instead, and
+`plot(renderer="image")` draws a PNG image anywhere.
+
+Use `pip install "gen[jupyter]"` for the interactive widget, `pip install "gen[codon]"`
+for [reverse translation with DNA Chisel](API.md#reverse-translation), or
+`pip install "gen[all]"` for both.
 
 ## Quick start
 
@@ -22,16 +26,18 @@ repository's default sample, named `"reference"`:
 ```python
 import gen
 
-repo = gen.Repository("path/to/.gen")
+repo = gen.Repository("path/to/workspace")   # opens or creates .gen inside this folder
 
 sample = repo.import_fasta("path/to.fa")     # -> Sample
 sg = sample[0]                               # -> SequenceGraph
-part = repo.import_sequence("ATG", "codon")  # -> SequenceGraph
+parts = repo.new_sample("parts")             # empty view before the first import
+part = repo.import_sequence("ATG", "codon", sample=parts)
+assert repo.get_sample("parts")["codon"].id == part.id
 
 samples = repo.samples                       # -> list[Sample]
 graphs = repo.get_sequence_graphs()          # -> list[SequenceGraph]
 
-sample.plot()  # or sg.plot()
+sample.plot()  # or sg.plot(); outside a notebook, print(sample.plot())
 ```
 
 ## GenHub browser notebooks
@@ -44,7 +50,9 @@ the commit widget pushes a branch:
 
 Browser-cloud builds use the published crates.io release of
 `rusqdoltlite` 0.41.5, which resolves `libdoltlite-sys` to 0.38.28. The root
-and Python Cargo lockfiles pin both versions.
+and Python Cargo lockfiles pin both versions. Import raw GFF and BED files on a
+native installation before opening the repository in a browser. Building their
+indexes requires worker threads that the single-threaded Pyodide runtime lacks.
 
 ```python
 from gen.browser import NotebookSession
@@ -111,6 +119,7 @@ Clone and version-control repositories with the same object-oriented workflow:
 ```python
 repo = gen.clone("https://www.genhub.bio/api/repos/owner/repository")
 feature = repo.checkout("experiment", create=True)
+print([branch.name for branch in repo.branches])
 
 # Import or update sequences on the feature branch.
 repo.checkout("main")
@@ -192,8 +201,8 @@ The graph, annotations, and widget remain available for further exploration.
 
 Edits and imports commit automatically by default when the graph connection is in SQLite
 autocommit mode. Use `repo.transaction(message=None)` or
-`graph.transaction(message=None)` to group changes; the graph form applies to its owning
-repository.
+`graph.transaction(message=None)` to group changes. Both cover the whole repository, including
+edits to other graphs. The graph form is for functions that only receive a graph.
 
 Calling `transaction()` opens the transaction immediately, even without a `with` block. Commit or
 roll it back explicitly when managing it manually:
@@ -201,7 +210,7 @@ roll it back explicitly when managing it manually:
 ```python
 graph = repo.get_sequence_graphs(sample="design")[0]
 transaction = repo.transaction()
-graph.replace("vector:4-8", "GGGG", message="try a new motif")
+graph.replace((graph[4], graph[7]), "GGGG")
 operation = transaction.commit("update design sequences")
 # Call transaction.rollback() instead to discard the trial edits.
 ```
@@ -209,7 +218,7 @@ operation = transaction.commit("update design sequences")
 ```python
 graph = repo.get_sequence_graphs(sample="design")[0]
 with repo.transaction() as transaction:
-    graph.replace("vector:4-8", "GGGG", message="try a new motif")
+    graph.replace((graph[4], graph[7]), "GGGG")
     repo.update_with_vcf("variants.vcf", reference="design")
     # Read the trial graph, then undo the most recent successful operation if needed.
     transaction.undo()
@@ -246,26 +255,44 @@ unreferenced cache files after a rollback; graph rows and asset metadata are rol
 
 ## Sequence editing
 
-`SequenceGraph.replace(target, sequence)` and `delete(target)` edit the sequence
-a target covers. Targets accept region strings, search-result `Locus` objects,
-and `Annotation` objects. Replacement and deletion remove the target from the
-active path; later edits using those removed positions raise `ValueError`.
+Pass a single `Position` or an inclusive `(start, end)` tuple to `replace`, `delete`,
+`add_variant` or `add_bypass`. For a locus, use `(locus.start, locus.end)`.
+Each tuple endpoint can be a `Position` or `SuperPosition`. Supply both in reading
+order on the same strand. Both are inclusive, so
+`sg.delete((sg.start, midpoint))` removes every prefix through a shared
+midpoint. The interval must enclose all affected routes. By default, replacement
+and deletion remove the target from the active graph. Later edits using removed
+positions raise `ValueError`.
 
-Insertions are addressed by a `Position`, such as `locus.start()` or
-`locus.end()`, the first and last position of a locus in reading order.
+Insertions are addressed by a `Position`, such as `locus.start` or
+`locus.end`, the first and last position of a locus in reading order.
 
-Index or slice a search-result locus in sequence-reading order, across node boundaries:
+Index a graph along its current path. To follow a base across edits, index the
+original graph and attach the resulting position to the edited graph with `.on()`.
+
+```python
+reference = repo.import_sequence("AATT", name="demo", sample="original")
+edited = reference.sample.copy("edited")[0]
+edited.insert("CC", before=edited[2])
+assert edited[:].sequence == "AACCTT"
+assert reference[2].on(edited) == edited[4]
+```
+
+Both graphs must share the underlying node at that base. If the target graph
+doesn't contain it, `.on()` raises `ValueError`.
+
+The same indexing and slicing rules apply to a search-result locus in reading order:
 
 ```python
 locus[100]       # Position
 locus[100:150]   # Locus, half-open interval [100, 150)
-locus[-1]        # final Position, equivalent to locus.end()
+locus[-1]        # final Position, equivalent to locus.end
 locus[:]        # a Locus covering the same span
 ```
 
 Use Python slice syntax `locus[100:150]`; `locus[100-150]` evaluates to `locus[-50]`.
 Offsets are relative to the locus, not to a graph node. `locus[0]` equals
-`locus.start()`. Negative indices count from the end; omitted and negative slice
+`locus.start`. Negative indices count from the end; omitted and negative slice
 bounds follow Python conventions, and slice bounds are clipped to the locus.
 Out-of-range indices (including all indices on an empty locus) and empty or
 inverted slices raise `IndexError`. Keys must be integers (including objects
@@ -288,19 +315,20 @@ is needed. Saved loci also work with `Annotation(locus, name)`, widget `show()`
 and `go_to()`, and annotation tracks after unrelated edits.
 
 Indexed positions can be passed to `sg.insert("ACGT", after=locus[100])` or
-`sg.insert("ACGT", before=locus[100])`. Sliced loci can be passed to
-`sg.replace(locus[100:150], "ACGT")` and `sg.delete(locus[100:150])`.
+`sg.insert("ACGT", before=locus[100])`. To edit the bases in `locus[100:150]`, pass
+`(locus[100], locus[149])` to `sg.replace` or `sg.delete`.
 
 `insert(sequence, after=position)` adds the sequence right after that position
-and `insert(sequence, before=position)` right before it. Pass one of the two,
-not both. The insertion attaches to whatever reads next to the position, so
+and `insert(sequence, before=position)` right before it. Pass both to select the
+existing connections between them. With one side given, the insertion attaches
+to whatever reads next to the position, so
 inserting after the last position before a fork puts the new sequence on every
 branch, while inserting before the first position of one branch puts it on that
-branch only. `insert` never removes sequence, so use `replace` to swap out what
-lies between two positions. A position keeps naming the same point of its node
+branch only. To change the bases from `first` through `last`, including both,
+use `sg.replace((first, last), sequence)`. A position keeps naming the same point of its node
 when later edits split that node.
 
-To insert at several places at once, combine positions with `|`:
+Use `|` to combine positions into one insertion boundary.
 `position_a | position_b` gives a `SuperPosition`, and `|` also joins a
 superposition with a position or with another superposition. `after` and
 `before` each accept a `Position` or a `SuperPosition`, and a superposition
@@ -309,65 +337,131 @@ combine choose which routes it lands on.
 
 Positions and superpositions know the sequence graph their locus came from, so
 they can walk it: `position + 1` is the next position on its strand, and
-`position - 1` the one before. The result stays a `Position` while the step lands
-on a single point and becomes a `SuperPosition` once it lands at a fork, one
-position per branch. A superposition that covers several positions does not
-step. Use `position.on(sg)` to attach a position to a different sequence graph
+`position - 1` the one before. A walk from one `Position` returns a `Position`
+when all routes reach the same base, or a `SuperPosition` when they reach
+distinct bases. Stepping a superposition moves all its positions and returns
+a superposition. Use `position.on(sg)` to attach a position to a different sequence graph
 that shares its nodes, such as a copy of the sample.
 
 Both sides matter most in a combinatorial layer, where every part of one column
 reads into every part of the next. With parts `a1`, `a2`, `a3` each reading into
-`b1`, `b2`, `b3`, `after=a1.end()` puts the new sequence between `a1` and all of
-`b1`, `b2`, `b3`, and adding `before=b1.start()` narrows it to `a1` into `b1`.
-`after=SuperPosition(a1.end(), a2.end())` routes `a1` and `a2` through the new
-sequence and leaves `a3` reading straight into the next column. One call inserts
-one piece of sequence connected to everything its sides name, so to keep
-separate routes apart, insert once per route:
+`b1`, `b2`, `b3`, `after=a1.end` puts the new sequence between `a1` and all of
+`b1`, `b2`, `b3`, and adding `before=b1.start` narrows it to `a1` into `b1`.
+`after=SuperPosition(a1.end, a2.end)` routes `a1` and `a2` through the new
+sequence and leaves `a3` reading straight into the next column.
+
+Each named position needs an adjacent match. One call connects every selected
+source to every selected destination through one shared node, even across
+parallel branches. If only a → b and c → d exist, the following call also
+connects a to d and c to b.
 
 ```python
-# a reads into b, and separately c reads into d. A single insert after
-# SuperPosition(a.end(), c.end()) would also let a read on into d and c into b.
-for left in (a.end(), c.end()):
+tag = sg.insert("ACGT", after=a.end | c.end)
+```
+
+To keep the original pairings, make separate calls on the starting graph.
+Successive sites along the same route also require separate calls to avoid a cycle.
+
+```python
+for left in (a.end, c.end):
     sg.insert("ACGT", after=left)
 ```
+
+Each edit uses the current neighbors.
 
 Each call records one operation when SQLite is in autocommit mode. Inside an
 open SQL transaction or `repo.transaction()`, edits stay in the working
 set until the outermost commit. Failed calls roll back their own changes and
 operation record. Use `repo.transaction()` to group a series of edits into one
-history entry; see [Repository transactions](#repository-transactions). Every
-editing method accepts an optional `message` used as the operation's commit
-message; when omitted, a description of the edit is generated instead.
-`stack=True` adds the edit as an alternative next to what is already there and
-leaves the active path unchanged.
+history entry. See [Repository transactions](#repository-transactions).
+Use `graph.transaction("message")` for a custom commit message.
 
-At a join or fork, `delete` and `replace` reconnect every route at the target's
-boundary. This also applies immediately downstream of a heterozygous call;
-shared edits use alternative routes rather than a single chromosome copy.
-See [Editing a sequence graph at forks and junctions](https://github.com/genhub-bio/gen/blob/main/gen-python/examples/editing_targets_and_junctions.ipynb)
-for examples with follow-up insertions and stacking.
+`insert`, `replace`, `delete` and `splice` update the current path when it crosses
+the edit. Gen keeps the reference path intact. To keep all original routes and
+leave the current path unchanged, use `add_variant` in place of `replace`,
+`add_insertion` in place of `insert`, `add_bypass` in place of `delete`, or
+`add_subgraph` in place of `splice`.
+
+The flanks in `after=` and `before=` are exclusive. Supply one or both.
+`sg.span_between(left, right)` returns the inclusive span inside those flanks.
+`sg.add_variant(sg.span_between(left, right), "TT")` offers an alternative to that
+span. `sg.add_insertion("TT", after=left)` offers an insertion after `left`.
+
+`sg.splice(donor, span, before=sg.sink)` appends an inclusive donor span.
+Omit `span` for the whole graph. Every endpoint resolves on the donor.
+Both `splice` and `add_subgraph` reuse donor nodes unless a selected donor
+position also occurs in the part of the graph you keep. In that case Gen
+copies the selected nodes and their stored annotations. Returning an edited
+piece to its original span can preserve annotations across both joins.
+To make an independent copy up front, use
+`sg.subgraph("copy", start, end, relabel_nodes=True)` when extracting it.
+
+To return an edited subgraph or chunk, save the flanks around it before editing
+and call `sg.splice(piece, after=left, before=right)`. Inherited annotations keep
+their identities.
+On independent copies made during extraction, `..` marks each clipped end of
+the annotation name in feature reading order.
+
+At a join or fork, `delete` and `replace` connect each selected incoming route
+to every selected outgoing route. When some of those combinations were missing,
+both edits can create new routes.
+The [junction selection notebook](examples/junction_selection.ipynb) plots
+an example of each. For graph fragments, `splice` uses one shared fragment.
+With only `after=`, all selected positions must have the same set of immediate
+successors in the graph. With only `before=`, they must have the same set of
+immediate predecessors. The DNA sequences can differ.
+With both sides supplied, every left position must reach every right position.
+See [Editing a sequence graph at forks and joins](examples/editing_targets_and_junctions.ipynb)
+for examples with follow-up insertions and variants.
+
+Use the returned allele’s `locus` to target the next edit. Here the deletion removes just
+the middle two bases of the replacement, leaving the trailing insertion intact.
 
 ```python
-for annotation in sg.annotations:
-    sg.delete(annotation.locus)
-
-inserted = sg.replace("chr1:100-110", "ACGT")
-sg.insert("TT", after=inserted.end())
-sg.delete(inserted.slice(1, 3))
+sg = repo.import_sequence("AGCCGGCT", name="chain", sample="edits")
+replacement = sg.replace((sg[2], sg[5]), "ACGT").locus
+sg.insert("TT", after=replacement.end)
+sg.delete((replacement[1], replacement[2]))
+assert str(sg.all_sequences()[0]) == "AGATTTCT"
 ```
 
-`insert` and `replace` return the inserted region's `Locus`, which you can then
-immediately annotate using `SequenceGraph.add_annotation(locus, name, track="default")`.
+`insert`, `replace`, `add_variant` and `add_insertion` return an `Allele` with a
+`locus`. For `delete` and `add_bypass`, the allele holds the requested inclusive
+`span`. To annotate introduced bases, use `sg.add_annotation(allele.locus, name)`.
+For one base, pass a single position to any of the four interval edits,
+for example `sg.replace(sg[2], "A")`.
+
+Import a library into its own sample so it stays out of exports of the target
+sample. Each column holds named alternatives. Set `merge_ends=True` on import
+to share common ends at internal column boundaries.
+
+```python
+parts = [
+    [gen.Sequence("a", "ATT"), gen.Sequence("b", "CTT")],
+    [gen.Sequence("c", "AAC"), gen.Sequence("d", "AAG")],
+]
+with repo.transaction("Add library alternatives to a copy"):
+    library = repo.import_library("cassette", parts, sample="inserts", merge_ends=True)
+    target = sg.sample.copy("with_library")[sg.name]
+    target.add_subgraph(library, after=target[1], before=target[6])
+```
+
+The original path remains available. To replace the bases between those flanks,
+use `target.splice(library, after=target[1], before=target[6])` instead. For a
+parts FASTA and layout CSV, import with
+`repo.import_library_files("cassette", parts_fasta, layout_csv, sample="inserts")`.
+
 Saved loci remain valid when unrelated edits shift or carve the
 graph. Use `Sample.copy()` to create a complete child sample before editing its sequence graphs. The
 destination name must be new; copying an existing sample raises an error.
 
 ```python
-child = sample.copy("edited")
+child = sg.sample.copy("edited")
 sequence = child[0]
-inserted = sequence.replace(annotation, "ACGT")
+inserted = sequence.replace((sequence[0], sequence[1]), "ACGT").locus
 sequence.add_annotation(inserted, "mutation")
 ```
+
 At full detail, the widget uses the CLI's annotation display: packed directional
 bars beneath nodes. `widget.show(annotation)` navigates to and highlights that annotation.
 Both full and compact detail center annotation names inside their arrows when they fit
@@ -420,12 +514,13 @@ A neighboring `.tbi` index is discovered automatically, or `index=` can specify
 another path. This records the file as an asset; it does not create database
 annotation rows.
 
-Imported files behave like database annotation groups once recorded. A plotted
-widget draws every file's features and lists the file under `widget.tracks`, so
-`show_track(name)` and `hide_track(name)` work with the file's `name`. Indexed
-files are read for the part of the graph in view and reloaded as you scroll.
+The widget lists imported files in `widget.tracks`. File tracks start hidden because
+the file does not identify a sample. Use `widget.show_track(name)` for a file that
+matches the displayed sample and `widget.hide_track(name)` to hide it again.
+Indexed files are read in chunks around the current position as you scroll.
 `SequenceGraph.annotations` includes the features of every imported file, read in
-full, with the file's name as their `track`.
+full, with the file's name as their `track`. Get one by name with
+`sg.get_annotation(name, track=...)`, or filter the list with `sg.get_annotations(track=...)`.
 
 ## Enumerating sequences
 
@@ -473,8 +568,8 @@ layer owns:
 A thin layer on top of the compiled extension. `__init__.py` re-exports everything
 from the native module at the package level and keeps `dir(gen)` to the public names.
 `jupyter_widget.py` contains `GraphWidget`, an [anywidget](https://anywidget.dev) subclass
-returned by `plot()` in a live Jupyter kernel (`text_widget.TextGraphWidget` elsewhere, with the
-same methods and `rows`/`cols`/`page_index`/`page_count`/`frame` attributes). It:
+returned by `plot()` in a live Jupyter kernel (`plot(renderer="text")` returns
+`text_widget.TextGraphWidget`, with the same methods and `rows`/`cols`/`page_index`/`page_count`/`frame` attributes). It:
 
 - holds an internal Rust graph controller and requests rendered frames from it,
 - syncs frames to the browser frontend via the `frame` traitlet (plus `page_count`/
@@ -528,12 +623,23 @@ cd gen-python && make test           # all three
 
 ## For AI agents
 
-`Sample.plot()` / `SequenceGraph.plot()` return a `TextGraphWidget` in plain
-Python, including AI REPLs, even when `gen[jupyter]` is installed. Drive and
-inspect it without a browser or JS; use `repr(widget)` to see the current state
-as ASCII (`print(widget)` works too). The first frame printed starts with a `#`
-orientation header meant for the agent; when showing a graph to a user, omit it and paste
-only the frame in a fenced code block.
+`Sample.plot()` / `SequenceGraph.plot()` take a `renderer`:
+
+- `"widget"`, the default in Jupyter, is the interactive widget. Asking for it outside a live
+  Jupyter kernel raises an error that names the other two.
+- `"text"`, the default everywhere else, returns a `TextGraphWidget`. Drive and inspect it without a browser or JS:
+  `print(widget)` shows the current view in characters. Paste that in a fenced code block to show
+  a graph to a user.
+- `"image"` returns a PNG image in memory; `save_png(path)` writes it to a file.
+
+The environment variable `GEN_PLOT_RENDERER` sets the renderer of calls that do not name one.
+`make notebook-freeze RENDERER=text` uses it to save the example notebooks with text drawings, and
+replaces any other image in their outputs with a short note.
+
+In a notebook, the text stored next to a widget only says which renderers to use. Call
+`plot(renderer="text")` to read the graph there.
+
+The text and notebook widgets have the same methods:
 
 - A widget from `sample.plot()` pages through every sequence graph in the
   sample; one from `sg.plot()` shows just that one graph (one page).
@@ -549,8 +655,8 @@ only the frame in a fenced code block.
   zoom. Plots open with names shown; zooming out once also hides them, so long names don't
   stretch the nodes, and the full-sequence view always names every annotation. Both return the
   widget.
-- All of the above mutate the widget in place and re-render; print
-  `repr(widget)` afterward to see the effect.
+- All of the above mutate the widget in place and re-render; `print(widget)`
+  afterward to see the effect.
 - `widget.save_png("plot.png", cols=120, rows=30)`: write the current view to
   a PNG. Works without `gen[jupyter]`; each omitted dimension uses the widget's
   current viewport size. Set either dimension independently to capture more of
@@ -561,26 +667,26 @@ only the frame in a fenced code block.
   high-density screens.
 - `sg.plot(go_to=target)` / `sample.plot(go_to=target)`: navigate before displaying.
   Accepts the same `Position`, `SuperPosition`, `Locus`, and `Annotation` targets as
-  `widget.go_to()`, for interactive, text, and static plots. For example,
-  `sg.plot(interactive=False, go_to=sg.region("chr1:900-920"))`.
-- `sg.plot(interactive=False, rows=30, cols=120)`: return an in-memory PNG image
+  `widget.go_to()`, with any renderer. For example,
+  `sg.plot(renderer="image", go_to=sg.region("chr1:900-920"))`.
+- `sg.plot(renderer="image", rows=30, cols=120)`: return an in-memory PNG image
   that displays as the last expression in a notebook cell, without writing a file.
   `rows` and `cols` set its render canvas; blank space is trimmed as with `save_png`.
-  `sample.plot(interactive=False)` renders its first sequence graph; its `go_to`
+  `sample.plot(renderer="image")` renders its first sequence graph; its `go_to`
   target should belong to that graph. PNG exports use smooth curves, while the
   interactive/text views retain their terminal layout mode.
 
 ```python
 import gen
 
-repo = gen.Repository("path/to/.gen")
-sample = repo.import_fasta("path/to.fa")  # or repo.samples[0], etc.
+repo = gen.Repository("path/to/workspace")
+sample = repo.get_sample("reference")  # from the quick start
 
-widget = sample.plot()       # pages through the sample's sequence graphs
-print(repr(widget))          # plain-text fallback, e.g. "[1/20] <name> ..."
+widget = sample.plot(renderer="text")  # pages through the sample's sequence graphs
+print(widget)                # e.g. "[1/20] <name> ..."
 
 widget.next_page()           # switch graphs: next_page() / prev_page()
 widget.zoom_in()             # zoom_in() / zoom_out()
 widget.scroll_right()        # pan within current graph: scroll_left/right/up/down()
-print(repr(widget))          # check the result via repr(), no browser needed
+print(widget)                # check the result, no browser needed
 ```

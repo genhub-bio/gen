@@ -29,6 +29,7 @@ Samples and sequence graphs
 
    Sample
    SequenceGraph
+   Allele
    Node
 
 Coordinates

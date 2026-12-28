@@ -265,21 +265,15 @@ impl PyRepository {
     ///     Where to pull from. Defaults to the branch's remote, then the default remote.
     /// branch : str or Branch, optional
     ///     The branch to pull. Defaults to the current branch.
+    /// include_assets : bool, default True
+    ///     Download the referenced immutable assets as part of the pull. Set to ``False`` when a
+    ///     caller will use a lazy or separately scoped storage path.
     ///
     /// Raises
     /// ------
     /// RuntimeError
     ///     If no remote is given or configured, or the pull fails.
     #[cfg(feature = "remote")]
-    /// Pull the selected branch, optionally materializing its assets locally.
-    ///
-    /// The default downloads referenced asset files as part of the pull.
-    ///
-    /// Parameters
-    /// ----------
-    /// include_assets : bool, default True
-    ///     Download the referenced immutable assets. Set to ``False`` when a caller will use a
-    ///     lazy or separately scoped storage path.
     #[pyo3(signature = (remote=None, branch=None, *, include_assets=true))]
     fn pull(
         &mut self,
@@ -318,21 +312,15 @@ impl PyRepository {
     ///     Where to fetch from. Defaults to the branch's remote, then the default remote.
     /// branch : str or Branch, optional
     ///     The branch to fetch. Defaults to the current branch.
+    /// include_assets : bool, default True
+    ///     Download the referenced immutable assets as part of the fetch. Set to ``False`` when a
+    ///     caller will use a lazy or separately scoped storage path.
     ///
     /// Raises
     /// ------
     /// RuntimeError
     ///     If no remote is given or configured, or the fetch fails.
     #[cfg(feature = "remote")]
-    /// Fetch the selected branch without changing the checkout.
-    ///
-    /// The default downloads referenced asset files as part of the fetch.
-    ///
-    /// Parameters
-    /// ----------
-    /// include_assets : bool, default True
-    ///     Download the referenced immutable assets. Set to ``False`` when a caller will use a
-    ///     lazy or separately scoped storage path.
     #[pyo3(signature = (remote=None, branch=None, *, include_assets=true))]
     fn fetch(
         &mut self,
