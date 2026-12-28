@@ -521,6 +521,125 @@ class SpliceTests(RepositoryTestCase):
             self.assertEqual(sequences(graph), ["AACCGGTT"])
             self.assertEqual(piece[:].sequence, "CTCGG")
 
+    def check_library_attachments(self, target, donor, expected_annotations):
+        added = target.sample.copy(f"{donor.name}-added")[0]
+        replaced = target.sample.copy(f"{donor.name}-replaced")[0]
+        right = len(target[:]) - 2
+        added.add_subgraph(donor, after=added[1], before=added[right])
+        replaced.splice(donor, after=replaced[1], before=replaced[right])
+        for graph in (donor, added, replaced):
+            with self.subTest(graph=graph.sample.name):
+                self.assertCountEqual(
+                    [
+                        (a.name, a.locus.strand, a.locus.sequence)
+                        for a in graph.annotations
+                    ],
+                    expected_annotations,
+                )
+        return added, replaced
+
+    def test_reverse_library_between_forward_flanks(self):
+        target = self.repository.import_sequence(
+            "ACGTACGT", name="vector", sample="parent"
+        )
+        columns = [[gen.Sequence("first", "AA")], [gen.Sequence("second", "GC")]]
+        donor = self.repository.import_library(
+            "reverse",
+            [
+                [part.reverse_complement() for part in column]
+                for column in reversed(columns)
+            ],
+            sample="inserts",
+        )
+        added, replaced = self.check_library_attachments(
+            target, donor, [("first", "-", "AA"), ("second", "-", "GC")]
+        )
+        self.assertEqual(sequences(donor), ["GCTT"])
+        self.assertCountEqual(sequences(added), ["ACGTACGT", "ACGCTTGT"])
+        self.assertEqual(sequences(replaced), ["ACGCTTGT"])
+        self.assertEqual(added[:].sequence, "ACGTACGT")
+        self.assertEqual(replaced[:].sequence, "ACGCTTGT")
+
+    def test_mixed_part_orientations_with_shared_ends(self):
+        columns = [
+            [gen.Sequence("left", "G")],
+            [
+                gen.Sequence("part", "AATT"),
+                gen.Sequence("part", "ArGTT").reverse_complement(),
+            ],
+            [gen.Sequence("right", "C")],
+        ]
+        for merge in (False, True):
+            with self.subTest(merge=merge):
+                donor = self.repository.import_library(
+                    f"mixed-{merge}", columns, sample="inserts", merge_ends=merge
+                )
+                added, replaced = self.check_library_attachments(
+                    self.graph,
+                    donor,
+                    [
+                        ("left", "+", "G"),
+                        ("part", "+", "AATT"),
+                        ("part", "-", "ARGTT"),
+                        ("right", "+", "C"),
+                    ],
+                )
+                self.assertEqual(sequences(donor), ["GAACyTC", "GAATTC"])
+                self.assertCountEqual(
+                    sequences(added), ["AATT", "AAGAACyTCTT", "AAGAATTCTT"]
+                )
+                self.assertEqual(sequences(replaced), ["AAGAACyTCTT", "AAGAATTCTT"])
+                for graph in (donor, added, replaced):
+                    loci = {
+                        a.locus.strand: a.locus for a in graph.get_annotations("part")
+                    }
+                    forward, reverse = loci["+"], loci["-"]
+                    if merge:
+                        self.assertEqual(
+                            self.node_runs(reverse),
+                            [
+                                [forward[-1].node, 1],
+                                [reverse[1].node, 2],
+                                [forward[0].node, 2],
+                            ],
+                        )
+                    else:
+                        self.assertEqual(len(self.node_runs(reverse)), 1)
+
+    def test_palindrome_keeps_both_annotations_and_deduplicates_each_strand(self):
+        palindrome = gen.Sequence("same", "GC")
+        reverse = palindrome.reverse_complement()
+        columns = [
+            [reverse, palindrome, reverse, palindrome],
+            [gen.Sequence("end", "A")],
+        ]
+        for merge in (False, True):
+            with self.subTest(merge=merge):
+                donor = self.repository.import_library(
+                    f"palindrome-{merge}", columns, sample="inserts", merge_ends=merge
+                )
+                added, replaced = self.check_library_attachments(
+                    self.graph,
+                    donor,
+                    [("same", "+", "GC"), ("same", "-", "GC"), ("end", "+", "A")],
+                )
+                self.assertEqual(sequences(donor), ["GCA"])
+                for graph in (donor, added, replaced):
+                    first, second = graph.get_annotations("same")
+                    self.assertEqual(first.locus.start.node, second.locus.start.node)
+
+    def test_reverse_parts_without_annotations(self):
+        donor = self.repository.import_library(
+            "unannotated",
+            [[gen.Sequence("part", "AA").reverse_complement()]],
+            sample="inserts",
+            annotate_parts=False,
+        )
+        added, replaced = self.check_library_attachments(self.graph, donor, [])
+        self.assertEqual(sequences(donor), ["TT"])
+        self.assertCountEqual(sequences(added), ["AATT", "AATTTT"])
+        self.assertEqual(sequences(replaced), ["AATTTT"])
+
     def test_splice_library(self):
         library = self.repository.import_library(
             "lib",

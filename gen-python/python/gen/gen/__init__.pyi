@@ -1374,6 +1374,10 @@ class Repository:
             Name of the new sequence graph.
         parts_list : list of list of Sequence
             The columns in order, each a list of named `Sequence` alternatives.
+            Use `Sequence.reverse_complement` to place a DNA part on the reverse strand.
+            The graph uses the supplied bases. Reverse-strand annotations read the original
+            part in uppercase.
+            To reverse a whole design, also reverse the order of the columns.
         sample : str, optional
             Sample to add the library to. Defaults to the default sample, ``"reference"``.
         collection : str, optional
@@ -2131,7 +2135,8 @@ class Sequence:
     `SequenceGraph.all_sequences` returns these, and
     combinatorial libraries are built from named ones with `Repository.import_library`. A `Sequence`
     behaves like the string of its bases: ``str(sequence)`` gives them, and it compares, sorts,
-    hashes, slices and has a length like that string. The name is not compared.
+    hashes, slices and has a length like that string. Comparisons and hashes use only the bases.
+    Slices keep the strand and drop the name.
 
     Parameters
     ----------
@@ -2158,11 +2163,30 @@ class Sequence:
         r"""
         The bases of this sequence, as a string.
         """
+    @property
+    def strand(self) -> builtins.str:
+        r"""
+        Reading direction of the original part, initially ``"+"`` and ``"-"`` after reversal.
+        """
     def __new__(
         cls, name: typing.Optional[builtins.str], sequence: builtins.str
     ) -> Sequence:
         r"""
         A sequence with a name, such as one part of a combinatorial library.
+        """
+    def reverse_complement(self) -> Sequence:
+        r"""
+        Return a new sequence with the same name, reverse-complemented DNA and opposite strand.
+
+        Preserves the case of each base and accepts all IUPAC DNA ambiguity codes.
+        Raises `ValueError` for uracil or any other character outside that alphabet.
+        Since `Sequence` has no molecule type, text made of DNA codes is always read as DNA.
+
+        Examples
+        --------
+        >>> part = gen.Sequence("first", "AaG").reverse_complement()
+        >>> part.name, part.sequence, part.strand
+        ('first', 'CtT', '-')
         """
     def __str__(self) -> builtins.str: ...
     def __repr__(self) -> builtins.str: ...

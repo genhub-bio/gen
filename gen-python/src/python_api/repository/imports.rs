@@ -1,4 +1,4 @@
-use std::{path::PathBuf, slice::from_ref};
+use std::{collections::HashSet, path::PathBuf, slice::from_ref};
 
 use r#gen::{
     fasta::FastaError,
@@ -753,6 +753,10 @@ impl PyRepository {
     ///     Name of the new sequence graph.
     /// parts_list : list of list of Sequence
     ///     The columns in order, each a list of named `Sequence` alternatives.
+    ///     Use `Sequence.reverse_complement` to place a DNA part on the reverse strand.
+    ///     The graph uses the supplied bases. Reverse-strand annotations read the original
+    ///     part in uppercase.
+    ///     To reverse a whole design, also reverse the order of the columns.
     /// sample : str, optional
     ///     Sample to add the library to. Defaults to the default sample, ``"reference"``.
     /// collection : str, optional
@@ -791,6 +795,18 @@ impl PyRepository {
         let collection = collection.unwrap_or_else(|| self.get_default_collection());
         let sample = sample.unwrap_or_else(|| Sample::DEFAULT_NAME.to_string());
         let rust_parts_list = library_parts(&parts_list)?;
+        // Only columns with reverse parts need explicit readings. Include forward
+        // alternatives there so a palindrome can be annotated on both strands.
+        let mut annotation_strands = HashSet::new();
+        if annotate_parts {
+            for (slot, column) in parts_list.iter().enumerate() {
+                if column.iter().any(|part| part.strand == Strand::Reverse) {
+                    for (part, original) in rust_parts_list[slot].iter().zip(column) {
+                        annotation_strands.insert((slot, part, original.strand));
+                    }
+                }
+            }
+        }
         run_context_operation_write(
             &self.context,
             |ctx| {
@@ -803,6 +819,7 @@ impl PyRepository {
                     LibraryImportOptions {
                         merge_ends,
                         annotate_parts,
+                        annotation_strands,
                         ..Default::default()
                     },
                 )

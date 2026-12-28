@@ -210,6 +210,72 @@ class SequenceTests(RepositoryTestCase):
         with self.assertRaises(TypeError):
             sequence < 3
 
+    def test_reverse_complement_preserves_name_and_toggles_strand(self):
+        part = gen.Sequence("part", "AaCGt")
+        reverse = part.reverse_complement()
+        self.assertIsNot(reverse, part)
+        self.assertEqual(
+            (part.name, part.sequence, part.strand), ("part", "AaCGt", "+")
+        )
+        self.assertEqual(
+            (reverse.name, reverse.sequence, reverse.strand), ("part", "aCGtT", "-")
+        )
+        restored = reverse.reverse_complement()
+        self.assertEqual(
+            (restored.name, restored.sequence, restored.strand),
+            (part.name, part.sequence, part.strand),
+        )
+        for field in ("name", "sequence", "strand"):
+            with self.subTest(field=field), self.assertRaises(AttributeError):
+                setattr(reverse, field, "changed")
+        piece = reverse[1:4]
+        self.assertEqual((piece.name, piece.sequence, piece.strand), (None, "CGt", "-"))
+        self.assertEqual(piece.reverse_complement().strand, "+")
+
+    def test_reverse_complement_compares_and_hashes_by_bases(self):
+        reverse = gen.Sequence("part", "AG").reverse_complement()
+        forward = gen.Sequence("other", "CT")
+        self.assertEqual(reverse, "CT")
+        self.assertEqual(reverse, forward)
+        self.assertEqual(len({"CT", forward, reverse}), 1)
+        self.assertEqual({reverse: 1}["CT"], 1)
+        self.assertLess("CC", reverse)
+        self.assertLess(reverse, gen.Sequence(None, "G"))
+
+    def test_reverse_complement_accepts_only_iupac_dna(self):
+        for bases, expected in (
+            ("ACGTRYSWKMBDHVN", "NBDHVKMWSRYACGT"),
+            ("acgtryswkmbdhvn", "nbdhvkmwsryacgt"),
+            ("", ""),
+        ):
+            with self.subTest(bases=bases):
+                reverse = gen.Sequence(None, bases).reverse_complement()
+                self.assertEqual(reverse, expected)
+                self.assertEqual(reverse.reverse_complement(), bases)
+        for bases in ("AU", "u", "PEPTIDE", "A-C", "A C", "Å"):
+            with (
+                self.subTest(bases=bases),
+                self.assertRaisesRegex(ValueError, "IUPAC DNA"),
+            ):
+                gen.Sequence(None, bases).reverse_complement()
+
+    def test_reverse_option_preserves_forward_node_identity(self):
+        part = gen.Sequence("palindrome", "GC")
+        reverse = part.reverse_complement()
+        forward = self.repository.import_library("lib", [[part]] * 3, sample="forward")
+        mixed = self.repository.import_library(
+            "lib", [[reverse, part], [reverse], [part]], sample="mixed"
+        )
+        self.assertCountEqual(
+            [(a.locus.start.node, a.locus.strand) for a in mixed.annotations],
+            [
+                (forward[0].node, "+"),
+                (forward[0].node, "-"),
+                (forward[2].node, "-"),
+                (forward[4].node, "+"),
+            ],
+        )
+
     def test_named_sequences_build_libraries(self):
         part = gen.Sequence
         graph = self.repository.import_library(
