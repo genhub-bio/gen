@@ -79,6 +79,9 @@ fi
 export CARGO_TARGET_DIR="${gen_target_dir}"
 export RUST_TOOLCHAIN=1.95.0
 export RUSTUP_TOOLCHAIN=1.95.0
+# Pyodide exports its own SQLite symbols. Keep DoltLite's callbacks bound to
+# the wheel's copy so sqlite3_free receives allocations from the same library.
+export CFLAGS_wasm32_unknown_emscripten="${CFLAGS_wasm32_unknown_emscripten:-} -fvisibility=hidden"
 export UV_CACHE_DIR="${UV_CACHE_DIR:-${gen_target_dir}/uv-cache}"
 mkdir -p "${wheel_dir}" "${UV_CACHE_DIR}"
 
