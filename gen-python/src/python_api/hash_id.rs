@@ -15,14 +15,14 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 /// >>> repo.get_sequence_graph(str(graph_id)) == graph
 /// True
 #[gen_stub_pyclass]
-#[pyclass(name = "HashId", from_py_object)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[pyclass(name = "HashId", from_py_object, frozen, eq, hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PyHashId {
     bytes: HashBytes,
 }
 
 /// Gen domain ids and Dolt commit hashes have different widths but surface as one Python type.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum HashBytes {
     Gen(HashId),
     Dolt(DoltHashId),
@@ -72,21 +72,6 @@ impl PyHashId {
 
     fn __repr__(&self) -> String {
         format!("HashId(\"{}\")", self.__str__())
-    }
-
-    pub fn __hash__(&self) -> isize {
-        // Combine the bytes of the hash until it fits
-        let mut hash: isize = 0;
-        for &b in self.as_bytes() {
-            hash = hash.wrapping_mul(31).wrapping_add(b as isize);
-        }
-        hash
-    }
-
-    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        other
-            .extract::<PyRef<PyHashId>>()
-            .is_ok_and(|other_hash_id| *self == *other_hash_id)
     }
 
     /// The hash as raw bytes.

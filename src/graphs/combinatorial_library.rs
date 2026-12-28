@@ -214,7 +214,9 @@ pub fn create_library(
     )
 }
 
-pub(crate) fn build_library(
+/// Build the library layers and their connections, optionally adding a default path.
+/// With no default path, the caller attaches the returned chunk to the surrounding graph.
+pub fn build_library(
     conn: &GraphConnection,
     block_group_id: HashId,
     library_name: &str,
@@ -359,7 +361,8 @@ pub(crate) fn build_library(
     Ok((result_block_group_chunk, part_nodes))
 }
 
-pub(crate) fn create_part_annotations(
+/// Annotate each part along its complete route, including any shared ends.
+pub fn create_part_annotations(
     conn: &GraphConnection,
     block_group_id: HashId,
     parent_accession_id: Option<HashId>,

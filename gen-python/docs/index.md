@@ -10,12 +10,19 @@ import gen
 repo = gen.Repository("my-project")
 plasmid = repo.import_sequence("ATGCGTACGTTAGC", name="demo", circular=True)
 hit = plasmid.search("CGTACG")[0]
-plasmid.replace(hit, "CGTTCG", message="Remove a restriction site")
+plasmid.replace((hit.start, hit.end), "CGTTCG")
 print(plasmid.all_sequences())
 ```
 
-Install it with `pip install gen`, or `pip install "gen[jupyter]"` for the interactive notebook
-widget.
+Install Gen with `pip install gen`. Use `pip install "gen[jupyter]"` for interactive
+notebook widgets, `pip install "gen[codon]"` for reverse translation with DNA Chisel,
+or `pip install "gen[all]"` for both.
+
+For protein libraries, use {meth}`gen.SequenceGraph.compose_many` to select
+allele combinations and {meth}`gen.SequenceGraph.reverse_translate_with_paths`
+to obtain the DNA graph and one DNA locus per selection. The
+[yeast library example](https://github.com/genhub-bio/gen/blob/main/gen-python/API.md#reverse-translate-a-protein-library-for-yeast)
+shows both graphs and explains how DNA Chisel applies constraints and objectives.
 
 Tutorials and worked examples for the Python package and the `gen` command line are at
 [genhub.bio/docs](https://www.genhub.bio/docs), and runnable notebooks are in

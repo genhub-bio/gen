@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 #[cfg(feature = "remote")]
 use std::{fs, path::PathBuf};
 
@@ -33,7 +34,7 @@ use super::{
     block_group::PySequenceGraph,
     hash_id::PyHashId,
     sample::PySample,
-    utils::{block_group_err_to_pyerr, path_to_py_path, py_query, sqlite_err_to_pyerr},
+    utils::{block_group_err_to_pyerr, listed, path_to_py_path, py_query, sqlite_err_to_pyerr},
 };
 
 pub mod exports;
@@ -73,7 +74,7 @@ pub mod updates;
 /// Examples
 /// --------
 /// >>> repo = gen.clone("https://genhub.bio/namespace/plasmids", "plasmids")
-/// >>> repo.get_branches()
+/// >>> repo.branches
 #[cfg(feature = "remote")]
 #[gen_stub_pyfunction]
 #[pyfunction(name = "clone")]
@@ -276,8 +277,8 @@ where
 /// Parameters
 /// ----------
 /// path : str, optional
-///     The workspace folder, or its ``.gen`` folder. It is created if it does not exist. When
-///     omitted, the repository containing the current directory is opened.
+///     The workspace folder. Gen opens or creates ``.gen`` inside it. If omitted, Gen uses
+///     the current directory, even when a parent directory already contains a repository.
 /// committer : str, optional
 ///     Name recorded on the operations made through this object.
 /// email : str, optional
@@ -349,6 +350,17 @@ impl PyRepository {
             name: bg.name,
             context: Some(self.context.clone()),
         }
+    }
+
+    /// Sample views are scoped to a collection, even when the name is used elsewhere.
+    fn sample_has_graphs(&self, collection_name: &str, sample_name: &str) -> PyResult<bool> {
+        BlockGroup::select(self.context.graph().conn())
+            .collection_name(collection_name)
+            .sample_name(sample_name)
+            .limit(1)
+            .load()
+            .map(|graphs| !graphs.is_empty())
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
     }
 
     /// All block groups currently in `(collection, sample)`.
@@ -644,30 +656,46 @@ impl PyRepository {
     /// Raises
     /// ------
     /// ValueError
-    ///     If the sample has no sequence graphs in that collection.
+    ///     If the sample has no sequence graphs in that collection. The message names any other
+    ///     collections that have a sample of this name.
     ///
     /// See Also
     /// --------
-    /// sample : Get a sample whether or not it holds graphs yet.
+    /// new_sample : Get an empty view before importing the first graph.
+    ///
+    /// Examples
+    /// --------
+    /// >>> chromosome = repo.get_sample("S288C")["chrI"]
     #[pyo3(signature = (name, collection=None))]
     fn get_sample(&self, name: &str, collection: Option<&str>) -> PyResult<PySample> {
         let collection = collection
             .map(str::to_string)
             .unwrap_or_else(|| self.get_default_collection());
-        let sample = self.block_groups_in_sample(&collection, name);
-        if Sample::get_block_groups(self.context.graph().conn(), &collection, name, None).is_empty()
-        {
-            return Err(PyValueError::new_err(format!(
-                "sample '{name}' has no sequence graphs in collection '{collection}'"
-            )));
+        if !self.sample_has_graphs(&collection, name)? {
+            let mut message =
+                format!("sample '{name}' has no sequence graphs in collection '{collection}'");
+            let elsewhere: BTreeSet<String> = self
+                .samples()?
+                .into_iter()
+                .filter(|sample| sample.sample_name == name)
+                .map(|sample| sample.collection_name)
+                .collect();
+            if !elsewhere.is_empty() {
+                message.push_str(&format!(
+                    "; pass collection= to use the one in: {}",
+                    listed(elsewhere.iter().map(|collection| format!("'{collection}'")))
+                ));
+            }
+            return Err(PyValueError::new_err(message));
         }
-        Ok(sample)
+        Ok(self.block_groups_in_sample(&collection, name))
     }
 
-    /// A sample by name, whether or not it holds any sequence graphs yet.
+    /// Return an empty sample view for a name with no graphs in this collection.
     ///
-    /// Getting the sample changes nothing in the repository. Pass it as the ``sample`` of
-    /// `import_sequence` to add sequences to it one at a time.
+    /// This checks the name only when called. It writes nothing and reserves no name.
+    /// Repeated calls before the first import return live views of the same sample.
+    /// Once the sample holds a graph, use `get_sample` to look it up.
     ///
     /// Parameters
     /// ----------
@@ -684,27 +712,29 @@ impl PyRepository {
     /// Raises
     /// ------
     /// ValueError
-    ///     If ``name`` is empty.
+    ///     If ``name`` is empty or the sample already has graphs in this collection.
     ///
     /// Examples
     /// --------
-    /// >>> designs = repo.sample("designs")
+    /// >>> designs = repo.new_sample("designs")
     /// >>> for name, sequence in [("v1", "ATGAAA"), ("v2", "ATGCCC")]:
     /// ...     repo.import_sequence(sequence, name=name, sample=designs)
     /// >>> len(designs)
     /// 2
     #[pyo3(signature = (name, collection=None))]
-    fn sample(&self, name: &str, collection: Option<&str>) -> PyResult<PySample> {
+    fn new_sample(&self, name: &str, collection: Option<&str>) -> PyResult<PySample> {
         if name.is_empty() {
             return Err(PyValueError::new_err("sample name must not be empty"));
         }
-        Ok(PySample::new(
-            collection
-                .map(str::to_string)
-                .unwrap_or_else(|| self.get_default_collection()),
-            name.to_string(),
-            self.context.clone(),
-        ))
+        let collection = collection
+            .map(str::to_string)
+            .unwrap_or_else(|| self.get_default_collection());
+        if self.sample_has_graphs(&collection, name)? {
+            return Err(PyValueError::new_err(format!(
+                "sample '{name}' already has sequence graphs in collection '{collection}'. Use repo.get_sample() to access it"
+            )));
+        }
+        Ok(self.block_groups_in_sample(&collection, name))
     }
 
     /// The sequence graphs in the repository, optionally filtered.

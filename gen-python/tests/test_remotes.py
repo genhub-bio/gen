@@ -444,7 +444,7 @@ class RemoteTests(RepositoryTestCase):
             self.repository.checkout(42, create=True)
         self.assertEqual(self.repository.current_branch.name, "main")
         self.assertEqual(
-            [branch.name for branch in self.repository.get_branches()],
+            [branch.name for branch in self.repository.branches],
             ["golden-gate", "main"],
         )
 
@@ -526,9 +526,7 @@ class RemoteTests(RepositoryTestCase):
         self.assertEqual(
             local.current_branch.head,
             next(
-                branch.head
-                for branch in upstream.get_branches()
-                if branch.name == "feature"
+                branch.head for branch in upstream.branches if branch.name == "feature"
             ),
         )
 
@@ -540,9 +538,7 @@ class RemoteTests(RepositoryTestCase):
         self.assertEqual(
             local.current_branch.head,
             next(
-                branch.head
-                for branch in upstream.get_branches()
-                if branch.name == "feature"
+                branch.head for branch in upstream.branches if branch.name == "feature"
             ),
         )
 

@@ -231,6 +231,7 @@ pub fn load_annotations_for_group(
             } else {
                 Some(AnnotationSpan {
                     id: annotation.id,
+                    feature_type: annotation.feature_type().map(str::to_string),
                     name: annotation.name,
                     segments,
                 })
@@ -293,6 +294,7 @@ impl FeatureGroups {
             let span = AnnotationSpan {
                 id: HashId::default(),
                 name,
+                feature_type: feature_type.clone(),
                 segments: Vec::new(),
             };
             let feature = FileFeature {
@@ -1578,6 +1580,32 @@ mod tests {
             assert_eq!(served_get_count, expected_get_count);
         });
         (format!("http://{address}/asset"), handle)
+    }
+
+    /// Files commonly name a gene and its CDS alike. Rows of one type still join into one feature.
+    #[test]
+    fn test_parse_translated_gff_separates_feature_types_that_share_a_name() {
+        let node_id = HashId::convert_str("node-1");
+        let gff = format!(
+            "{node_id}\tx\tgene\t1\t30\t.\t+\t.\tName=abc\n\
+             {node_id}\tx\tCDS\t1\t9\t.\t+\t0\tName=abc\n\
+             {node_id}\tx\tCDS\t19\t27\t.\t+\t0\tName=abc\n"
+        );
+        let spans = parse_translated_gff(
+            Cursor::new(gff),
+            &HashSet::from([node_id]),
+            "track",
+            HashMap::new(),
+        );
+
+        let mut features: Vec<_> = spans
+            .iter()
+            .map(|span| (span.feature_type.as_deref(), span.segments.len()))
+            .collect();
+        features.sort_unstable();
+        assert_eq!(features, [(Some("CDS"), 2), (Some("gene"), 1)]);
+        assert!(spans.iter().all(|span| span.name == "abc"));
+        assert_ne!(spans[0].id, spans[1].id);
     }
 
     #[test]

@@ -5,14 +5,16 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use r#gen::views::annotation_search::resolve_file_annotation_region;
 use gen_core::{
-    HashId, NodeIntervalBlock, PRESERVE_EDIT_SITE_CHROMOSOME_INDEX, Strand, is_terminal,
+    HashId, NodeIntervalBlock, PRESERVE_EDIT_SITE_CHROMOSOME_INDEX, Strand, Workspace, is_terminal,
 };
 use gen_graph::{GenGraph, GraphNode, GraphNodeSlice};
 use gen_models::{
-    block_group::BlockGroup,
-    block_group_edge::BlockGroupEdge,
-    db::DbContext,
+    block_group::{BlockGroup, BlockGroupError},
+    block_group_edge::{AugmentedEdge, BlockGroupEdge},
+    db::{DbContext, GraphConnection},
+    errors::QueryError,
     locus::GraphLocus,
+    path::Path,
     region::{GenRegionError, Region, ResolvedGenRegion, ResolvedRegionKind, resolve},
 };
 use petgraph::Direction::Outgoing;
@@ -22,6 +24,18 @@ use pyo3::{
 };
 
 use super::{locus::GraphLocusExt as _, position::Position, utils::block_group_err_to_pyerr};
+
+/// The sequence graph's current path, if it has one.
+pub(crate) fn current_path(
+    conn: &GraphConnection,
+    block_group_id: &HashId,
+) -> PyResult<Option<Path>> {
+    match BlockGroup::get_current_path(conn, block_group_id, None) {
+        Ok(path) => Ok(Some(path)),
+        Err(BlockGroupError::QueryError(QueryError::ResultsNotFound(_))) => Ok(None),
+        Err(error) => Err(block_group_err_to_pyerr(error)),
+    }
+}
 
 /// Converts a region string into the block slices it covers in one sequence graph, for
 /// lookups and edits alike. Names are looked up in the database, and then in whichever
@@ -204,18 +218,26 @@ pub(crate) fn path_coordinate(
 
 /// The graph as sequence reading sees it: retired edit sites dropped, then pruned.
 pub(crate) fn current_graph(context: &DbContext, block_group_id: &HashId) -> PyResult<GenGraph> {
-    let conn = context.graph().conn();
+    current_graph_with_edges(context.graph().conn(), context.workspace(), block_group_id)
+        .map(|(graph, _)| graph)
+        .map_err(block_group_err_to_pyerr)
+}
+
+/// Keep the stored edge origins available to transformations that persist the live graph.
+pub(super) fn current_graph_with_edges(
+    conn: &GraphConnection,
+    workspace: &Workspace,
+    block_group_id: &HashId,
+) -> Result<(GenGraph, Vec<AugmentedEdge>), BlockGroupError> {
     // Markers are excluded before projection, as in sequence enumeration, because a later
     // edit can reuse a marker's edge as a live one.
     let edges = BlockGroupEdge::edges_for_block_group(conn, block_group_id, None)
         .into_iter()
         .filter(|edge| edge.chromosome_index != PRESERVE_EDIT_SITE_CHROMOSOME_INDEX)
         .collect::<Vec<_>>();
-    let mut graph =
-        BlockGroup::get_graph_from_edges(conn, context.workspace(), block_group_id, &edges)
-            .map_err(block_group_err_to_pyerr)?;
+    let mut graph = BlockGroup::get_graph_from_edges(conn, workspace, block_group_id, &edges)?;
     BlockGroup::prune_graph(&mut graph);
-    Ok(graph)
+    Ok((graph, edges))
 }
 
 pub(crate) fn forward_edge(graph: &GenGraph, source: GraphNode, target: GraphNode) -> bool {

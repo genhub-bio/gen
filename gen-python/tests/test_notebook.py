@@ -54,7 +54,7 @@ class FakeBranch:
 class FakeRemoteRepository:
     def __init__(self, branch="main"):
         self.calls = []
-        self.branches = {branch: "a" * 40}
+        self.branch_heads = {branch: "a" * 40}
         self.branch_remotes = {branch: "origin"}
         self.branch = branch
         self.asset_views = {branch: []}
@@ -69,9 +69,10 @@ class FakeRemoteRepository:
 
     @property
     def current_branch(self):
-        return FakeBranch(self.branch, self.branches[self.branch], is_current=True)
+        return FakeBranch(self.branch, self.branch_heads[self.branch], is_current=True)
 
-    def get_branches(self):
+    @property
+    def branches(self):
         branches = [
             FakeBranch(
                 name,
@@ -79,7 +80,7 @@ class FakeRemoteRepository:
                 is_current=name == self.branch,
                 remote=self.branch_remotes.get(name),
             )
-            for name, head in self.branches.items()
+            for name, head in self.branch_heads.items()
         ]
         return branches
 
@@ -106,7 +107,7 @@ class FakeRemoteRepository:
 
     def create_branch(self, name, start):
         self.calls.append(("create_branch", name, start))
-        self.branches[name] = "b" * 40
+        self.branch_heads[name] = "b" * 40
 
     def checkout(
         self, branch, *, create=False, exist_ok=False, materialize_assets=True
@@ -122,7 +123,7 @@ class FakeRemoteRepository:
         tracking = self.remote_heads.get(self.branch)
         if tracking is not None:
             head, assets = tracking
-            self.branches[self.branch] = self.post_pull_local_head or head
+            self.branch_heads[self.branch] = self.post_pull_local_head or head
             self.asset_views[self.branch] = list(assets)
             self.asset_views[head] = list(assets)
             self.remote_refs[f"refs/remotes/origin/{self.branch}"] = head
@@ -637,7 +638,7 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
                     return repository
             except (AttributeError, RuntimeError):
                 continue
-            for branch in repository.get_branches():
+            for branch in repository.branches:
                 if branch.remote != "origin":
                     continue
                 try:
@@ -894,7 +895,7 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
             reads_directory["last_modified"], "2026-10-15T18:27:34.873000+00:00"
         )
 
-        repository.branches["main"] = "b" * 40
+        repository.branch_heads["main"] = "b" * 40
         updated_asset = FakeAsset(
             "reads/reference.fa",
             asset_id="updated-content-id",
@@ -1024,7 +1025,7 @@ class NotebookSessionTests(unittest.IsolatedAsyncioTestCase):
         asset = FakeAsset(path)
         remote_head = "c" * 40
         local_merge_head = "d" * 40
-        repository.branches["origin/main"] = "e" * 40
+        repository.branch_heads["origin/main"] = "e" * 40
         repository.post_pull_local_head = local_merge_head
         repository.remote_heads["main"] = (remote_head, [asset])
         with (

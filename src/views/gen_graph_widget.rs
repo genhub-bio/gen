@@ -3625,6 +3625,7 @@ mod tests {
             content: OverlayContent::Span(AnnotationSpan {
                 id: HashId::convert_str(name),
                 name: name.to_string(),
+                feature_type: None,
                 segments: segments
                     .into_iter()
                     .map(|(node, start, end, strand)| AnnotationSegment {

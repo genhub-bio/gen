@@ -1931,6 +1931,7 @@ mod tests {
                     content: OverlayContent::Span(AnnotationSpan {
                         id: HashId::convert_str(&format!("feature {index}")),
                         name: format!("f{index}"),
+                        feature_type: None,
                         segments: vec![AnnotationSegment {
                             node_id: node.node_id,
                             range: Range {

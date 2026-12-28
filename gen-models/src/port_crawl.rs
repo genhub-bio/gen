@@ -11,7 +11,8 @@ use std::{
 
 use gen_core::{
     HashId, INDETERMINATE_CHROMOSOME_INDEX, NO_CHROMOSOME_INDEX, NodeIntervalBlock,
-    PATH_START_NODE_ID, PRESERVE_EDIT_SITE_CHROMOSOME_INDEX, Strand, is_terminal,
+    PATH_START_NODE_ID, PRESERVE_EDIT_SITE_CHROMOSOME_INDEX, RESOLVED_JUNCTION_CHROMOSOME_INDEX,
+    Strand, is_terminal,
 };
 use gen_graph::{GenGraph, GraphEdge, GraphNode};
 use intervaltree::IntervalTree;
@@ -284,11 +285,20 @@ impl Port {
     }
 }
 
+/// One stored port record with its visible source and target block pairs.
+pub struct PortEdge {
+    /// Original block group edge, retained even if pruning removed all its links.
+    pub row: AugmentedEdge,
+    /// Links produced by this record in the selected graph view.
+    pub links: Vec<(GraphNode, GraphNode)>,
+}
+
 /// Lazily grows one block group's graph. Keep the crawler paired with the graph it describes.
 #[derive(Clone, Debug)]
 pub struct PortCrawler {
     block_group_id: HashId,
     prune: bool,
+    active_only: bool,
     port_blocks: HashMap<Port, Vec<GraphNode>>,
     /// Frontier edge batches are known before their far blocks have been opened and closed.
     edge_groups: HashMap<(Port, Direction), Arc<[AugmentedEdge]>>,
@@ -320,9 +330,17 @@ fn is_shared_position_edge_set(edges: &[AugmentedEdge]) -> bool {
     })
 }
 
+fn is_resolved(incoming: &[AugmentedEdge]) -> bool {
+    incoming
+        .iter()
+        .any(|row| row.chromosome_index == RESOLVED_JUNCTION_CHROMOSOME_INDEX)
+}
+
 /// Whether a port is a shared position: ordinary edges both arrive at and leave it.
 fn is_shared_position(incoming: &[AugmentedEdge], outgoing: &[AugmentedEdge]) -> bool {
-    is_shared_position_edge_set(incoming) && is_shared_position_edge_set(outgoing)
+    !is_resolved(incoming)
+        && is_shared_position_edge_set(incoming)
+        && is_shared_position_edge_set(outgoing)
 }
 
 /// Both sides of a stored edge, resolved to the blocks adjacent to its two ports.
@@ -426,12 +444,43 @@ impl PortCrawler {
         Self {
             block_group_id,
             prune,
+            active_only: false,
             port_blocks: HashMap::new(),
             edge_groups: HashMap::new(),
             visited_edge_records: HashSet::new(),
             materialized: HashSet::new(),
             proven_live: HashSet::new(),
         }
+    }
+
+    /// Read the live edit view. Retired path edges must be excluded before carving
+    /// blocks, as in sequence enumeration, since they can introduce extra junctions.
+    pub fn for_editing(block_group_id: HashId) -> Self {
+        Self {
+            active_only: true,
+            ..Self::new(block_group_id, true)
+        }
+    }
+
+    /// Stored rows at one port and their surviving links, including other links of
+    /// the same row. This lets a local edit replace a leg without losing a direct
+    /// connection that shares its stored edge.
+    pub fn port_edges(
+        &mut self,
+        conn: &GraphConnection,
+        node: GraphNode,
+        direction: Direction,
+    ) -> Result<Vec<PortEdge>, EdgeError> {
+        let rows = self.load_group(conn, Port::of(&node, direction), direction)?;
+        let mut edges = Vec::with_capacity(rows.len());
+        for row in rows.iter() {
+            let connections = self.surviving_connections(conn, row)?;
+            edges.push(PortEdge {
+                row: row.clone(),
+                links: self.live_connections(conn, connections)?,
+            });
+        }
+        Ok(edges)
     }
 
     /// Whether every edge on this side of the block has been resolved.
@@ -518,7 +567,7 @@ impl PortCrawler {
     /// The graph slice holding a backing-node coordinate, if the block group has one there.
     /// The surrounding port coordinates define its sequence bounds; a coordinate on an outer
     /// junction with no sequence to its right resolves to the zero-width junction itself.
-    fn find_block(
+    pub fn find_block(
         &mut self,
         conn: &GraphConnection,
         node_id: HashId,
@@ -534,6 +583,7 @@ impl PortCrawler {
             coordinate,
             Direction::Incoming,
             true,
+            self.active_only,
         )?
         else {
             return Ok(None);
@@ -545,6 +595,7 @@ impl PortCrawler {
             start,
             Direction::Outgoing,
             false,
+            self.active_only,
         )? && coordinate < end
         {
             let block = GraphNode {
@@ -585,14 +636,17 @@ impl PortCrawler {
         if let Some(edges) = self.edge_groups.get(&(port, direction)) {
             return Ok(Arc::clone(edges));
         }
-        let edges: Arc<[AugmentedEdge]> = Edge::edges_at_port_direction(
+        let mut edges = Edge::edges_at_port_direction(
             conn,
             &self.block_group_id,
             port.node_id,
             port.coordinate,
             direction,
-        )?
-        .into();
+        )?;
+        if self.active_only {
+            edges.retain(|row| row.chromosome_index != PRESERVE_EDIT_SITE_CHROMOSOME_INDEX);
+        }
+        let edges: Arc<[AugmentedEdge]> = edges.into();
         self.edge_groups
             .insert((port, direction), Arc::clone(&edges));
         Ok(edges)
@@ -623,6 +677,7 @@ impl PortCrawler {
             &self.block_group_id,
             port.node_id,
             port.coordinate,
+            self.active_only,
         )?;
         let incoming = self.load_group(conn, port, Direction::Incoming)?;
         let outgoing = self.load_group(conn, port, Direction::Outgoing)?;
@@ -648,10 +703,11 @@ impl PortCrawler {
                 sequence_end: next,
             });
         }
-        if (previous.is_none() && next.is_none())
-            || (previous.is_none() && !outgoing.is_empty())
-            || (next.is_none() && !incoming.is_empty())
-            || junction
+        if !is_resolved(&incoming)
+            && ((previous.is_none() && next.is_none())
+                || (previous.is_none() && !outgoing.is_empty())
+                || (next.is_none() && !incoming.is_empty())
+                || junction)
         {
             blocks.push(GraphNode {
                 node_id: port.node_id,
@@ -750,6 +806,9 @@ impl PortCrawler {
         conn: &GraphConnection,
         augmented_edge: &AugmentedEdge,
     ) -> Result<Vec<(GraphNode, GraphNode)>, EdgeError> {
+        if augmented_edge.chromosome_index == RESOLVED_JUNCTION_CHROMOSOME_INDEX {
+            return Ok(Vec::new());
+        }
         let source_port = Port::endpoint(&augmented_edge.edge, Direction::Outgoing);
         let target_port = Port::endpoint(&augmented_edge.edge, Direction::Incoming);
         let source_blocks = self.port_blocks(conn, source_port)?;

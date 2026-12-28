@@ -18,6 +18,8 @@ use gen_models::{
 use petgraph::{Direction, graphmap::DiGraphMap, visit::EdgeRef};
 use thiserror::Error;
 
+use super::NodePoint;
+
 // NCBI table 1 – Standard
 const STANDARD_TABLE: [u8; 64] =
     build_table(b"FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG");
@@ -135,7 +137,8 @@ impl CodonTable {
         })
     }
 
-    fn translate_codon(&self, codon: &[u8]) -> u8 {
+    /// Translate the first triplet, returning `X` for incomplete or ambiguous input.
+    pub fn translate_codon(&self, codon: &[u8]) -> u8 {
         if codon.len() < 3 {
             return b'X';
         }
@@ -987,6 +990,58 @@ pub fn translate_annotation(
     )
 }
 
+/// Translate from one base, following each branch to its first in-frame stop or graph boundary.
+///
+/// The position supplies the strand and the inclusive, zero-based coordinate in the
+/// stored node. As with annotation translation, a parallel node at the start is excluded.
+pub fn translate_from_position(
+    conn: &GraphConnection,
+    workspace: &Workspace,
+    block_group_id: &HashId,
+    position: &NodePoint,
+    params: TranslationParams<'_>,
+) -> Result<BlockGroup, TranslationError> {
+    let block_group = BlockGroup::get_by_id(conn, block_group_id, None)
+        .map_err(|error| TranslationError::BlockGroupError(error.to_string()))?;
+    let subgraph = match position.strand {
+        Strand::Forward => extract_from_entry(
+            conn,
+            workspace,
+            block_group_id,
+            position.id,
+            position.coordinate,
+        )?,
+        Strand::Reverse => {
+            // The reverse walk takes an exclusive slice end, just like an annotation.
+            let end = position.coordinate.checked_add(1).ok_or_else(|| {
+                TranslationError::NodeError("reverse start coordinate out of range".into())
+            })?;
+            extract_to_anchor(conn, workspace, block_group_id, position.id, end)?
+        }
+        _ => return Err(TranslationError::AmbiguousStrand),
+    };
+    let block_group_name = params
+        .name
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{} (protein)", block_group.name));
+    let label_hash = HashId::convert_str(&format!(
+        "translate-position:{block_group_id}:{}:{}:{}",
+        position.id, position.coordinate, position.strand
+    ));
+    translate_from(
+        conn,
+        workspace,
+        subgraph,
+        position.strand,
+        params,
+        TranslationTarget {
+            sample_name: &block_group.sample_name,
+            block_group_name: &block_group_name,
+            label_hash,
+        },
+    )
+}
+
 /// Translate from a single path-space coordinate on a sequence graph's current
 /// path into a protein sequence graph, in memory. The coordinate is resolved to
 /// a node and node-relative offset via the path's interval tree, then handed to
@@ -1042,8 +1097,7 @@ pub fn translate_from_path(
     )
 }
 
-/// Shared translation engine every entry point (`translate_annotation`,
-/// `translate_from_path`, `translate_block_group`) funnels into once it has built its own
+/// Shared translation engine every entry point uses once it has built its own
 /// `TranslationSubgraph`: subgraph that is searched plus its metadata.
 ///
 /// The overlal algorithm goes as follows:
@@ -1568,9 +1622,12 @@ mod tests {
 
     use super::{
         CodonTable, TranslationError, TranslationParams, translate_annotation,
-        translate_block_group, translate_from_path,
+        translate_block_group, translate_from_path, translate_from_position,
     };
-    use crate::test_helpers::{create_bg, get_connection, test_workspace};
+    use crate::{
+        graphs::NodePoint,
+        test_helpers::{create_bg, get_connection, test_workspace},
+    };
 
     #[test]
     fn standard_met() {
@@ -3285,6 +3342,46 @@ ncbieaa  "FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"
             HashSet::from(["ME*".to_string(), "MEW".to_string()]),
             "last-base variant was dropped from the extracted subgraph",
         );
+    }
+
+    #[test]
+    fn test_translate_from_position_includes_the_start_on_both_strands() {
+        let (conn, block_group) = new_block_group("positions");
+        let (id, length) = build_node(&conn, "CCATGAAATAATTATTTCATGG", "both");
+        let entry = build_edge(&conn, PATH_START_NODE_ID, 0, id, 0);
+        let exit = build_edge(&conn, id, length, PATH_END_NODE_ID, 0);
+        BlockGroupEdge::bulk_create(
+            &conn,
+            &[
+                build_block_group_edge(block_group.id, entry, 0),
+                build_block_group_edge(block_group.id, exit, 0),
+            ],
+        );
+
+        let workspace = test_workspace();
+        for (strand, coordinate, name) in [
+            (Strand::Forward, 2, "forward"),
+            (Strand::Reverse, 19, "reverse"),
+        ] {
+            let position = NodePoint {
+                id,
+                coordinate,
+                strand,
+            };
+            let protein = translate_from_position(
+                &conn,
+                workspace,
+                &block_group.id,
+                &position,
+                TranslationParams::new("test").name(name),
+            )
+            .expect("should translate from a base without a path or accession");
+            assert_eq!(
+                BlockGroup::get_all_sequences(&conn, workspace, &protein.id, true)
+                    .expect("should read protein sequences"),
+                HashSet::from(["MK*".to_string()])
+            );
+        }
     }
 
     /// translate_from_path translates only the literal node at the given

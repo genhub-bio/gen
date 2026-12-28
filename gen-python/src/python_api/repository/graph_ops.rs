@@ -191,7 +191,9 @@ impl PyRepository {
     /// from pieces of several graphs. Every variant inside a part is kept: a `Locus` contributes
     /// every route between its first and last base, not only the sequence it reads along the
     /// current path, and a whole `SequenceGraph` contributes all of its routes. The new graph's
-    /// current path reads the parts' own current paths one after another.
+    /// current path reads the parts' own current paths one after another. Each part's stored
+    /// annotations are copied, clipped to the sequence the part contributes; a feature that spans
+    /// two parts is copied as one piece per part.
     ///
     /// Parameters
     /// ----------

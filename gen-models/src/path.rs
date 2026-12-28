@@ -622,6 +622,13 @@ impl Path {
         history_ref: Option<&str>,
     ) -> Vec<PathBlock> {
         let edges = Path::edges_for_path(conn, &self.id, history_ref);
+        Self::coordinate_blocks_from_edges(&edges)
+    }
+
+    /// Build path coordinates from ordered edges already loaded with a graph.
+    pub fn coordinate_blocks_from_edges<'a>(
+        edges: impl IntoIterator<Item = &'a Edge>,
+    ) -> Vec<PathBlock> {
         let mut blocks = vec![];
         let mut path_length = 0;
 
