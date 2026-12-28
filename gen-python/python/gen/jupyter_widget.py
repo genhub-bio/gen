@@ -30,7 +30,11 @@ DEFAULT_COLS = 60
 DEFAULT_ROWS = 12
 
 
-_ESM = pathlib.Path(__file__).parent / "static" / "jupyter_widget.js"
+# Pass anywidget the script's text, not its path. For a path, anywidget subscribes every widget to
+# file changes for the life of the process, so closed widgets would keep their repository open.
+_ESM = (pathlib.Path(__file__).parent / "static" / "jupyter_widget.js").read_text(
+    encoding="utf-8"
+)
 
 # The widget's text/plain output. Notebooks store it next to the picture people see, so it says how
 # to get a readable drawing instead of repeating the graph as text.

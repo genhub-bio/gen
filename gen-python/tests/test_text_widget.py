@@ -10,6 +10,7 @@ import struct
 import sys
 import tempfile
 import unittest
+import weakref
 from unittest import mock
 from types import SimpleNamespace
 
@@ -454,7 +455,8 @@ class RendererTests(unittest.TestCase):
 
         with self.in_kernel():
             widget = self.sources[0].plot()
-        self.addCleanup(widget.close)
+        # Displaying a widget opens a second one for the cell's output.
+        self.addCleanup(widget.close_all)
         with mock.patch("IPython.display.display") as display:
             widget._ipython_display_()
         data = display.call_args.args[0]
@@ -464,6 +466,15 @@ class RendererTests(unittest.TestCase):
         self.assertEqual(size["width"], widget.cols * widget.cell_width // widget.scale)
         self.assertEqual(data["text/plain"], jupyter_widget._WIDGET_TEXT)
         self.assertIn('plot(renderer="text")', data["text/plain"])
+
+    def test_closed_widgets_release_their_repository(self):
+        with self.in_kernel():
+            widget = self.sources[0].plot()
+        widget.close()
+        released = weakref.ref(widget)
+        del widget
+        gc.collect()
+        self.assertIsNone(released())
 
     def test_image_saves_its_bytes(self):
         image = self.sources[0].plot(renderer="image")
