@@ -24,6 +24,7 @@ __all__ = [
     "SuperPosition",
     "Transaction",
     "clone",
+    "install_skill",
 ]
 
 @typing.final
@@ -3117,4 +3118,14 @@ def clone(
     --------
     >>> repo = gen.clone("https://genhub.bio/namespace/plasmids", "plasmids")
     >>> repo.get_branches()
+    """
+
+def install_skill(
+    skills_directory: typing.Optional[builtins.str | os.PathLike | pathlib.Path] = None,
+) -> pathlib.Path:
+    r"""
+    Install the bundled gen-sequences skill and return its absolute path.
+
+    The default skills directory is `.agents/skills` in the current directory.
+    Reinstalling overwrites bundled files, including local edits.
     """

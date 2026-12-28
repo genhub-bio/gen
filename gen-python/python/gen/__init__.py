@@ -30,6 +30,7 @@ from .gen import (
     SequenceGraph,
     SuperPosition,
     clone,
+    install_skill,
 )
 
 # Only a live Jupyter kernel can display the browser canvas. Route terminals,
@@ -66,6 +67,7 @@ __all__ = [
     "SuperPosition",
     "clone",
     "freeze_all_widgets",
+    "install_skill",
 ]
 
 
