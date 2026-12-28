@@ -1,11 +1,19 @@
 """Import an alignment as a graph and one exact locus per input row."""
 
+import unittest
 from io import StringIO
 
 import gen
-import numpy as np
-from Bio import Align, AlignIO
 from test_api import RepositoryTestCase
+
+try:
+    import numpy as np
+    from Bio import Align, AlignIO
+except ImportError:
+    Align = None
+
+# Biopython is optional: the notebook CI job runs these tests without it.
+requires_biopython = unittest.skipIf(Align is None, "Biopython is not installed")
 
 
 class AlignmentTests(RepositoryTestCase):
@@ -59,6 +67,7 @@ class AlignmentTests(RepositoryTestCase):
             self.assertIsInstance(member, gen.Locus)
             self.assertEqual(member[0].graph, protein)
 
+    @requires_biopython
     def test_clustal_equal_spellings_keep_distinct_routes(self):
         alignment = Align.read(
             StringIO("CLUSTAL W\n\nfirst     A-CA\nsecond    AC-A\nthird     A-CA\n\n"),
@@ -74,6 +83,7 @@ class AlignmentTests(RepositoryTestCase):
         self.assertNotEqual(first[1].node, second[1].node)
         self.assertEqual(first[-1:], second[-1:])
 
+    @requires_biopython
     def test_fasta_alignment_readers_preserve_gaps(self):
         fasta = ">first\nM-KT\n>second\nMK-T\n>third\nM-RT\n"
         for reader in (Align, AlignIO):
@@ -95,6 +105,7 @@ class AlignmentTests(RepositoryTestCase):
         self.assertEqual(len(protein.all_sequences()), 4)
         self.assertEqual([member.sequence for member in members], ["MAK", "FAC"])
 
+    @requires_biopython
     def test_invalid_rows_and_collisions_leave_no_changes(self):
         before = len(self.repository.get_operations())
         records = AlignIO.read(StringIO(">first\nAA\n>second\nA?\n"), "fasta")
@@ -120,6 +131,7 @@ class AlignmentTests(RepositoryTestCase):
         self.assertEqual(graph.locus(0, 2).sequence, "AC")
         self.assertEqual(len(self.repository.get_operations()), before + 1)
 
+    @requires_biopython
     def test_reverse_alignment_row_is_rejected(self):
         alignment = Align.Alignment(["ACA", "ACA"], np.array([[0, 3], [3, 0]]))
         with self.assertRaisesRegex(ValueError, "index 1"):
