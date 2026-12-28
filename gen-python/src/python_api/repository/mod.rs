@@ -510,7 +510,7 @@ impl PyRepository {
         }
     }
 
-    /// Path of the `.gen` folder that holds this repository's data.
+    /// Path of the ``.gen`` folder that holds this repository's data.
     #[getter]
     #[gen_stub(override_return_type(type_repr = "pathlib.Path", imports = ("pathlib")))]
     fn get_gen_dir(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {

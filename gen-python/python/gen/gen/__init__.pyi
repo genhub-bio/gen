@@ -198,7 +198,7 @@ class Asset:
     @property
     def path(self) -> pathlib.Path:
         r"""
-        Where the stored copy is inside `.gen`.
+        Where the stored copy is inside ``.gen``.
 
         The file name is a hash and the contents may be compressed, so use `save_as` for a copy you
         can read and share, and treat this copy as read-only.
@@ -748,7 +748,7 @@ class Repository:
     @property
     def gen_dir(self) -> pathlib.Path:
         r"""
-        Path of the `.gen` folder that holds this repository's data.
+        Path of the ``.gen`` folder that holds this repository's data.
         """
     @property
     def samples(self) -> builtins.list[Sample]:
@@ -1777,20 +1777,14 @@ class Repository:
             Where to pull from. Defaults to the branch's remote, then the default remote.
         branch : str or Branch, optional
             The branch to pull. Defaults to the current branch.
+        include_assets : bool, default True
+            Download the referenced immutable assets as part of the pull. Set to ``False`` when a
+            caller will use a lazy or separately scoped storage path.
 
         Raises
         ------
         RuntimeError
             If no remote is given or configured, or the pull fails.
-        Pull the selected branch, optionally materializing its assets locally.
-
-        The default downloads referenced asset files as part of the pull.
-
-        Parameters
-        ----------
-        include_assets : bool, default True
-            Download the referenced immutable assets. Set to ``False`` when a caller will use a
-            lazy or separately scoped storage path.
         """
     def fetch(
         self,
@@ -1811,20 +1805,14 @@ class Repository:
             Where to fetch from. Defaults to the branch's remote, then the default remote.
         branch : str or Branch, optional
             The branch to fetch. Defaults to the current branch.
+        include_assets : bool, default True
+            Download the referenced immutable assets as part of the fetch. Set to ``False`` when a
+            caller will use a lazy or separately scoped storage path.
 
         Raises
         ------
         RuntimeError
             If no remote is given or configured, or the fetch fails.
-        Fetch the selected branch without changing the checkout.
-
-        The default downloads referenced asset files as part of the fetch.
-
-        Parameters
-        ----------
-        include_assets : bool, default True
-            Download the referenced immutable assets. Set to ``False`` when a caller will use a
-            lazy or separately scoped storage path.
         """
     def build_index(
         self, sequence_kind: builtins.str = "dna", k: builtins.int = 16

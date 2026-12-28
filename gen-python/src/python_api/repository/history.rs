@@ -433,7 +433,7 @@ impl PyAsset {
         self.asset.materialized_checksum.is_some()
     }
 
-    /// Where the stored copy is inside `.gen`.
+    /// Where the stored copy is inside ``.gen``.
     ///
     /// The file name is a hash and the contents may be compressed, so use `save_as` for a copy you
     /// can read and share, and treat this copy as read-only.
