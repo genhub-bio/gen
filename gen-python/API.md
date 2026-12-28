@@ -79,6 +79,15 @@ Common import methods are:
   With `exist_ok=True`, reuse requires matching sequence text and any explicitly supplied type.
 - `repo.import_reference_sequence(sequence, reference, name=None, circular=False,
   collection=None, *, exist_ok=False)` is the in-memory equivalent for reference samples.
+- `repo.import_alignment(name, alignment, *, sequence_type=None, sample=None, collection=None)`
+  accepts a forward `Bio.Align.Alignment` from `Align.read()`, a
+  `Bio.Align.MultipleSeqAlignment` from `AlignIO.read()`, or an iterable of equal-width
+  strings or `SeqRecord` objects. Use `-` for gaps.
+  The sequence type defaults to `"DNA"`. Use `sequence_type="AA"` for proteins or
+  `sequence_type="RNA"` for RNA. Gen stores any nonblank type label on all imported sequences.
+  It returns a `SequenceGraph` and a list of `Locus` objects in input order, including duplicates.
+  Only the first row is stored as a reference path. Keep the returned loci to distinguish
+  the original rows from other combinations in the graph.
 - `repo.import_gfa(filename, sample=None, collection=None)` imports a graph while preserving its
   nodes and edges. `repo.import_genbank(filename, sample=None, collection=None)` imports sequence
   and features.

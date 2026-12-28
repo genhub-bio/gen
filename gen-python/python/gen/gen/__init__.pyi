@@ -1202,6 +1202,30 @@ class Repository:
         Sample
             The reference sample.
         """
+    def import_alignment(
+        self,
+        name: builtins.str,
+        alignment: collections.abc.Iterable[typing.Any],
+        *,
+        sequence_type: typing.Optional[builtins.str] = None,
+        sample: str | Sample | None = None,
+        collection: typing.Optional[builtins.str] = None,
+    ) -> tuple[SequenceGraph, builtins.list[Locus]]:
+        r"""
+        Import a forward alignment and return its graph and one locus per row.
+
+        Pass a Biopython ``Bio.Align.Alignment`` from ``Align.read()``, a
+        ``Bio.Align.MultipleSeqAlignment`` from ``AlignIO.read()``, or an iterable
+        of equal-width strings or ``SeqRecord`` objects. Use ``-`` for gaps.
+        Every row must contain at least one residue.
+
+        The sequence type defaults to ``"DNA"``. Pass ``"AA"`` for proteins, ``"RNA"`` for RNA,
+        or any nonblank type label. Gen stores this label for the whole alignment.
+
+        The returned loci preserve row order and duplicates. Only the first row
+        is stored as the reference path and supplies graph coordinates.
+        Row labels stay with the alignment.
+        """
     def import_sequence(
         self,
         sequence: typing.Any,

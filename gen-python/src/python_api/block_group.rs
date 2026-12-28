@@ -1765,16 +1765,21 @@ impl PySequenceGraph {
             },
             &path_inputs(paths)?,
         )?;
-        let dna = self.to_py_block_group(graph);
-        let owner = Rc::new(dna.clone());
-        let paths = projected
+        Ok(self.to_py_block_group(graph).with_loci(projected))
+    }
+}
+
+impl PySequenceGraph {
+    pub(super) fn with_loci(self, loci: Vec<GraphLocus>) -> (Self, Vec<PyGraphLocus>) {
+        let owner = Rc::new(self.clone());
+        let paths = loci
             .into_iter()
             .map(|locus| {
-                PyGraphLocus::with_context(locus, dna.context.clone())
+                PyGraphLocus::with_context(locus, self.context.clone())
                     .attached_to(Some(Rc::clone(&owner)))
             })
             .collect();
-        Ok((dna, paths))
+        (self, paths)
     }
 }
 
