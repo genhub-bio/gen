@@ -70,7 +70,7 @@ fn adjacent(
 
 pub(crate) fn is_adjacent(graph: &PySequenceGraph, position: Position) -> PyResult<bool> {
     let conn = graph
-        .require_context("is_adjacent_to_junction")?
+        .require_context("_is_adjacent_to_junction")?
         .graph()
         .conn();
     let mut crawler = PortCrawler::for_editing(graph.id);
@@ -361,7 +361,7 @@ pub(crate) fn resolve(
     before: &[Position],
     message: Option<&str>,
 ) -> PyResult<usize> {
-    let context = graph.require_context("resolve_junctions")?;
+    let context = graph.require_context("_resolve_junctions")?;
     let (count, _) = run_context_savepoint_write(context, || {
         let conn = context.graph().conn();
         let mut crawler = PortCrawler::for_editing(graph.id);

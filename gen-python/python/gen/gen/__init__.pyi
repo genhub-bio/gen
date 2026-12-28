@@ -580,12 +580,6 @@ class Position:
         Whether this is the zero-width ``graph.sink``.
         """
     @property
-    def is_adjacent_to_junction(self) -> builtins.bool:
-        r"""
-        Whether a zero-width junction lies immediately before or after this base
-        in its attached graph. ``graph.source`` and ``graph.sink`` are never junctions.
-        """
-    @property
     def node(self) -> Node:
         r"""
         The current `Node` containing this base. Edits can split a previously returned node.
@@ -608,16 +602,6 @@ class Position:
     def graph(self) -> typing.Optional[SequenceGraph]:
         r"""
         The sequence graph this position steps through, or ``None`` if it is not attached to one.
-        """
-    def resolve_junctions(
-        self, *, message: typing.Optional[builtins.str] = None
-    ) -> builtins.int:
-        r"""
-        Store the direct connections through junctions on either side of this position.
-
-        Returns the number of junctions resolved, including connected zero-width
-        junctions. Returns zero without recording an operation if none are adjacent.
-        Use ``graph.resolve_junctions(after=pos)`` to select just one side.
         """
     def on(self, graph: SequenceGraph) -> Position:
         r"""
@@ -3226,26 +3210,6 @@ class SequenceGraph:
         >>> original == dna[:]
         True
         """
-    def resolve_junctions(
-        self,
-        *,
-        after: Position | SuperPosition | None = None,
-        before: Position | SuperPosition | None = None,
-        message: typing.Optional[builtins.str] = None,
-    ) -> builtins.int:
-        r"""
-        Materialize direct edges through junctions next to the selected positions.
-
-        Supply ``after``, ``before``, or both, in each position's reading direction.
-        Each side accepts a `Position` or `SuperPosition`. All routes through each
-        selected junction become explicit so a later edit can cut just one pair.
-        The selection stops at sequence blocks and leaves other junctions alone.
-
-        Returns the number of junctions resolved. Zero records no operation.
-        Resolution preserves existing routes. A subsequent shared edit can join
-        previously separate branches. Edits resolve the junctions
-        they reach automatically, within the same operation.
-        """
     def chunks(
         self,
         breakpoints: typing.Sequence[int]
@@ -3432,8 +3396,7 @@ class SequenceGraph:
 
             graph.insert("ACGT", after=a1.end, before=b1.start)  # only a1 -> b1
 
-        Gen resolves shared junctions as needed in the same operation. This lets
-        you insert beside the original sequence of a variant without
+        You can insert beside the original sequence of a variant without
         changing the alternative.
 
         One call creates one shared node. Each named position needs an adjacent

@@ -30,6 +30,12 @@ class PublicNamespaceTests(RepositoryTestCase):
             with self.subTest(method=method):
                 self.assertFalse(hasattr(gen.SequenceGraph, method))
 
+    def test_junction_helpers_are_internal(self):
+        self.assertFalse(hasattr(gen.Position, "is_adjacent_to_junction"))
+        for owner in (gen.Position, gen.SequenceGraph):
+            with self.subTest(owner=owner):
+                self.assertFalse(hasattr(owner, "resolve_junctions"))
+
     def test_removed_and_hidden_repository_methods_are_not_listed(self):
         public = {name for name in dir(self.repository) if not name.startswith("_")}
         for name in (

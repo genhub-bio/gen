@@ -362,17 +362,16 @@ impl PyPosition {
 
     /// Whether a zero-width junction lies immediately before or after this base
     /// in its attached graph. ``graph.source`` and ``graph.sink`` are never junctions.
-    #[getter]
+    #[getter(_is_adjacent_to_junction)]
+    #[gen_stub(skip)]
     fn is_adjacent_to_junction(&self) -> PyResult<bool> {
         junctions::is_adjacent(self.require_graph()?.as_ref(), self.position)
     }
 
-    /// Store the direct connections through junctions on either side of this position.
-    ///
-    /// Returns the number of junctions resolved, including connected zero-width
-    /// junctions. Returns zero without recording an operation if none are adjacent.
-    /// Use ``graph.resolve_junctions(after=pos)`` to select just one side.
-    #[pyo3(signature = (*, message=None))]
+    /// Debugging only. Store direct connections on both sides of this position
+    /// and return the number of junctions resolved. A nonzero result records an operation.
+    #[pyo3(name = "_resolve_junctions", signature = (*, message=None))]
+    #[gen_stub(skip)]
     fn resolve_junctions(&self, message: Option<&str>) -> PyResult<usize> {
         junctions::resolve(
             self.require_graph()?.as_ref(),

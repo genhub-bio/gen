@@ -107,9 +107,9 @@ class CompositionTests(RepositoryTestCase):
     def test_imported_junctions_allow_only_zero_width_steps(self):
         graph = self.import_variants((3, "CC", "TT"), (5, "GG", "AA"))
         reference = graph[:]
-        self.assertTrue(reference[3].is_adjacent_to_junction)
+        self.assertTrue(reference[3]._is_adjacent_to_junction)
         self.assertEqual(graph.compose([]), reference)
-        self.assertTrue(reference[3].is_adjacent_to_junction)
+        self.assertTrue(reference[3]._is_adjacent_to_junction)
 
     def test_choice_preserves_node_identity_even_with_identical_bases(self):
         graph, reference = self.graph, self.reference

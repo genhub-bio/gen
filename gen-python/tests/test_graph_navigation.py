@@ -49,9 +49,9 @@ class GraphNavigationTests(RepositoryTestCase):
             self.assertFalse(graph.has_path(*before))
 
         check_routes()
-        self.assertTrue(left.is_adjacent_to_junction)
+        self.assertTrue(left._is_adjacent_to_junction)
         self.assertEqual(len(self.repository.get_operations()), count)
-        self.assertEqual(left.resolve_junctions(), 1)
+        self.assertEqual(left._resolve_junctions(), 1)
         check_routes()
 
     def test_chained_junctions_count_each_neighbor_once(self):

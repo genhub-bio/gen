@@ -390,7 +390,7 @@ Parallel alternatives can be selected together even if each start only reaches
 its own end. Choose at most one start and one end per route.
 All selected entries and exits share one replacement or connect directly on
 deletion. If any entry could not previously reach an exit, both operations
-can introduce new routes. Resolving junctions beforehand does not prevent this.
+can introduce new routes.
 Edit isolated arms separately when the pairing matters. See the
 [replacement and deletion plots](examples/junction_selection.ipynb).
 
@@ -410,7 +410,7 @@ To delete every prefix through a shared midpoint, use
 must lie on every affected route. To stop just before that base, pass
 `(graph.start, midpoint - 1)` when the prefix is nonempty.
 
-### Inserting at a junction
+### Choosing connections for an insertion
 
 Think of the connections as a matrix with sources as rows and destinations as
 columns. `after` selects whole rows, `before` selects whole columns, and specifying
@@ -462,21 +462,6 @@ A second `add_insertion()` with the same `after=` position reads in front of the
 first one, and with the same `before=` position it reads behind it. Each insertion
 also keeps a route of its own. The reverse order is not added.
 
-Imported variants, and edits inside a block, can leave routes sharing a zero-width
-junction. An edit resolves the junctions it reaches in the same operation. To
-inspect the separate connections before editing, resolve them explicitly with
-`graph.resolve_junctions(after=left, before=right)`.
-
-`after` and `before` each accept a `Position` or `SuperPosition` and follow
-each position’s strand. Either side can be omitted. Resolution stores all
-direct connections through the selected junctions, including chains of
-zero-width junctions. It stops at sequence blocks.
-
-Use `pos.is_adjacent_to_junction` to check both sides of an attached position
-without writing. `pos.resolve_junctions()` resolves existing junctions on
-both sides. Both resolution methods return the number of ports resolved and
-record no operation when that number is zero. Resolution preserves the
-available routes and does not infer which combinations occur on a chromosome.
 Use `replace` for an interval with intervening bases.
 
 See [Choosing connections in a 3×3 grid](examples/junction_selection.ipynb).

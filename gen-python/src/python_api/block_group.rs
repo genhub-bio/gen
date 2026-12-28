@@ -1882,29 +1882,19 @@ impl PySequenceGraph {
         self.sink()?.stepped(python, -1)
     }
 
-    /// Materialize direct edges through junctions next to the selected positions.
-    ///
-    /// Supply ``after``, ``before``, or both, in each position's reading direction.
-    /// Each side accepts a `Position` or `SuperPosition`. All routes through each
-    /// selected junction become explicit so a later edit can cut just one pair.
-    /// The selection stops at sequence blocks and leaves other junctions alone.
-    ///
-    /// Returns the number of junctions resolved. Zero records no operation.
-    /// Resolution preserves existing routes. A subsequent shared edit can join
-    /// previously separate branches. Edits resolve the junctions
-    /// they reach automatically, within the same operation.
-    #[pyo3(signature = (*, after=None, before=None, message=None))]
+    /// Debugging only. Store direct connections through the selected junctions
+    /// and return the number resolved. A nonzero result records an operation.
+    #[pyo3(name = "_resolve_junctions", signature = (*, after=None, before=None, message=None))]
+    #[gen_stub(skip)]
     fn resolve_junctions(
         &self,
-        #[gen_stub(override_type(type_repr = "Position | SuperPosition | None", imports = ()))]
         after: Option<&Bound<'_, PyAny>>,
-        #[gen_stub(override_type(type_repr = "Position | SuperPosition | None", imports = ()))]
         before: Option<&Bound<'_, PyAny>>,
         message: Option<&str>,
     ) -> PyResult<usize> {
         if after.is_none() && before.is_none() {
             return Err(PyTypeError::new_err(
-                "resolve_junctions() needs after= or before=",
+                "_resolve_junctions() needs after= or before=",
             ));
         }
         let after = after.map(positions_of).transpose()?.unwrap_or_default();
@@ -2273,8 +2263,7 @@ impl PySequenceGraph {
     ///
     ///     graph.insert("ACGT", after=a1.end, before=b1.start)  # only a1 -> b1
     ///
-    /// Gen resolves shared junctions as needed in the same operation. This lets
-    /// you insert beside the original sequence of a variant without
+    /// You can insert beside the original sequence of a variant without
     /// changing the alternative.
     ///
     /// One call creates one shared node. Each named position needs an adjacent
