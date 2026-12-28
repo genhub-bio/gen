@@ -23,6 +23,19 @@ class RepositoryHistoryTests(RepositoryTestCase):
         graph.replace((graph[1], graph[2]), "TT")
         return repository.get_operations()[0]
 
+    def test_branches_property_reflects_the_current_checkout(self):
+        self.assertIsInstance(self.repository.branches, list)
+        self.repository.checkout("design", create=True)
+        self.assertEqual(
+            [(branch.name, branch.is_current) for branch in self.repository.branches],
+            [("design", True), ("main", False)],
+        )
+        self.repository.checkout("main")
+        self.assertEqual(
+            [branch.name for branch in self.repository.branches if branch.is_current],
+            ["main"],
+        )
+
     def test_checkout_starts_branches_at_historical_operations_and_persists(self):
         self.edit_vector()
         references = (
@@ -49,7 +62,7 @@ class RepositoryHistoryTests(RepositoryTestCase):
 
     def test_checkout_rejects_invalid_start_without_creating_a_branch(self):
         self.edit_vector()
-        branch_names = {branch.name for branch in self.repository.get_branches()}
+        branch_names = {branch.name for branch in self.repository.branches}
         missing_operation = "1" * 40
 
         with self.assertRaisesRegex(ValueError, "start can only be used"):
@@ -60,7 +73,7 @@ class RepositoryHistoryTests(RepositoryTestCase):
             self.repository.checkout("main", create=True, exist_ok=True, start="main")
 
         self.assertEqual(
-            {branch.name for branch in self.repository.get_branches()}, branch_names
+            {branch.name for branch in self.repository.branches}, branch_names
         )
         self.assertEqual(self.repository.current_branch.name, "main")
         self.assertEqual(self.sequence(), "ATTCGG")

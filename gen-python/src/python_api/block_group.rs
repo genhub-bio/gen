@@ -880,7 +880,8 @@ impl PySequenceGraph {
         self.adjacent_nodes(node, Outgoing)
     }
 
-    /// Alias for `successors`, following the directed graph convention in NetworkX.
+    /// Alias for `successors`, following NetworkX's directed graph convention.
+    /// Returns downstream neighbors only. Use `predecessors` for upstream neighbors.
     fn neighbors(&self, node: &PyGraphNode) -> PyResult<Vec<PyGraphNode>> {
         self.successors(node)
     }

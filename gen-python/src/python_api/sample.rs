@@ -26,7 +26,7 @@ mod metadata;
 ///
 /// The records of a multi-record FASTA file, such as the chromosomes of a genome, become the
 /// sequence graphs of one sample. Get a sample from an import such as `Repository.import_fasta`,
-/// with `Repository.get_sample` or `Repository.sample`, or from `SequenceGraph.sample`.
+/// with `Repository.get_sample` or `Repository.new_sample`, or from `SequenceGraph.sample`.
 ///
 /// A sample acts like a read-only list of its `SequenceGraph` objects: index it, iterate over it
 /// and take its ``len()``. A graph can also be looked up by name, as in ``sample["chrI"]``, and

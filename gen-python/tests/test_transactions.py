@@ -770,7 +770,7 @@ class TransactionTests(RepositoryTestCase):
 
     def test_remote_config_and_raw_sql_rollback_with_graph_transaction(self):
         self.repository.create_branch("feature")
-        branch_names = {branch.name for branch in self.repository.get_branches()}
+        branch_names = {branch.name for branch in self.repository.branches}
         operation_count = len(self.repository.get_operations())
         remote_names = {remote.name for remote in self.repository.remotes}
         head = self.repository.current_branch.head
@@ -801,7 +801,7 @@ class TransactionTests(RepositoryTestCase):
             "the outer transaction should roll back raw SQL writes too",
         )
         self.assertEqual(
-            {branch.name for branch in self.repository.get_branches()}, branch_names
+            {branch.name for branch in self.repository.branches}, branch_names
         )
         self.assertEqual(len(self.repository.get_operations()), operation_count)
         self.assertEqual(

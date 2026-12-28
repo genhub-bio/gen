@@ -21,7 +21,56 @@ class SampleLookupTests(RepositoryTestCase):
         with self.assertRaisesRegex(KeyError, "'chr3'.*'chr1', 'chr2'"):
             self.sample["chr3"]
         with self.assertRaisesRegex(KeyError, "has no sequence graphs"):
-            self.repository.sample("empty")["chr1"]
+            self.repository.new_sample("empty")["chr1"]
+
+    def test_new_sample_returns_live_views_without_reserving_the_name(self):
+        repo = self.repository
+        head = repo.current_branch.head
+        first = repo.new_sample("design")
+        second = repo.new_sample("design")
+        self.assertEqual(len(first), 0)
+        self.assertEqual([sample.name for sample in repo.samples], ["strain"])
+        self.assertEqual(repo.current_branch.head, head)
+        self.assertFalse(repo.current_branch.dirty)
+        with self.assertRaises(ValueError):
+            repo.get_sample("design")
+
+        repo.import_sequence("ACGT", name="one", sample=first)
+        self.assertIn("one", second)
+        with self.assertRaisesRegex(ValueError, "design.*already.*get_sample"):
+            repo.new_sample("design")
+        repo.import_sequence("TGCA", name="two", sample=second)
+        for sample in (first, second, repo.get_sample("design")):
+            self.assertCountEqual([graph.name for graph in sample], ["one", "two"])
+
+    def test_new_sample_checks_only_the_requested_collection(self):
+        with self.assertRaisesRegex(ValueError, "strain.*default"):
+            self.repository.new_sample("strain")
+        other = self.repository.new_sample("strain", collection="other")
+        self.assertEqual(other.collection, "other")
+        self.repository.import_sequence("ACGT", name="extra", sample=other)
+        self.assertNotIn("extra", self.sample)
+        self.assertIn("extra", self.repository.get_sample("strain", collection="other"))
+        with self.assertRaisesRegex(ValueError, "strain.*other"):
+            self.repository.new_sample("strain", collection="other")
+
+    def test_new_sample_rejects_an_empty_name(self):
+        with self.assertRaisesRegex(ValueError, "name must not be empty"):
+            self.repository.new_sample("")
+
+    def test_sample_lookups_follow_transaction_rollback(self):
+        repo = self.repository
+        sample = repo.new_sample("trial")
+        with repo.transaction("Try an import") as transaction:
+            repo.import_sequence("ACGT", name="one", sample=sample)
+            self.assertIn("one", repo.get_sample("trial"))
+            with self.assertRaises(ValueError):
+                repo.new_sample("trial")
+            transaction.rollback()
+        self.assertEqual(len(sample), 0)
+        self.assertEqual(len(repo.new_sample("trial")), 0)
+        with self.assertRaises(ValueError):
+            repo.get_sample("trial")
 
     def test_other_keys_keep_their_list_errors(self):
         with self.assertRaises(IndexError):

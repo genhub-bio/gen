@@ -48,7 +48,7 @@ fn add_files_err_to_pyerr(path: &str, error: AddFilesOperationError) -> PyErr {
 /// A branch of the repository's history.
 ///
 /// A branch is a line of operations that can be edited independently of other branches, then
-/// merged. Get branches from `Repository.get_branches`, `Repository.current_branch`,
+/// merged. Get branches from `Repository.branches`, `Repository.current_branch`,
 /// `Repository.create_branch` or `Repository.checkout`. Methods that take a branch accept either a
 /// `Branch` or its name. ``str(branch)`` is its name.
 ///
@@ -601,7 +601,8 @@ impl PyRepository {
     /// -------
     /// list of Branch
     ///     The branches, including the one checked out.
-    fn get_branches(&self) -> PyResult<Vec<PyBranch>> {
+    #[getter]
+    fn branches(&self) -> PyResult<Vec<PyBranch>> {
         let history_store = DoltHistoryStore::new(self.context.graph().conn());
         let current_branch = history_store
             .current_branch()
@@ -618,7 +619,7 @@ impl PyRepository {
     /// The checked-out branch, or ``None`` if there is none.
     #[getter]
     fn current_branch(&self) -> PyResult<Option<PyBranch>> {
-        self.get_branches()
+        self.branches()
             .map(|branches| branches.into_iter().find(|branch| branch.is_current))
     }
 

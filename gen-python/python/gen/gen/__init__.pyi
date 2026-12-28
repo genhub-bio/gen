@@ -221,7 +221,7 @@ class Branch:
     A branch of the repository's history.
 
     A branch is a line of operations that can be edited independently of other branches, then
-    merged. Get branches from `Repository.get_branches`, `Repository.current_branch`,
+    merged. Get branches from `Repository.branches`, `Repository.current_branch`,
     `Repository.create_branch` or `Repository.checkout`. Methods that take a branch accept either a
     `Branch` or its name. ``str(branch)`` is its name.
 
@@ -709,6 +709,16 @@ class Repository:
     >>> repo.get_operations(limit=1)[0].message
     """
     @property
+    def branches(self) -> builtins.list[Branch]:
+        r"""
+        Every branch of the repository, ordered by name.
+
+        Returns
+        -------
+        list of Branch
+            The branches, including the one checked out.
+        """
+    @property
     def current_branch(self) -> typing.Optional[Branch]:
         r"""
         The checked-out branch, or ``None`` if there is none.
@@ -854,15 +864,6 @@ class Repository:
         >>> with repo.transaction("Import the strain collection"):
         ...     for path in ["strain1.fa", "strain2.fa"]:
         ...         repo.import_fasta(path, sample=path.removesuffix(".fa"))
-        """
-    def get_branches(self) -> builtins.list[Branch]:
-        r"""
-        Every branch of the repository, ordered by name.
-
-        Returns
-        -------
-        list of Branch
-            The branches, including the one checked out.
         """
     def create_branch(
         self, name: builtins.str, start: str | HashId | Operation | None = None
@@ -1503,20 +1504,21 @@ class Repository:
 
         See Also
         --------
-        sample : Get a sample whether or not it holds graphs yet.
+        new_sample : Get an empty view before importing the first graph.
 
         Examples
         --------
         >>> chromosome = repo.get_sample("S288C")["chrI"]
         """
-    def sample(
+    def new_sample(
         self, name: builtins.str, collection: typing.Optional[builtins.str] = None
     ) -> Sample:
         r"""
-        A sample by name, whether or not it holds any sequence graphs yet.
+        Return an empty sample view for a name with no graphs in this collection.
 
-        Getting the sample changes nothing in the repository. Pass it as the ``sample`` of
-        `import_sequence` to add sequences to it one at a time.
+        This checks the name only when called. It writes nothing and reserves no name.
+        Repeated calls before the first import return live views of the same sample.
+        Once the sample holds a graph, use `get_sample` to look it up.
 
         Parameters
         ----------
@@ -1533,11 +1535,11 @@ class Repository:
         Raises
         ------
         ValueError
-            If ``name`` is empty.
+            If ``name`` is empty or the sample already has graphs in this collection.
 
         Examples
         --------
-        >>> designs = repo.sample("designs")
+        >>> designs = repo.new_sample("designs")
         >>> for name, sequence in [("v1", "ATGAAA"), ("v2", "ATGCCC")]:
         ...     repo.import_sequence(sequence, name=name, sample=designs)
         >>> len(designs)
@@ -1951,7 +1953,7 @@ class Sample:
 
     The records of a multi-record FASTA file, such as the chromosomes of a genome, become the
     sequence graphs of one sample. Get a sample from an import such as `Repository.import_fasta`,
-    with `Repository.get_sample` or `Repository.sample`, or from `SequenceGraph.sample`.
+    with `Repository.get_sample` or `Repository.new_sample`, or from `SequenceGraph.sample`.
 
     A sample acts like a read-only list of its `SequenceGraph` objects: index it, iterate over it
     and take its ``len()``. A graph can also be looked up by name, as in ``sample["chrI"]``, and
@@ -2623,7 +2625,8 @@ class SequenceGraph:
         """
     def neighbors(self, node: Node) -> builtins.list[Node]:
         r"""
-        Alias for `successors`, following the directed graph convention in NetworkX.
+        Alias for `successors`, following NetworkX's directed graph convention.
+        Returns downstream neighbors only. Use `predecessors` for upstream neighbors.
         """
     def in_degree(self, node: Node) -> builtins.int:
         r"""
@@ -3613,7 +3616,7 @@ def clone(
     Examples
     --------
     >>> repo = gen.clone("https://genhub.bio/namespace/plasmids", "plasmids")
-    >>> repo.get_branches()
+    >>> repo.branches
     """
 
 def install_skill(
