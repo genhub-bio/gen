@@ -8,7 +8,9 @@ homepage = "https://genhub.bio"
 license = "Apache-2.0"
 include = [
   "/theme",
+  "/.agents/skills/gen-sequences",
   "/src",
+  "/build.rs",
   "/tests/support/fake_gcs.rs",
   "/LICENSE",
 ]

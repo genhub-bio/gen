@@ -20,14 +20,20 @@ operations as methods on the returned environment.
 
 **Import**
 
+On library imports and updates, set `merge_ends = TRUE` to share common suffixes and prefixes
+at internal column boundaries. This preserves the original nodes and all combinations.
+Leave merging off if the shared ends would consume an entire part. By default each part
+gets a single annotation spanning its whole route. For in-memory and GRanges imports,
+set `annotate_parts = FALSE` to skip these annotations.
+
 | Method | Description |
 |--------|-------------|
 | `import_fasta(filename, sample, collection, fai, gzi)` | Import a FASTA file, returns a `gen_sample` |
 | `import_reference_fasta(filename, reference, collection, fai, gzi)` | Import a FASTA file into a reference sample, returns a `gen_sample` |
 | `import_gfa(filename, sample, collection)` | Import a GFA file, returns a `SequenceGraph` |
 | `import_genbank(filename, sample, collection)` | Import a GenBank file (plain or gzipped), returns a `gen_sample` |
-| `import_library(library_name, parts_list, seq_containers, sample, collection)` | Import a combinatorial sequence library, returns a `SequenceGraph` |
-| `import_library_files(library_name, parts, library, sample, collection)` | Import a library from parts/library CSV files, returns a `SequenceGraph` |
+| `import_library(library_name, parts_list, sample, collection, merge_ends = FALSE, annotate_parts = TRUE)` | Import a combinatorial sequence library, returns a `SequenceGraph` |
+| `import_library_files(library_name, parts, library, sample, collection, merge_ends = FALSE)` | Import a library from parts/library CSV files, returns a `SequenceGraph` |
 
 For a remote indexed BGZF FASTA, pass its FASTA and BGZF index files explicitly:
 

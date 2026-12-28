@@ -32,8 +32,8 @@ repo.import_genbank(filename, sample=None, collection=None)
 repo.import_gfa(filename, sample=None, collection=None)
 repo.import_sequence(sequence, name=None, sample=None, circular=False, collection=None, *, exist_ok=False)
 repo.import_reference_sequence(sequence, reference, name=None, circular=False, collection=None, *, exist_ok=False)
-repo.import_library(library_name, parts_list, sample=None, collection=None)
-repo.import_library_files(library_name, parts, library, sample=None, collection=None)
+repo.import_library(library_name, parts_list, sample=None, collection=None, merge_ends=False, annotate_parts=True)
+repo.import_library_files(library_name, parts, library, sample=None, collection=None, merge_ends=False)
 ```
 
 | Import | Return |
@@ -103,8 +103,8 @@ repo.update_with_gfa(filename, sample, new_sample, collection=None)
 repo.update_with_vcf(filename, reference=None, genotype=None, sample=None,
                      in_place=False, collection=None)
 repo.update_with_gaf(filename, csv, sample, parent_sample=None, collection=None)
-repo.update_with_library(sample, new_sample_name, path_name, parts_list, collection=None)
-repo.update_with_library_files(sample, new_sample, path_name, library, parts, collection=None)
+repo.update_with_library(sample, new_sample_name, path_name, parts_list, collection=None, *, merge_ends=False)
+repo.update_with_library_files(sample, new_sample, path_name, library, parts, collection=None, *, merge_ends=False)
 ```
 
 VCF returns `list[Sample]`; GAF and other updates return a `Sample`. FASTA, GFA, and library

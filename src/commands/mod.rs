@@ -25,6 +25,7 @@ pub mod import;
 pub mod profile;
 #[cfg(feature = "remote")]
 pub mod remote;
+pub mod squash;
 pub mod update;
 
 /// Creates the Dolt commit after the caller has ended its SQL transaction.
@@ -74,9 +75,22 @@ pub fn parse_diff_revisions(
 }
 
 #[derive(Subcommand)]
+pub enum InstallCommands {
+    /// Install the bundled gen-sequences skill, overwriting local edits to bundled files
+    Skill {
+        /// Parent directory for gen-sequences (default: .agents/skills in the current directory)
+        #[arg(value_name = "SKILLS_DIR")]
+        skills_directory: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 pub enum Commands {
     Init {},
+    /// Install Gen resources
+    #[command(subcommand)]
+    Install(InstallCommands),
     #[cfg(feature = "remote")]
     /// Clone a GenHub repository
     ///
@@ -264,6 +278,20 @@ pub enum Commands {
         /// The operation hash to reset to
         #[clap(index = 1)]
         hash: String,
+    },
+    /// Replace commits after a base with one commit and compact the database
+    #[command(
+        long_about = "Replace commits after a base with one commit and compact the database by default. This rewrites the active branch while preserving its current data."
+    )]
+    Squash {
+        /// Ancestor to keep as the parent of the squashed commit
+        base: String,
+        /// Message for the squashed commit
+        #[arg(short, long, default_value = "Squash commits")]
+        message: String,
+        /// Defer database compaction
+        #[arg(long)]
+        no_gc: bool,
     },
     /// View operations carried out against a database
     #[command()]

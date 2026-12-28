@@ -1,13 +1,41 @@
 use std::collections::HashMap;
 
 use gen_core::{HashId, Sha256Hash, config::Workspace};
+use gen_http::StatusCode;
 use gen_models::assets::{AssetRef, AssetRole, LocalAssetUri};
+use rusqlite::blockcachevfs::{StorageFailure, StorageFailureCause, StorageFailurePhase};
 use tempfile::tempdir;
 use uuid::Uuid;
 
-use super::{super::AssetUploadMode, DirectStorageProvider};
-use crate::commands::remote::client::{AssetTransfer, MultipartAssetTransfer, RemoteOperation};
+use super::{super::AssetUploadMode, DirectStorageProvider, should_retry_direct_graph_transfer};
+use crate::commands::remote::{
+    client::{AssetTransfer, MultipartAssetTransfer, RemoteClientError, RemoteOperation},
+    operations::push_session::{DOLT_PUSH_PHASE, PushGraphTransferError},
+};
 
+#[test]
+fn test_authorization_retry_remains_bounded_to_the_first_attempt() {
+    let authorization_error = PushGraphTransferError::Client(RemoteClientError::Http {
+        status: StatusCode::FORBIDDEN,
+        message: "capability expired".to_string(),
+    });
+
+    assert!(should_retry_direct_graph_transfer(&authorization_error, 0));
+    assert!(!should_retry_direct_graph_transfer(&authorization_error, 1));
+
+    let storage_error = PushGraphTransferError::Storage {
+        primary: Box::new(PushGraphTransferError::database(
+            DOLT_PUSH_PHASE,
+            rusqlite::Error::InvalidQuery,
+        )),
+        failure: StorageFailure {
+            phase: StorageFailurePhase::StageBlockPut,
+            cause: StorageFailureCause::SqliteCode(rusqlite::ffi::SQLITE_ERROR),
+        },
+    };
+    assert!(should_retry_direct_graph_transfer(&storage_error, 0));
+    assert!(!should_retry_direct_graph_transfer(&storage_error, 1));
+}
 fn missing_asset() -> AssetRef {
     let logical_path = "missing-source.gfa";
     AssetRef {

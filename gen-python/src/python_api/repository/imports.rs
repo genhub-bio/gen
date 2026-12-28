@@ -2,12 +2,12 @@ use std::{path::PathBuf, slice::from_ref};
 
 use r#gen::{
     fasta::FastaError,
-    graphs::combinatorial_library::parse_library,
+    graphs::combinatorial_library::{CombinatorialLibraryCreationError, parse_library},
     imports::{
         fasta::import_fasta,
         genbank::{GenBankImportOptions, import_genbank},
         gfa::{GFAImportError, import_gfa},
-        library::{LibraryImportError, import_library},
+        library::{LibraryImportError, LibraryImportOptions, import_library_with_options},
         sequences::import_sequences,
     },
 };
@@ -706,6 +706,14 @@ impl PyRepository {
     ///     Sample to add the library to. Defaults to the default sample, ``"reference"``.
     /// collection : str, optional
     ///     Collection to add it to. Defaults to the repository's default collection.
+    /// merge_ends : bool, optional
+    ///     At each column boundary, store the left alternatives' common suffix and the
+    ///     right alternatives' common prefix once each. Fixed columns stay intact.
+    ///     Edges use offsets on the first alternative's original node, preserving node IDs.
+    ///     Raises ValueError if a part would have no middle. Defaults to False.
+    /// annotate_parts : bool, optional
+    ///     Create one named annotation per part, including any shared ends on other
+    ///     nodes. Set to False to skip part annotations regardless of merge_ends. Defaults to True.
     ///
     /// Returns
     /// -------
@@ -719,13 +727,15 @@ impl PyRepository {
     /// >>> library = repo.import_library("expression", [promoters, genes])
     /// >>> len(library.all_sequences())
     /// 4
-    #[pyo3(signature = (library_name, parts_list, sample=None, collection=None))]
+    #[pyo3(signature = (library_name, parts_list, sample=None, collection=None, *, merge_ends=false, annotate_parts=true))]
     fn import_library(
         &self,
         library_name: String,
         parts_list: Vec<Vec<PySequence>>,
         sample: Option<String>,
         collection: Option<String>,
+        merge_ends: bool,
+        annotate_parts: bool,
     ) -> PyResult<PySequenceGraph> {
         let collection = collection.unwrap_or_else(|| self.get_default_collection());
         let sample = sample.unwrap_or_else(|| Sample::DEFAULT_NAME.to_string());
@@ -733,16 +743,22 @@ impl PyRepository {
         run_context_operation_write(
             &self.context,
             |ctx| {
-                let operation_summary = import_library(
+                let operation_summary = import_library_with_options(
                     ctx,
                     &collection,
                     &sample,
                     &library_name,
                     rust_parts_list.clone(),
-                    None,
-                    None,
+                    LibraryImportOptions {
+                        merge_ends,
+                        annotate_parts,
+                        ..Default::default()
+                    },
                 )
                 .map_err(|e| match e {
+                    LibraryImportError::LibraryCreation(
+                        error @ CombinatorialLibraryCreationError::EmptyMiddle(_),
+                    ) => PyValueError::new_err(error.to_string()),
                     LibraryImportError::OperationError(OperationError::NoChanges) => {
                         PyRuntimeError::new_err(format!(
                             "Library '{}': already exists",
@@ -789,12 +805,15 @@ impl PyRepository {
     ///     Sample to add the library to. Defaults to the default sample, ``"reference"``.
     /// collection : str, optional
     ///     Collection to add it to. Defaults to the repository's default collection.
+    /// merge_ends : bool, optional
+    ///     Share common ends at internal column boundaries as in `import_library`.
+    ///     Defaults to False.
     ///
     /// Returns
     /// -------
     /// SequenceGraph
     ///     The library.
-    #[pyo3(signature = (library_name, parts, library, sample=None, collection=None))]
+    #[pyo3(signature = (library_name, parts, library, sample=None, collection=None, *, merge_ends=false))]
     fn import_library_files(
         &self,
         library_name: String,
@@ -802,6 +821,7 @@ impl PyRepository {
         library: String,
         sample: Option<String>,
         collection: Option<String>,
+        merge_ends: bool,
     ) -> PyResult<PySequenceGraph> {
         let parts = absolute_path_string(&parts)?;
         let library = absolute_path_string(&library)?;
@@ -812,16 +832,23 @@ impl PyRepository {
         run_context_operation_write(
             &self.context,
             |ctx| {
-                let operation_summary = import_library(
+                let operation_summary = import_library_with_options(
                     ctx,
                     &collection,
                     &sample,
                     &library_name,
                     parts_list.clone(),
-                    Some(&parts),
-                    Some(&library),
+                    LibraryImportOptions {
+                        parts_file_path: Some(&parts),
+                        library_file_path: Some(&library),
+                        merge_ends,
+                        ..Default::default()
+                    },
                 )
                 .map_err(|e| match e {
+                    LibraryImportError::LibraryCreation(
+                        error @ CombinatorialLibraryCreationError::EmptyMiddle(_),
+                    ) => PyValueError::new_err(error.to_string()),
                     LibraryImportError::OperationError(OperationError::NoChanges) => {
                         PyRuntimeError::new_err(format!(
                             "Library '{}': already exists",

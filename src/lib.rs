@@ -20,6 +20,7 @@ pub mod gfa_reader;
 pub mod graphs;
 pub mod history;
 pub mod imports;
+pub mod skill_install;
 
 pub mod patch;
 #[cfg(feature = "profiling")]

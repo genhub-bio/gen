@@ -30,7 +30,7 @@ Changes since the latest release, `v0.3.1`.
 ### SequenceGraph
 
 - Removed: `get_node_sequence`, `list_annotations`. Read node text from `GraphNode.sequence`. Use the `annotations` property for annotations.
-- `chunks` drops its `backbone` argument.
+- `chunks(new_sample, breakpoints=None, chunk_size=None)` becomes `chunks(breakpoints, *, new_sample=None, new_name=None)`. Pass integer offsets, positions or loci that define overlaps. Use `range()` for regular cuts and supply `new_sample`, `new_name` or both.
 - `subgraph` takes `Position | int` for its bounds.
 - `translate_annotation(region=)` accepts a string, an `Annotation` or `None`.
 
@@ -73,6 +73,7 @@ Changes since the latest release, `v0.3.1`.
 - `SequenceGraph.delete(target, message=, stack=)` deletes the sequence under a region, `Locus` or `Annotation`.
 - `stack=True` on any of the three adds the edit as a sibling option and leaves the current path unchanged.
 - Each edit is recorded as its own operation, with an optional commit message.
+- `SequenceGraph.splice(insert, *, before=, after=, stack=, update_path=)` inserts all routes of another graph at one position or replaces the routes between two positions.
 - `Sample.copy(new_name, message=)` copies a sample into a new one so it can be edited in place. It is recorded as one operation.
 - `Sample` is a live view. `sequence_graphs` is a property and the sample supports `len()`, indexing and iteration (`SampleIterator`).
 - `Repository.sample(name, collection=)` returns a sample handle even before any graphs exist. `get_sample` still requires existing graphs.
@@ -92,6 +93,8 @@ Changes since the latest release, `v0.3.1`.
 - `Repository.import_annotations` persists annotation files.
 - `Repository.add_file` and `Repository.get_assets` manage tracked assets. `Asset` gains `id`, `name`, `path`, `save_as()`, equality and hashing.
 - `SequenceGraph.add_annotation` persists an annotation from Python.
+- `node[i]` returns the `Position` of one base of a `Node`, and `node[i:j]` the `Locus` of those bases.
+- `SequenceGraph.mandatory_nodes(start=, end=)` lists the nodes that every path between two positions goes through.
 - `Repository.add_reference_alias` declares equivalent sequence names (RefSeq, GenBank, Ensembl, UCSC and so on) so VCF and annotation files in another naming scheme still match.
 - `SequenceGraph.all_sequences()` lists every path sequence as `Sequence` objects.
 - `SequenceGraph.export_fasta(filename, all_sequences=True)` writes every path.

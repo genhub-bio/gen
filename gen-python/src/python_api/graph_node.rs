@@ -1,15 +1,28 @@
+use std::rc::Rc;
+
 use r#gen::core::HashId;
-use gen_models::{db::DbContext, node::Node};
+use gen_core::{Strand, is_terminal};
+use gen_graph::{GraphNode, GraphNodeSlice};
+use gen_models::{locus::GraphLocus, node::Node};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
-use super::hash_id::PyHashId;
+use super::{block_group::PySequenceGraph, graph_search::PyGraphLocus, hash_id::PyHashId};
 
 /// A stretch of stored sequence in a sequence graph, usable as a dict key.
 ///
 /// Nodes are the keys of `SequenceGraph.to_dict` and the ``node`` of a `Position`. Two nodes are
 /// equal when they cover the same stored sequence, so they work as dict keys. The start and end of
 /// a graph are nodes without sequence.
+///
+/// ``node[i]`` is the `Position` of base ``i`` of the node and ``node[i:j]`` the `Locus` of those
+/// bases, both read on the forward strand, so a node can name where to cut or edit. Negative
+/// indices count from the end, as for Python lists.
+///
+/// Examples
+/// --------
+/// >>> node = graph.mandatory_nodes()[0]
+/// >>> part = graph.subgraph("from-third-base", node[2], node[-1])
 #[gen_stub_pyclass]
 #[pyclass(name = "Node", unsendable, from_py_object)]
 #[derive(Clone)]
@@ -17,8 +30,9 @@ pub struct PyGraphNode {
     pub node_id: HashId,
     pub sequence_start: i64,
     pub sequence_end: i64,
-    // Database connection `.sequence` reads through; `None` for nodes built without a Repository.
-    context: Option<DbContext>,
+    // The graph the node was read from, whose database `.sequence` reads through and whose routes
+    // the node's positions step along; `None` for nodes built without a Repository.
+    sequence_graph: Option<Rc<PySequenceGraph>>,
 }
 
 impl PyGraphNode {
@@ -27,14 +41,31 @@ impl PyGraphNode {
             node_id,
             sequence_start,
             sequence_end,
-            context: None,
+            sequence_graph: None,
         }
     }
 
-    /// This node reading its sequence through `context`.
-    pub fn with_context(mut self, context: Option<DbContext>) -> Self {
-        self.context = context;
+    /// This node attached to `sequence_graph`, so it can read its sequence and hand out positions.
+    pub(crate) fn attached_to(mut self, sequence_graph: Option<Rc<PySequenceGraph>>) -> Self {
+        self.sequence_graph = sequence_graph;
         self
+    }
+
+    /// The forward-strand locus covering the whole node, which indexing reads from.
+    fn locus(&self) -> PyGraphLocus {
+        let block = GraphNode {
+            node_id: self.node_id,
+            sequence_start: self.sequence_start,
+            sequence_end: self.sequence_end,
+        };
+        let locus = GraphLocus {
+            slices: vec![GraphNodeSlice::full(block, Strand::Forward)],
+        };
+        let context = self
+            .sequence_graph
+            .as_ref()
+            .and_then(|sequence_graph| sequence_graph.context.clone());
+        PyGraphLocus::with_context(locus, context).attached_to(self.sequence_graph.clone())
     }
 }
 
@@ -65,9 +96,16 @@ impl PyGraphNode {
     /// The bases this node holds.
     #[getter]
     fn sequence(&self) -> PyResult<String> {
-        let context = self.context.as_ref().ok_or_else(|| {
-            PyValueError::new_err("node has no database connection to read its sequence from")
-        })?;
+        if is_terminal(self.node_id) {
+            return Ok(String::new());
+        }
+        let context = self
+            .sequence_graph
+            .as_ref()
+            .and_then(|sequence_graph| sequence_graph.context.as_ref())
+            .ok_or_else(|| {
+                PyValueError::new_err("node has no database connection to read its sequence from")
+            })?;
         let sequences = Node::get_sequences_by_node_ids(
             context.graph().conn(),
             context.workspace(),
@@ -123,6 +161,27 @@ impl PyGraphNode {
         } else {
             Ok(false)
         }
+    }
+
+    /// The `Position` of one base, or a `Locus` for a slice, on the forward strand.
+    ///
+    /// A node indexes like the `Locus` that covers all of it. Negative indices and open slice
+    /// bounds work as for Python lists.
+    ///
+    /// Raises
+    /// ------
+    /// IndexError
+    ///     If the index is out of range or the slice is empty.
+    /// ValueError
+    ///     If the slice has a step other than 1.
+    #[gen_stub(override_return_type(type_repr = "Position | Locus", imports = ()))]
+    fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.locus().__getitem__(key)
+    }
+
+    /// Number of bases in this node.
+    fn __len__(&self) -> usize {
+        self.length() as usize
     }
 
     /// Number of bases in this node.

@@ -1,5 +1,6 @@
 """Repository properties and widget display controls without sequence editing."""
 
+import gc
 import gzip
 import tempfile
 import unittest
@@ -17,9 +18,28 @@ FIXTURES = Path(__file__).resolve().parents[2] / "fixtures"
 
 class RepositoryTestCase(unittest.TestCase):
     def setUp(self):
-        self.temporary_directory = tempfile.TemporaryDirectory()
-        self.root = Path(self.temporary_directory.name)
+        self.root = self.temporary_root()
         self.repository = gen.Repository(str(self.root / "repository"))
+
+    def temporary_root(self, prefix=None):
+        """Release repositories before Windows tries to delete their open database files."""
+        directory = tempfile.TemporaryDirectory(prefix=prefix)
+        # Cleanups run in reverse order. Preserve attributes pytest set before setup.
+        self.addCleanup(directory.cleanup)
+        self.addCleanup(gc.collect)
+        self.addCleanup(self.release_attributes, set(vars(self)))
+        return Path(directory.name)
+
+    def release_attributes(self, kept):
+        for name in set(vars(self)) - kept:
+            delattr(self, name)
+
+    def graph_widget(self, controller):
+        # Closing the comm alone can leave the database-backed controller alive.
+        widget = GraphWidget(controller)
+        self.addCleanup(delattr, widget, "_controller")
+        self.addCleanup(widget.close)
+        return widget
 
     def contains(self, sequence_graph, query):
         return bool(sequence_graph.search(query, sequence_kind="exact"))
@@ -59,7 +79,9 @@ class GeneralApiTests(RepositoryTestCase):
         annotation = self.root / "genes.gff"
         fixture_lines = (FIXTURES / "simple.gff").read_text().splitlines()
         fixture_records = [line for line in fixture_lines if not line.startswith("#")]
-        expected_positions = sorted(int(line.split("\t")[3]) for line in fixture_records)
+        expected_positions = sorted(
+            int(line.split("\t")[3]) for line in fixture_records
+        )
         fixture_headers = [line for line in fixture_lines if line.startswith("#")]
         annotation.write_text(
             "\n".join([*fixture_headers, *reversed(fixture_records)]) + "\n"
@@ -109,9 +131,7 @@ class GeneralApiTests(RepositoryTestCase):
 
     def test_sample_properties_keep_indexing_and_iteration(self):
         sample = self.repository.import_fasta(str(FIXTURES / "simple.fa"))
-        self.assertEqual(
-            [item.name for item in self.repository.samples], [sample.name]
-        )
+        self.assertEqual([item.name for item in self.repository.samples], [sample.name])
         self.assertEqual(
             [graph.name for graph in sample.sequence_graphs],
             [graph.name for graph in sample],
@@ -122,7 +142,7 @@ class GeneralApiTests(RepositoryTestCase):
     def test_annotation_tracks_and_temporary_highlight_controls(self):
         graph = self.repository.import_genbank(str(FIXTURES / "puc19.gb"))[0]
         annotation = graph.annotations[0]
-        widget = GraphWidget(graph.plot()._controller)
+        widget = self.graph_widget(graph.plot()._controller)
         names = widget.tracks
         self.assertTrue(names)
         widget.hide_all_tracks()

@@ -11,8 +11,8 @@ use gen_models::{
 use thiserror::Error;
 
 use crate::graphs::combinatorial_library::{
-    CombinatorialLibraryCreationError, CombinatorialLibraryParseError, SequencePart,
-    create_library, create_part_annotations,
+    CombinatorialLibraryCreationError, CombinatorialLibraryParseError, SequencePart, build_library,
+    create_part_annotations,
 };
 #[derive(Error, Debug)]
 pub enum LibraryImportError {
@@ -24,7 +24,7 @@ pub enum LibraryImportError {
     OperationError(#[from] OperationError),
     #[error("Failed to parse library files")]
     FileParse(CombinatorialLibraryParseError),
-    #[error("Failed to create library")]
+    #[error("Failed to create library: {0}")]
     LibraryCreation(CombinatorialLibraryCreationError),
     #[error("Block group creation error: {0}")]
     BlockGroupError(#[from] BlockGroupError),
@@ -51,6 +51,58 @@ pub fn import_library(
     parts_file_path: Option<&str>,
     library_file_path: Option<&str>,
 ) -> Result<OperationSummary, LibraryImportError> {
+    import_library_with_options(
+        context,
+        collection_name,
+        sample,
+        library_name,
+        parts_list,
+        LibraryImportOptions {
+            parts_file_path,
+            library_file_path,
+            ..Default::default()
+        },
+    )
+}
+
+/// File provenance and routing for a library import.
+pub struct LibraryImportOptions<'a> {
+    /// FASTA input, when imported from files.
+    pub parts_file_path: Option<&'a str>,
+    /// Layout input, when imported from files.
+    pub library_file_path: Option<&'a str>,
+    /// Route shared ends through offsets on each column's first node.
+    pub merge_ends: bool,
+    /// Record one annotation spanning the full route of each original part.
+    pub annotate_parts: bool,
+}
+
+impl Default for LibraryImportOptions<'_> {
+    fn default() -> Self {
+        Self {
+            parts_file_path: None,
+            library_file_path: None,
+            merge_ends: false,
+            annotate_parts: true,
+        }
+    }
+}
+
+/// Import a library with optional shared junctions.
+pub fn import_library_with_options(
+    context: &DbContext,
+    collection_name: &str,
+    sample: &str,
+    library_name: &str,
+    parts_list: Vec<Vec<SequencePart>>,
+    options: LibraryImportOptions<'_>,
+) -> Result<OperationSummary, LibraryImportError> {
+    let LibraryImportOptions {
+        parts_file_path,
+        library_file_path,
+        merge_ends,
+        annotate_parts,
+    } = options;
     let conn = context.graph().conn();
     match Collection::create(conn, collection_name) {
         Ok(_) => {}
@@ -86,17 +138,25 @@ pub fn import_library(
         },
     )?;
 
-    let (_chunk, part_nodes) =
-        create_library(conn, new_block_group.id, library_name, parts_list, true)?;
-
-    create_part_annotations(
+    let (_chunk, part_nodes) = build_library(
         conn,
         new_block_group.id,
-        None,
         library_name,
-        sample,
-        &part_nodes,
+        parts_list,
+        true,
+        merge_ends,
     )?;
+
+    if annotate_parts {
+        create_part_annotations(
+            conn,
+            new_block_group.id,
+            None,
+            library_name,
+            sample,
+            &part_nodes,
+        )?;
+    }
 
     let mut files = vec![];
     if let Some(library_file_path) = library_file_path {
@@ -124,12 +184,78 @@ mod tests {
         annotations::Annotation,
         assets::{OperationKind, OperationLog},
         block_group::BlockGroup,
+        block_group_edge::BlockGroupEdge,
         history::{HistoryStore, dolt::DoltHistoryStore},
         operations::commit_operation_summary,
     };
 
     use super::*;
     use crate::{graphs::combinatorial_library::parse_library, test_helpers::setup_gen};
+
+    #[test]
+    fn test_library_merged_ends_reuse_original_node_ids() -> Result<()> {
+        let context = setup_gen();
+        let conn = context.graph().conn();
+        let import = |sample: &str, merge_ends| -> Result<_> {
+            let columns = [["ATT", "CGTT"], ["AAC", "AAG"]].map(|column| {
+                column
+                    .into_iter()
+                    .map(|sequence| SequencePart {
+                        name: sequence.to_owned(),
+                        sequence: sequence.to_owned(),
+                        sequence_length: sequence.len() as i64,
+                    })
+                    .collect()
+            });
+            import_library_with_options(
+                &context,
+                "test",
+                sample,
+                "library",
+                Vec::from(columns),
+                LibraryImportOptions {
+                    merge_ends,
+                    ..Default::default()
+                },
+            )?;
+            let group = &Sample::get_block_groups(conn, "test", sample, None)[0];
+            let edges = BlockGroupEdge::edges_for_block_group(conn, &group.id, None);
+            let ids = edges
+                .iter()
+                .flat_map(|edge| [edge.edge.source_node_id, edge.edge.target_node_id])
+                .collect::<HashSet<_>>();
+            Ok((ids, edges))
+        };
+        let (original, _) = import("plain", false)?;
+        let (routed, edges) = import("shared", true)?;
+        assert_eq!(original, routed);
+        let junctions = edges
+            .iter()
+            .map(|edge| &edge.edge)
+            .filter(|edge| {
+                edge.source_coordinate == 3
+                    && edge.target_coordinate == 0
+                    && edge.target_node_id != gen_core::PATH_END_NODE_ID
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(junctions.len(), 1);
+        let junction = junctions[0];
+        assert!(edges.iter().any(|edge| {
+            let edge = &edge.edge;
+            edge.source_node_id != junction.source_node_id
+                && edge.source_coordinate == 2
+                && edge.target_node_id == junction.source_node_id
+                && edge.target_coordinate == 1
+        }));
+        assert!(edges.iter().any(|edge| {
+            let edge = &edge.edge;
+            edge.source_node_id == junction.target_node_id
+                && edge.source_coordinate == 2
+                && edge.target_node_id != junction.target_node_id
+                && edge.target_coordinate == 2
+        }));
+        Ok(())
+    }
 
     #[test]
     fn imports_a_library() -> Result<()> {

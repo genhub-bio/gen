@@ -70,10 +70,14 @@ Common import methods are:
 - `repo.import_gfa(filename, sample=None, collection=None)` imports a graph while preserving its
   nodes and edges. `repo.import_genbank(filename, sample=None, collection=None)` imports sequence
   and features.
-- `repo.import_library(library_name, parts_list, sample=None, collection=None)` builds a
+- `repo.import_library(library_name, parts_list, sample=None, collection=None, *, merge_ends=False, annotate_parts=True)` builds a
   combinatorial graph. `parts_list` is a list of columns, each a list of named `gen.Sequence`
   alternatives. `repo.import_library_files(...)` reads the same design from a parts FASTA and a
-  headerless CSV.
+  headerless CSV. Both methods accept `merge_ends=True` to route shared suffixes and prefixes
+  at internal column boundaries through the first alternative's original node. Fixed columns
+  and all combinations are preserved. If sharing consumes a whole alternative, the import
+  raises `ValueError`. Each part annotation covers its complete route across nodes.
+  Use `import_library(..., annotate_parts=False)` to skip automatic annotations.
 
 Update methods create or update samples from files: `update_with_fasta`, `update_with_gfa`,
 `update_with_gaf`, `update_with_vcf`, `update_with_genbank`, `update_with_library`, and
@@ -82,6 +86,10 @@ region, collection, and format-specific options; they return the resulting `Samp
 list of samples). VCF updates can create one sample per VCF sample column, select a single sample,
 or edit the reference in place. Use `add_reference_alias()` when file contig names differ from the
 reference graph name.
+
+Both `update_with_library` and `update_with_library_files` accept the keyword `merge_ends=True`
+to share internal column ends as on import. Sharing is off by default and leaves the flanking
+sequence unchanged.
 
 `Sample` can be indexed and iterated like a list of graphs: use `len(sample)`, `sample[index]`,
 iterate over it, or read `sample.sequence_graphs`. Each access fetches current membership from the
@@ -107,7 +115,8 @@ A `SequenceGraph` exposes `name`, `id`, `sample`, `collection`, and `annotations
 - `graph.region("chr1:100-110")` resolves a region string to a locus without editing. A region
   string names a sequence graph and a 0-based, half-open interval on its linear reference path:
   `"graph_name:start-end"`. `graph.locus(start, end)` makes the equivalent span without building
-  the string.
+  the string. `graph.locus(first, last)` also takes two positions on the current path and covers
+  both of them, so `graph.locus(locus.start(), locus.end())` gives back `locus`.
 - `graph.all_sequences()` returns every possible walk through the graph as `Sequence` values.
   Different walks that spell the same bases are represented once. `str(sequence)` gives its bases.
   `Sequence(name, sequence)` also represents named library
@@ -115,10 +124,30 @@ A `SequenceGraph` exposes `name`, `id`, `sample`, `collection`, and `annotations
   slicing.
 - `graph.to_dict()` returns nodes and edges. `graph.to_networkx()` and `graph.to_rustworkx()`
   provide interoperability with the popular NetworkX and rustworkx graph libraries.
+- `graph.mandatory_nodes(start=None, end=None)` returns, in path order, the nodes that every path
+  from the node of one `Position` to the node of another goes through (the dominators of the
+  target). Omitted ends are the start and end of the graph. The end nodes themselves are left out,
+  and the list is empty if the target cannot be reached.
 
-`Position` identifies one base by its node, offset, and strand. `position + n` and `position - n`
+`graph.start()` and `graph.end()` each return a single zero-width `Position` even at a fork
+or join. Only these positions have `is_start` or `is_end` set. Step inward by one to reach
+the first or last bases. Stepping outward from a boundary raises `IndexError`.
+Use `graph.insert("AC", after=graph.start())` to prepend or
+`graph.insert("GT", before=graph.end())` to append across the graph.
+Use `graph.subgraph("prefix", graph.start(), x)` or `graph.subgraph("suffix", x, graph.end())`
+to include all beginnings or endings and the base at `x`. Loci contain only bases.
+
+An ordinary `Position` identifies one base by its node, offset, and strand. `node[i]` is the position of base `i`
+of a `Node` on the forward strand, with negative indexes counting from the end, and `node[i:j]` is the `Locus` of
+those bases. `position + n` and `position - n`
 walk forward and backward through the graph along that strand. If a step crosses a junction and
 reaches multiple positions, the result is a `SuperPosition` representing those positions at once.
+Arithmetic on a `SuperPosition` moves every position by the same number of bases.
+Routes that reach the same position on the same step merge. The result remains a
+`SuperPosition` even if it has only one member. Arithmetic starting from a `Position`
+returns a `Position` when all routes reach one endpoint. If any route runs off the
+graph, the operation raises `IndexError`.
+
 You can also make a `SuperPosition` by combining positions with `|` or by calling
 `SuperPosition(pos_a, pos_b, ...)`. SuperPositions allow you to edit multiple sites in the graph at
 once. `position.on(graph)` and `superposition.on(graph)` use those coordinates on another graph
@@ -188,12 +217,49 @@ codon table, output collection, and start coordinate control translation.
   sample. The points can be the start and end of a `Locus` (pass `locus.start()` and `locus.end()`),
   two individual `Position` objects, or two integer coordinates along the linear reference frame.
   Internal variant routes are retained.
-- `graph.chunks(new_sample, breakpoints=None, chunk_size=None)` divides a graph into ordered
-  subgraphs using breakpoints or equal chunk size, with coordinates measured along the linear
-  reference frame.
+- `graph.chunks(breakpoints, *, new_sample=None, new_name=None)` returns one graph per
+  piece in traversal order. The entire split is recorded in one transaction.
+- `graph.splice(fragment, after=left, before=right)` replaces the routes strictly between
+  the two positions with all routes through `fragment`. Supply just one position to insert
+  the fragment next to it.
 - `repo.stitch(parts, new_sample, new_region)` joins `SequenceGraph` or `Locus` parts end to end
   into a new graph. A locus contributes all variant routes inside its bounds. Parts must be from
   one collection, forward strand, and non-overlapping; graph parts need a current path.
+
+### Split a graph into named pieces
+
+Supply one kind of breakpoint in traversal order. Integer offsets count from zero
+on the current path. A forward `Position` starts the next piece. A nonempty forward
+`Locus` defines the entire region shared by adjacent pieces. Overlaps must be
+unbranched, disjoint and in separate samples. Choose boundaries shared by all
+routes to retain every alternative. A route bypassing a cut can be omitted.
+
+Each list of identifiers must have one entry per piece. Two breakpoints produce
+three pieces, and an empty list produces one. A string for `new_sample` selects
+one shared sample. A one-element list is valid only for a single piece.
+Python uses identifiers exactly as supplied.
+
+```python
+# Keep the original graph name and inherit annotations from the parent sample.
+pieces = graph.chunks([4, 8], new_sample=["S1", "S2", "S3"])
+
+# Give each piece a new graph name in one sample.
+names = ["left", "middle", "right"]
+parts = graph.chunks([4, 8], new_sample="components", new_name=names)
+
+# On AAAACCCCGGGG, share two Cs and then three Gs.
+regions = [graph.locus(4, 6), graph.locus(8, 11)]
+left, middle, right = graph.chunks(regions, new_sample=["A", "B", "C"])
+# AAAACC, CCCCGGG, GGGG
+```
+
+Omit `new_sample` to create named graphs in the original sample. Supply both lists
+to choose each destination independently. Each sample and graph name pair must
+be available. Renamed pieces copy intersecting database annotations, clipped to
+their bases. Later source annotations propagate only to same-name descendants.
+
+For regular cuts, pass integer offsets such as `range(500, 2501, 500)`. Use locus
+slices for overlaps. The CLI supports fixed sizes and numbered names.
 
 ## 7. History, branches, and remotes
 

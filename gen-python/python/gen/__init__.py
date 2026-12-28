@@ -28,6 +28,7 @@ from .gen import (
     Sequence,
     SequenceGraph,
     SuperPosition,
+    install_skill,
 )
 
 from .gen import Remote as Remote
@@ -76,6 +77,7 @@ __all__ = [
     "SequenceGraph",
     "SuperPosition",
     "freeze_all_widgets",
+    "install_skill",
 ]
 
 if _has_clone:

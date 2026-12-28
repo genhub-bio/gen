@@ -1,4 +1,7 @@
+use std::path::PathBuf;
+
 use pyo3::{Bound, prelude::*, types::PyModule};
+use pyo3_stub_gen::derive::gen_stub_pyfunction;
 
 pub mod annotation;
 pub mod block_group;
@@ -36,6 +39,19 @@ use crate::python_api::{
     sequence::PySequence,
 };
 
+/// Install the bundled gen-sequences skill and return its absolute path.
+///
+/// The default skills directory is `.agents/skills` in the current directory.
+/// Reinstalling overwrites bundled files, including local edits.
+#[gen_stub_pyfunction]
+#[pyfunction]
+#[pyo3(signature = (skills_directory=None))]
+fn install_skill(skills_directory: Option<PathBuf>) -> PyResult<PathBuf> {
+    Ok(::r#gen::skill_install::install_skill(
+        skills_directory.as_deref(),
+    )?)
+}
+
 /// Adds functions and classes to the Python module.
 /// Remember to also add them to the __init__.py file
 /// to expose them to the user.
@@ -61,6 +77,7 @@ pub fn r#gen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySampleIter>()?;
     #[cfg(feature = "remote")]
     m.add_function(wrap_pyfunction!(clone_repository, m)?)?;
+    m.add_function(wrap_pyfunction!(install_skill, m)?)?;
 
     Ok(())
 }

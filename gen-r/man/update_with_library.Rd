@@ -10,7 +10,8 @@ update_with_library(
   new_sample_name,
   path_name,
   parts_list,
-  collection = NULL
+  collection = NULL,
+  merge_ends = FALSE
 )
 }
 \arguments{
@@ -25,6 +26,8 @@ update_with_library(
 \item{parts_list}{Named list of part vectors (named character vector or DNAStringSet).}
 
 \item{collection}{Character or \code{NULL}.}
+
+\item{merge_ends}{Share common ends at internal column boundaries.}
 }
 \value{
 The updated \code{gen_sample}.

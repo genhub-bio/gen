@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use r#gen::views::{
     annotation_track::annotation_segments_from_graph_locus, annotations::FileFeature,
 };
@@ -51,7 +53,7 @@ pub struct PyAnnotation {
     /// via the Python constructor.
     pub locus: Option<GraphLocus>,
     /// The sequence graph this annotation was read from, which its `locus` positions step through.
-    pub sequence_graph: Option<PySequenceGraph>,
+    pub sequence_graph: Option<Rc<PySequenceGraph>>,
 }
 
 impl PyAnnotation {
@@ -62,7 +64,7 @@ impl PyAnnotation {
     pub(crate) fn from_file_feature(
         feature: &FileFeature,
         group: &str,
-        sequence_graph: &PySequenceGraph,
+        sequence_graph: &Rc<PySequenceGraph>,
     ) -> Self {
         let span = &feature.span;
         let extra = feature
@@ -91,7 +93,7 @@ impl PyAnnotation {
             ann_segments,
             source_block_group_id: Some(sequence_graph.id),
             locus: None,
-            sequence_graph: Some(sequence_graph.clone()),
+            sequence_graph: Some(Rc::clone(sequence_graph)),
         }
     }
 }

@@ -8,7 +8,7 @@ use r#gen::{
         gaf::update_with_gaf,
         genbank::update_with_genbank,
         gfa::update_with_gfa,
-        library::update_with_library,
+        library::{LibraryUpdateOptions, update_with_library_options},
         vcf::{VcfError, update_with_vcf},
     },
 };
@@ -401,12 +401,14 @@ impl PyRepository {
     ///     `import_library`.
     /// collection : str, optional
     ///     Collection of the samples. Defaults to the repository's default collection.
+    /// merge_ends : bool, optional
+    ///     Share common ends at internal column boundaries. Defaults to False.
     ///
     /// Returns
     /// -------
     /// Sample
     ///     The new sample.
-    #[pyo3(signature = (sample, new_sample_name, path_name, parts_list, collection=None))]
+    #[pyo3(signature = (sample, new_sample_name, path_name, parts_list, collection=None, *, merge_ends=false))]
     fn update_with_library(
         &self,
         sample: Option<String>,
@@ -414,6 +416,7 @@ impl PyRepository {
         path_name: String,
         parts_list: Vec<Vec<PySequence>>,
         collection: Option<String>,
+        merge_ends: bool,
     ) -> PyResult<PySample> {
         let collection = collection.unwrap_or_else(|| self.get_default_collection());
         let sample = sample.unwrap_or_else(|| Sample::DEFAULT_NAME.to_string());
@@ -421,15 +424,17 @@ impl PyRepository {
         run_context_operation_write(
             &self.context,
             |ctx| {
-                let operation_summary = update_with_library(
+                let operation_summary = update_with_library_options(
                     ctx,
                     &collection,
                     &sample,
                     &new_sample_name,
                     &path_name,
                     rust_parts_list.clone(),
-                    None,
-                    None,
+                    LibraryUpdateOptions {
+                        merge_ends,
+                        ..Default::default()
+                    },
                 )
                 .map_err(|e| PyRuntimeError::new_err(format!("Update failed: {e}")))?;
                 Ok((
@@ -461,12 +466,14 @@ impl PyRepository {
     ///     Path of a FASTA file of named parts.
     /// collection : str, optional
     ///     Collection of the samples. Defaults to the repository's default collection.
+    /// merge_ends : bool, optional
+    ///     Share common ends at internal column boundaries. Defaults to False.
     ///
     /// Returns
     /// -------
     /// Sample
     ///     The new sample.
-    #[pyo3(signature = (sample, new_sample, path_name, library, parts, collection=None))]
+    #[pyo3(signature = (sample, new_sample, path_name, library, parts, collection=None, *, merge_ends=false))]
     fn update_with_library_files(
         &self,
         sample: String,
@@ -475,6 +482,7 @@ impl PyRepository {
         library: String,
         parts: String,
         collection: Option<String>,
+        merge_ends: bool,
     ) -> PyResult<PySample> {
         let parts = absolute_path_string(&parts)?;
         let library = absolute_path_string(&library)?;
@@ -484,15 +492,18 @@ impl PyRepository {
         run_context_operation_write(
             &self.context,
             |ctx| {
-                let operation_summary = update_with_library(
+                let operation_summary = update_with_library_options(
                     ctx,
                     &collection,
                     &sample,
                     &new_sample,
                     &path_name,
                     parts_list.clone(),
-                    Some(&parts),
-                    Some(&library),
+                    LibraryUpdateOptions {
+                        library_file_path: Some(&library),
+                        parts_file_path: Some(&parts),
+                        merge_ends,
+                    },
                 )
                 .map_err(|e| PyRuntimeError::new_err(format!("Update failed: {e}")))?;
                 Ok((

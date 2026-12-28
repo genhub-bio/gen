@@ -13,7 +13,7 @@ coordinates by hand. Both operate on the same `.gen` workspace.
 | `gen import ...` | `repo.import_fasta/genbank/gfa/sequence/library*` |
 | `gen update ...` | `repo.update_with_*`, `graph.replace/insert/delete` |
 | `gen export ...` | `graph.export_fasta/genbank/gfa` |
-| `gen derive subgraph` / `chunks` | `graph.subgraph()` / `graph.chunks()` |
+| `gen derive subgraph` / `chunks` | `graph.subgraph()` / `graph.chunks()` (CLI supports fixed sizes and automatic numbering. For sample lineage or named copies use [Python](assembly.md).) |
 | `gen make-stitch` | `repo.stitch()` |
 | `gen add-annotation` / `add-annotation-file` | `graph.add_annotation()` / `repo.import_annotations()` |
 | `gen add-reference-aliases` | `repo.add_reference_alias()` |
@@ -204,6 +204,9 @@ gen transform --format-csv-for-gaf edits.csv > edits.fa
 ```
 
 ## Combinatorial Design
+
+For `gen import library` and `gen update library`, add `--merge-ends` to share common prefixes and suffixes
+at internal column boundaries. Each part keeps one annotation covering its entire route.
 
 Use `gen update library` when replacing a locus in a backbone with all combinations of parts.
 
