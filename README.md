@@ -29,7 +29,7 @@ cargo install gen
 | Optional features | Install command |
 |---|---|
 | Interactive graph widgets for Jupyter and other anywidget-compatible notebooks | `pip install "gen[jupyter]"` |
-| [Reverse translation and codon optimization](gen-python/API.md#reverse-translation) with DNA Chisel | `pip install "gen[codon]"` |
+| [Reverse translation and codon optimization](gen-python/API.md#reverse-translation) with [DNA Chisel](https://github.com/Edinburgh-Genome-Foundry/DnaChisel) | `pip install "gen[codon]"` |
 | Both | `pip install "gen[all]"` |
 
 Outside a notebook, Python plot calls return a text drawing. Pass `renderer="text"` or

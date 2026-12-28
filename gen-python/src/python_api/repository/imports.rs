@@ -22,6 +22,7 @@ use gen_models::{
     edge::Edge,
     errors::OperationError,
     node::Node,
+    operations::{OperationInfo, OperationSummary},
     path::Path,
     sample::{NewSample, Sample},
 };
@@ -31,10 +32,15 @@ use pyo3::{
 };
 use pyo3_stub_gen::derive::gen_stub_pymethods;
 
-use super::{PyRepository, run_context_operation_write, run_context_savepoint_write};
+use super::{
+    PyRepository,
+    alignment::{Alignment, import_error},
+    run_context_operation_write, run_context_savepoint_write,
+};
 use crate::python_api::{
     block_group::PySequenceGraph,
     graph_read::current_graph,
+    graph_search::PyGraphLocus,
     hash_id::PyHashId,
     sample::PySample,
     sequence::{PySequence, library_parts},
@@ -42,13 +48,13 @@ use crate::python_api::{
 };
 
 /// Biopython `SeqRecord`s are recognised by shape (`id` and `seq`) so gen never imports Biopython.
-fn is_seq_record(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+pub(super) fn is_seq_record(value: &Bound<'_, PyAny>) -> PyResult<bool> {
     Ok(value.hasattr("id")? && value.hasattr("seq")?)
 }
 
 /// Plain strings and Biopython `Seq`/`MutableSeq` (recognised by `reverse_complement`) are
 /// sequences; anything else is rejected rather than stringified.
-fn sequence_text(value: &Bound<'_, PyAny>) -> PyResult<String> {
+pub(super) fn sequence_text(value: &Bound<'_, PyAny>) -> PyResult<String> {
     if let Ok(text) = value.extract::<String>() {
         return Ok(text);
     }
@@ -58,6 +64,14 @@ fn sequence_text(value: &Bound<'_, PyAny>) -> PyResult<String> {
     Err(PyValueError::new_err(
         "sequence must be a string, a Biopython Seq, or a Biopython SeqRecord",
     ))
+}
+
+fn new_sequence_type(sequence_type: Option<&str>) -> PyResult<&str> {
+    let sequence_type = sequence_type.unwrap_or("DNA");
+    if sequence_type.trim().is_empty() {
+        return Err(PyValueError::new_err("sequence_type must not be empty"));
+    }
+    Ok(sequence_type)
 }
 
 /// A sample is given by name or as a `Sample`. Returns the sample name and, for a `Sample`, its
@@ -213,9 +227,7 @@ impl PyRepository {
         exist_ok: bool,
         sequence_type: Option<&str>,
     ) -> PyResult<PySequenceGraph> {
-        if sequence_type.is_some_and(|kind| kind.trim().is_empty()) {
-            return Err(PyValueError::new_err("sequence_type must not be empty"));
-        }
+        let stored_type = new_sequence_type(sequence_type)?;
         if let Some(graph) =
             self.existing_graph(entry, collection, sample, exist_ok, sequence_type)?
         {
@@ -229,7 +241,7 @@ impl PyRepository {
                     from_ref(entry),
                     collection,
                     sample,
-                    sequence_type.unwrap_or("DNA"),
+                    stored_type,
                 )
                 .map_err(sequence_import_error)?;
                 let graph = self.get_block_group(collection, sample, &entry.0)?;
@@ -456,6 +468,66 @@ impl PyRepository {
                 }
                 _ => PyRuntimeError::new_err(format!("Failed to import '{}': {err}", filename)),
             },
+        )
+    }
+
+    /// Import a forward alignment and return its graph and one locus per row.
+    ///
+    /// Pass a Biopython ``Bio.Align.Alignment`` from ``Align.read()``, a
+    /// ``Bio.Align.MultipleSeqAlignment`` from ``AlignIO.read()``, or an iterable
+    /// of equal-width strings or ``SeqRecord`` objects. Use ``-`` for gaps.
+    /// Every row must contain at least one residue.
+    ///
+    /// The sequence type defaults to ``"DNA"``. Pass ``"AA"`` for proteins, ``"RNA"`` for RNA,
+    /// or any nonblank type label. Gen stores this label for the whole alignment.
+    ///
+    /// The returned loci preserve row order and duplicates. Only the first row
+    /// is stored as the reference path and supplies graph coordinates.
+    /// Row labels stay with the alignment.
+    #[pyo3(signature = (name, alignment, *, sequence_type=None, sample=None, collection=None))]
+    fn import_alignment(
+        &self,
+        name: &str,
+        #[gen_stub(override_type(type_repr = "collections.abc.Iterable[typing.Any]", imports = ("collections.abc", "typing")))]
+        alignment: &Bound<'_, PyAny>,
+        sequence_type: Option<&str>,
+        #[gen_stub(override_type(type_repr = "str | Sample | None", imports = ()))] sample: Option<
+            &Bound<'_, PyAny>,
+        >,
+        collection: Option<String>,
+    ) -> PyResult<(PySequenceGraph, Vec<PyGraphLocus>)> {
+        let sequence_type = new_sequence_type(sequence_type)?;
+        if name.is_empty() {
+            return Err(PyValueError::new_err("Graph name must not be empty"));
+        }
+        let (sample, sample_collection) = match sample {
+            Some(sample) => sample_reference(sample)?,
+            None => (Sample::DEFAULT_NAME.to_string(), None),
+        };
+        let collection = collection
+            .or(sample_collection)
+            .unwrap_or_else(|| self.get_default_collection());
+        let alignment = Alignment::read(alignment)?;
+        run_context_operation_write(
+            &self.context,
+            |context| {
+                let (graph, loci) = alignment.save(
+                    context.graph().conn(),
+                    &collection,
+                    &sample,
+                    name,
+                    sequence_type,
+                )?;
+                let summary = OperationSummary::new(
+                    OperationInfo {
+                        files: vec![],
+                        description: "import alignment".to_string(),
+                    },
+                    format!(" {name}: {} alignment rows", loci.len()),
+                );
+                Ok((self.to_py_block_group(graph).with_loci(loci), summary))
+            },
+            import_error,
         )
     }
 

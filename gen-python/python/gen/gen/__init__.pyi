@@ -1259,6 +1259,30 @@ class Repository:
         Sample
             The reference sample.
         """
+    def import_alignment(
+        self,
+        name: builtins.str,
+        alignment: collections.abc.Iterable[typing.Any],
+        *,
+        sequence_type: typing.Optional[builtins.str] = None,
+        sample: str | Sample | None = None,
+        collection: typing.Optional[builtins.str] = None,
+    ) -> tuple[SequenceGraph, builtins.list[Locus]]:
+        r"""
+        Import a forward alignment and return its graph and one locus per row.
+
+        Pass a Biopython ``Bio.Align.Alignment`` from ``Align.read()``, a
+        ``Bio.Align.MultipleSeqAlignment`` from ``AlignIO.read()``, or an iterable
+        of equal-width strings or ``SeqRecord`` objects. Use ``-`` for gaps.
+        Every row must contain at least one residue.
+
+        The sequence type defaults to ``"DNA"``. Pass ``"AA"`` for proteins, ``"RNA"`` for RNA,
+        or any nonblank type label. Gen stores this label for the whole alignment.
+
+        The returned loci preserve row order and duplicates. Only the first row
+        is stored as the reference path and supplies graph coordinates.
+        Row labels stay with the alignment.
+        """
     def import_sequence(
         self,
         sequence: typing.Any,
@@ -3116,7 +3140,8 @@ class SequenceGraph:
         Parameters
         ----------
         constraints : iterable, optional
-            Required DNA Chisel specifications from ``gen.codon_optimization``.
+            Required `DNA Chisel specifications <https://edinburgh-genome-foundry.github.io/DnaChisel/ref/builtin_specifications.html>`__
+            from ``gen.codon_optimization``.
             Locations use DNA coordinates on each complete path. Only whole-sequence
             ``AvoidPattern`` constraints with ``EnzymeSitePattern`` get an additional
             graph-wide check, including junctions on unselected paths.
@@ -3188,8 +3213,9 @@ class SequenceGraph:
         check leaves no derived graph.
 
         Accepts the same options as `SequenceGraph.reverse_translate`, including ``seed`` for
-        reproducible starting codons and optimization. Install DNA Chisel
-        with ``python -m pip install "gen[codon]"``.
+        reproducible starting codons and optimization. For constraints and objectives,
+        see the `DNA Chisel specifications <https://edinburgh-genome-foundry.github.io/DnaChisel/ref/builtin_specifications.html>`__.
+        Install DNA Chisel with ``python -m pip install "gen[codon]"``.
 
         Examples
         --------

@@ -22,7 +22,8 @@ Do not reimplement its operations with Biopython, `sed` or string slicing.
 Gen stores sequences as **graphs**, not strings. Edits are recorded operations on the graph,
 so edit through Gen and read the result back as strings. Do not export to FASTA, edit the text
 with `sed`/Biopython/string slicing and re-import: that loses history, annotations and
-alternatives. Biopython is fine for parsing records you then hand to `repo.import_sequence()`.
+alternatives. You can use Biopython to parse records for `repo.import_sequence()`
+or whole alignments for `repo.import_alignment()`.
 
 A **sequence graph can hold many sequences**. A library import, `add_variant()` call or
 VCF update can introduce many paths. `graph.all_sequences()` returns one `Sequence`
@@ -58,7 +59,8 @@ loci so alternatives and annotations survive. Use strings only to inspect the re
 
 | You are about to | Read first |
 |---|---|
-| load or save sequence files (FASTA, GenBank, GFA, VCF, GFF/BED, library CSV), or keep a non-sequence file | [references/files.md](references/files.md) |
+| import sequences or multiple sequence alignments from memory (strings, Biopython records or alignments) | [Choosing an import](references/files.md#choosing-an-import) |
+| import, update or export sequence files (FASTA, GenBank, GFA, VCF, GFF/BED, library CSV), or keep a non-sequence file | [references/files.md](references/files.md) |
 | search or inspect sequence, navigate nodes and routes | [positions.md](references/positions.md) |
 | edit, apply variants, translate DNA to protein, annotate or build a combinatorial library | [design.md](references/design.md) and [positions.md](references/positions.md) |
 | reverse translate a protein graph or library, optimize codons, project selected paths onto DNA or use DNA Chisel constraints and objectives | [codon-optimization.md](references/codon-optimization.md) for the `gen[codon]` install check and examples |

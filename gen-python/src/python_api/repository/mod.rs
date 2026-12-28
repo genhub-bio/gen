@@ -37,6 +37,7 @@ use super::{
     utils::{block_group_err_to_pyerr, listed, path_to_py_path, py_query, sqlite_err_to_pyerr},
 };
 
+mod alignment;
 pub mod exports;
 pub mod graph_ops;
 pub mod history;

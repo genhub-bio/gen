@@ -79,6 +79,15 @@ Common import methods are:
   With `exist_ok=True`, reuse requires matching sequence text and any explicitly supplied type.
 - `repo.import_reference_sequence(sequence, reference, name=None, circular=False,
   collection=None, *, exist_ok=False)` is the in-memory equivalent for reference samples.
+- `repo.import_alignment(name, alignment, *, sequence_type=None, sample=None, collection=None)`
+  accepts a forward `Bio.Align.Alignment` from `Align.read()`, a
+  `Bio.Align.MultipleSeqAlignment` from `AlignIO.read()`, or an iterable of equal-width
+  strings or `SeqRecord` objects. Use `-` for gaps.
+  The sequence type defaults to `"DNA"`. Use `sequence_type="AA"` for proteins or
+  `sequence_type="RNA"` for RNA. Gen stores any nonblank type label on all imported sequences.
+  It returns a `SequenceGraph` and a list of `Locus` objects in input order, including duplicates.
+  Only the first row is stored as a reference path. Keep the returned loci to distinguish
+  the original rows from other combinations in the graph.
 - `repo.import_gfa(filename, sample=None, collection=None)` imports a graph while preserving its
   nodes and edges. `repo.import_genbank(filename, sample=None, collection=None)` imports sequence
   and features.
@@ -544,6 +553,11 @@ the same sample and collection with the name `"<source> (DNA)"`. Use
 `codon_table` (default 1) determines which codons encode each residue.
 Use `CodonOptimize` in `objectives` to express preferences among synonymous
 codons. Pass required conditions in `constraints`. Use `seed` to reproduce a run.
+
+The [*Pichia pastoris* notebook](examples/pichia_codon_optimization.ipynb)
+traces three numbered paths from an 80-member GFP library through reverse
+translation. It uses three seeds, applies synthesis constraints and places
+all 240 DNA paths in one pIB4 graph.
 
 #### Reverse translate a protein library for yeast
 

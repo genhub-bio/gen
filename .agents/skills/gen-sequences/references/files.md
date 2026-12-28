@@ -1,4 +1,4 @@
-# Files: import, update from files, export
+# Importing sequences and alignments, updating from files, and exporting
 
 File APIs take filename strings (`add_file` and `Asset.save_as` also accept `Path` objects). Relative paths
 resolve against the current working directory, wherever the repository lives. Exports and `save_as` write relative to it too.
@@ -12,7 +12,8 @@ Write exports and asset copies after commit. Rollback cannot undo filesystem wri
 | You have | Call | Returns |
 |---|---|---|
 | a string, `Seq` or `SeqRecord` in memory | `repo.import_sequence()` | `SequenceGraph` |
-| a FASTA file (one or many records) | `repo.import_fasta()` | `Sample`, one graph per record |
+| a FASTA file of independent records | `repo.import_fasta()` | `Sample`, one graph per record |
+| a multiple sequence alignment | `repo.import_alignment()` | one `SequenceGraph` and a list of row loci |
 | a FASTA that other samples are derived against (VCF reference) | `repo.import_reference_fasta()` | `Sample` |
 | a GenBank file with features | `repo.import_genbank()` | `Sample` |
 | a GFA file with nodes and edges | `repo.import_gfa()` | `SequenceGraph` |
@@ -29,6 +30,7 @@ repo.import_genbank(filename, sample=None, collection=None)
 repo.import_gfa(filename, sample=None, collection=None)
 repo.import_sequence(sequence, name=None, sample=None, circular=False, collection=None, *, exist_ok=False, sequence_type=None)
 repo.import_reference_sequence(sequence, reference, name=None, circular=False, collection=None, *, exist_ok=False)
+repo.import_alignment(name, alignment, *, sequence_type=None, sample=None, collection=None)
 repo.import_library(library_name, parts_list, sample=None, collection=None, *, merge_ends=False, annotate_parts=True)
 repo.import_library_files(library_name, parts, library, sample=None, collection=None, *, merge_ends=False)
 ```
@@ -38,6 +40,7 @@ repo.import_library_files(library_name, parts, library, sample=None, collection=
 | FASTA, reference FASTA, GenBank | `Sample` |
 | GFA, library, library files | `SequenceGraph` |
 | sequence, reference sequence | `SequenceGraph` |
+| alignment | `tuple[SequenceGraph, list[Locus]]` |
 
 `fai` supplies a FASTA index, including for a local plain FASTA. `gzi` requires BGZF
 compression. Supply both for indexed access to remote BGZF files. FASTA imports have
@@ -90,6 +93,30 @@ with repo.transaction("Import records"):
 
 For a plain FASTA file prefer `repo.import_fasta()`, which imports all records in one
 call. After import, use the edit methods in [design.md](design.md).
+
+## Multiple sequence alignments
+
+`repo.import_alignment()` accepts Biopython’s `MultipleSeqAlignment` and
+`Alignment` directly. Gen uses the gap positions to build one graph.
+
+```python
+from Bio import AlignIO
+
+alignment = AlignIO.read("proteins.fasta", "fasta")
+graph, members = repo.import_alignment("proteins", alignment, sequence_type="AA")
+for record, member in zip(alignment, members):
+    print(record.id, member.sequence)
+```
+
+For an `Alignment` from `Align.read()`, use `zip(alignment.sequences, members)`
+in the loop to get the record ids.
+
+You can also pass equal-width strings or `SeqRecord` objects. Use forward rows
+with `-` for gaps and at least one residue per row.
+
+The first row supplies the reference coordinates. Keep `members` for the exact
+input routes in row order, including duplicates. Row labels stay with the
+alignment. `graph.all_sequences()` can include combinations absent from the input.
 
 ## Annotation files
 

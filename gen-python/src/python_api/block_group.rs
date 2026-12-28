@@ -1657,7 +1657,8 @@ impl PySequenceGraph {
     /// Parameters
     /// ----------
     /// constraints : iterable, optional
-    ///     Required DNA Chisel specifications from ``gen.codon_optimization``.
+    ///     Required `DNA Chisel specifications <https://edinburgh-genome-foundry.github.io/DnaChisel/ref/builtin_specifications.html>`__
+    ///     from ``gen.codon_optimization``.
     ///     Locations use DNA coordinates on each complete path. Only whole-sequence
     ///     ``AvoidPattern`` constraints with ``EnzymeSitePattern`` get an additional
     ///     graph-wide check, including junctions on unselected paths.
@@ -1744,8 +1745,9 @@ impl PySequenceGraph {
     /// check leaves no derived graph.
     ///
     /// Accepts the same options as `SequenceGraph.reverse_translate`, including ``seed`` for
-    /// reproducible starting codons and optimization. Install DNA Chisel
-    /// with ``python -m pip install "gen[codon]"``.
+    /// reproducible starting codons and optimization. For constraints and objectives,
+    /// see the `DNA Chisel specifications <https://edinburgh-genome-foundry.github.io/DnaChisel/ref/builtin_specifications.html>`__.
+    /// Install DNA Chisel with ``python -m pip install "gen[codon]"``.
     ///
     /// Examples
     /// --------
@@ -1786,16 +1788,21 @@ impl PySequenceGraph {
             },
             &path_inputs(paths)?,
         )?;
-        let dna = self.to_py_block_group(graph);
-        let owner = Rc::new(dna.clone());
-        let paths = projected
+        Ok(self.to_py_block_group(graph).with_loci(projected))
+    }
+}
+
+impl PySequenceGraph {
+    pub(super) fn with_loci(self, loci: Vec<GraphLocus>) -> (Self, Vec<PyGraphLocus>) {
+        let owner = Rc::new(self.clone());
+        let paths = loci
             .into_iter()
             .map(|locus| {
-                PyGraphLocus::with_context(locus, dna.context.clone())
+                PyGraphLocus::with_context(locus, self.context.clone())
                     .attached_to(Some(Rc::clone(&owner)))
             })
             .collect();
-        Ok((dna, paths))
+        (self, paths)
     }
 }
 
