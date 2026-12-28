@@ -106,8 +106,8 @@ with graph.transaction("Tag both branches"):
         graph.insert("ACGT", after=left)
 ```
 
-Gen resolves shared junctions automatically when needed, including at the ends
-of the original sequence of a stacked replacement.
+Inserting beside the original sequence of a stacked replacement leaves the
+alternative unchanged.
 
 For an inclusive interval, pass `(start, end)` as one target to replace or delete.
 Each endpoint can be a `Position` or `SuperPosition`. Give the endpoints in reading
@@ -121,7 +121,7 @@ keep both endpoints on that arm. To edit all alternatives, see the column walk i
 [positions.md](positions.md). Select at most one start and one end on each route.
 Check the flanks before editing several branches together. Replacement uses one shared
 node and deletion joins each entry to every exit. Both can add previously missing
-combinations even after junction resolution. Use separate edits on isolated arms
+combinations. Use separate edits on isolated arms
 when their pairings must be preserved.
 
 Edits read sequence on the target strand, so replacement on a reverse locus uses the

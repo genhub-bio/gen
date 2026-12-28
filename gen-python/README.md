@@ -316,13 +316,7 @@ for left in (a.end, c.end):
     sg.insert("ACGT", after=left)
 ```
 
-Each edit connects the blocks that are neighbors when it is made. Imported variants
-can share a zero-width junction, which Gen resolves as an edit reaches it. Resolution
-preserves the existing routes. Sharing an inserted node can then add new pairings.
-To check a position without writing, read `position.is_adjacent_to_junction`.
-Use `position.resolve_junctions()` for both sides or
-`sg.resolve_junctions(after=position)` for just the outgoing side. These calls
-return a count and record no operation if there is nothing to resolve.
+Each edit uses the current neighbors.
 
 Each call records one operation when SQLite is in autocommit mode. Inside an
 open SQL transaction or `repo.transaction()`, edits stay in the working
@@ -359,14 +353,14 @@ the annotation name in feature reading order.
 
 At a join or fork, `delete` and `replace` connect each selected incoming route
 to every selected outgoing route. When some of those combinations were missing,
-both edits can create new routes even after resolving local junctions.
+both edits can create new routes.
 The [junction selection notebook](examples/junction_selection.ipynb) plots
 an example of each. For graph fragments, `splice` uses one shared fragment.
 With only `after=`, all selected positions must have the same set of immediate
 successors in the graph. With only `before=`, they must have the same set of
 immediate predecessors. The DNA sequences can differ.
 With both sides supplied, every left position must reach every right position.
-See [Editing a sequence graph at forks and junctions](examples/editing_targets_and_junctions.ipynb)
+See [Editing a sequence graph at forks and joins](examples/editing_targets_and_junctions.ipynb)
 for examples with follow-up insertions and variants.
 
 Use the returned allele’s `locus` to target the next edit. Here the deletion removes just

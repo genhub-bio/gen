@@ -111,7 +111,7 @@ when a destination keeps its identity and `stitch()` when peers form a new graph
   or an **inclusive** `(start, end)` tuple of positions or superpositions.
   Use `graph.replace(p, "A")` for one base. For a locus, pass `(locus.start, locus.end)`.
 - `insert()` and `add_insertion()` take `before=`, `after=`, or both. Each named position
-  needs an adjacent match. Gen resolves shared junctions as needed.
+  needs an adjacent match.
 - These six edits return an `Allele`. Read `.locus` for introduced bases or `.span` for
   the requested deletion or bypass. To annotate introduced bases, pass `allele.locus` to
   `graph.add_annotation()`. Deletions cannot be annotated.

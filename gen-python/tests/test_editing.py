@@ -527,20 +527,20 @@ class JunctionResolutionTests(EditingTestCase):
         left, right = self.adjacent_replacements()
         original = self.routes()
         self.assertEqual(len(original), 4)
-        self.assertTrue(left.is_adjacent_to_junction)
-        self.assertTrue(right.is_adjacent_to_junction)
-        self.assertFalse(self.bases[2].is_adjacent_to_junction)
-        self.assertFalse(self.bases[5].is_adjacent_to_junction)
+        self.assertTrue(left._is_adjacent_to_junction)
+        self.assertTrue(right._is_adjacent_to_junction)
+        self.assertFalse(self.bases[2]._is_adjacent_to_junction)
+        self.assertFalse(self.bases[5]._is_adjacent_to_junction)
         count = self.operation_count()
         self.assertEqual(
-            self.graph.resolve_junctions(
+            self.graph._resolve_junctions(
                 after=left | self.bases[3], before=right, message="resolve join"
             ),
             1,
         )
-        self.assertFalse(right.is_adjacent_to_junction)
+        self.assertFalse(right._is_adjacent_to_junction)
         self.assertEqual(self.routes(), original)
-        self.assertEqual(left.resolve_junctions(), 0)
+        self.assertEqual(left._resolve_junctions(), 0)
         self.assertEqual(self.operation_count(), count + 1)
         self.assertEqual(self.repository.get_operations()[0].message, "resolve join")
 
@@ -554,7 +554,7 @@ class JunctionResolutionTests(EditingTestCase):
         count = self.operation_count()
         with self.assertRaisesRegex(ValueError, "adjacent"):
             self.graph.insert("N", after=left, before=right | self.bases[7])
-        self.assertTrue(left.is_adjacent_to_junction)
+        self.assertTrue(left._is_adjacent_to_junction)
         self.assertEqual(self.routes(), original)
         self.assertEqual(self.operation_count(), count)
         tag = self.graph.insert("N", after=left, before=right).locus
@@ -588,7 +588,7 @@ class JunctionResolutionTests(EditingTestCase):
         self.adjacent_replacements()
         original = self.routes()
         left, right = self.bases[3], self.bases[4]
-        self.assertEqual(left.resolve_junctions(), 1)
+        self.assertEqual(left._resolve_junctions(), 1)
         self.graph.insert("N", after=left, before=right)
         self.assertEqual(self.routes(), original - {"AACCGGTT"} | {"AACCNGGTT"})
         self.assertEqual(self.export_sequence(self.graph), "AACCNGGTT")
@@ -598,18 +598,18 @@ class JunctionResolutionTests(EditingTestCase):
         original = self.routes()
         other = self.graph.sample.copy("copy")[0]
         reverse = self.bases.reverse_complement()[3]
-        self.assertEqual(self.graph.resolve_junctions(before=reverse), 0)
-        self.assertEqual(self.graph.resolve_junctions(after=reverse), 1)
-        self.assertFalse(self.bases[3].is_adjacent_to_junction)
-        self.assertTrue(self.bases[1].is_adjacent_to_junction)
-        self.assertTrue(self.bases[3].on(other).is_adjacent_to_junction)
+        self.assertEqual(self.graph._resolve_junctions(before=reverse), 0)
+        self.assertEqual(self.graph._resolve_junctions(after=reverse), 1)
+        self.assertFalse(self.bases[3]._is_adjacent_to_junction)
+        self.assertTrue(self.bases[1]._is_adjacent_to_junction)
+        self.assertTrue(self.bases[3].on(other)._is_adjacent_to_junction)
         self.assertEqual(self.routes(), original)
 
     def test_insert_beside_a_stacked_arm_leaves_the_alternative_alone(self):
         self.graph.add_variant((self.bases[2], self.bases[3]), "TT")
         left, right = self.bases[2], self.bases[3]
-        self.assertFalse(left.is_adjacent_to_junction)
-        self.assertEqual(self.graph.resolve_junctions(before=left, after=right), 0)
+        self.assertFalse(left._is_adjacent_to_junction)
+        self.assertEqual(self.graph._resolve_junctions(before=left, after=right), 0)
         self.graph.insert("N", before=left)
         self.graph.insert("N", after=right)
         self.assertEqual(self.routes(), {"AANCCNGGTT", "AATTGGTT"})
@@ -617,7 +617,7 @@ class JunctionResolutionTests(EditingTestCase):
     def test_insertion_cycle_does_not_materialize_a_self_loop(self):
         inserted = self.graph.add_insertion("NN", after=self.bases[3]).locus
         original = self.routes()
-        self.assertEqual(inserted.start.resolve_junctions(), 1)
+        self.assertEqual(inserted.start._resolve_junctions(), 1)
         self.assertEqual(self.routes(), original)
         self.assertEqual(inserted.end + 1, self.bases[4])
 
@@ -625,7 +625,7 @@ class JunctionResolutionTests(EditingTestCase):
         self.import_calls((2, "ACC", "A"), (4, "CGG", "C"))
         original = self.routes()
         self.assertEqual(original, {"AACCGGTT", "AACCTT", "AAGGTT", "AATT"})
-        self.assertEqual(self.bases[3].resolve_junctions(), 3)
+        self.assertEqual(self.bases[3]._resolve_junctions(), 3)
         self.assertEqual(self.routes(), original)
         self.graph.insert("N", after=self.bases[1], before=self.bases[6])
         self.assertEqual(self.routes(), original - {"AATT"} | {"AANTT"})
@@ -636,13 +636,13 @@ class JunctionResolutionTests(EditingTestCase):
         count = self.operation_count()
         with self.assertRaisesRegex(ValueError, "cancel"):
             with self.repository.transaction("trial"):
-                self.assertEqual(left.resolve_junctions(), 1)
-                self.assertFalse(left.is_adjacent_to_junction)
+                self.assertEqual(left._resolve_junctions(), 1)
+                self.assertFalse(left._is_adjacent_to_junction)
                 raise ValueError("cancel")
         self.assertEqual(self.operation_count(), count)
-        self.assertTrue(left.is_adjacent_to_junction)
+        self.assertTrue(left._is_adjacent_to_junction)
         with self.repository.transaction("tag"):
-            self.assertEqual(left.resolve_junctions(), 1)
+            self.assertEqual(left._resolve_junctions(), 1)
             self.graph.insert("N", after=left, before=right)
         self.assertEqual(self.routes(), original - {"AATTAATT"} | {"AATTNAATT"})
         self.assertEqual(self.export_sequence(self.graph), "AACCGGTT")
@@ -653,11 +653,11 @@ class JunctionResolutionTests(EditingTestCase):
         other = self.repository.import_sequence("TATA", name="other", sample="other")
         count = self.operation_count()
         with self.assertRaises(TypeError):
-            self.graph.resolve_junctions()
+            self.graph._resolve_junctions()
         with self.assertRaises(ValueError):
-            self.graph.resolve_junctions(after=left, before=other.locus(0, 1).start)
+            self.graph._resolve_junctions(after=left, before=other.locus(0, 1).start)
         self.assertEqual(self.operation_count(), count)
-        self.assertTrue(left.is_adjacent_to_junction)
+        self.assertTrue(left._is_adjacent_to_junction)
 
 
 class InsertionSelectionTests(EditingTestCase):
@@ -1393,8 +1393,8 @@ class SerialEditsTests(EditingTestCase):
         self.assertEqual(
             self.routes(), ["AACCAATT", "AACCGGTT", "AATTAATT", "AATTGGTT"]
         )
-        self.assertFalse(left.is_adjacent_to_junction)
-        self.assertEqual(self.graph.resolve_junctions(after=left, before=right), 0)
+        self.assertFalse(left._is_adjacent_to_junction)
+        self.assertEqual(self.graph._resolve_junctions(after=left, before=right), 0)
         self.graph.insert("N", after=left, before=right)
         self.assertEqual(
             self.routes(), ["AACCAATT", "AACCGGTT", "AATTGGTT", "AATTNAATT"]
@@ -1434,7 +1434,7 @@ class SerialEditsTests(EditingTestCase):
         fragment.replace((fragment[1], fragment[2]), "CCC")
         self.graph.add_subgraph(fragment, after=self.bases[3])
         [spliced] = self.graph.search("GCCCC", sequence_kind="exact")
-        self.graph.resolve_junctions(after=self.bases[3])
+        self.graph._resolve_junctions(after=self.bases[3])
         self.assertEqual(spliced.end + 1, self.bases[4])
         self.assertEqual(self.routes(), ["AACCGCCCCGGTT", "AACCGGTT"])
 

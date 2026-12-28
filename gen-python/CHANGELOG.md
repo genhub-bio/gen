@@ -83,7 +83,7 @@ Changes since the latest release, `v0.3.1`.
 - `insert`, `replace`, `add_insertion` and `add_variant` return an `Allele` with the introduced bases in `.locus`. Pass `allele.locus` to `add_annotation`. For `delete` and `add_bypass`, `allele.span` holds the requested endpoints.
 - `replace(span, sequence)`, `delete(span)`, `add_variant(span, sequence)` and `add_bypass(span)` accept a single `Position` or an inclusive `(start, end)` tuple. Each endpoint can be a `Position` or `SuperPosition`. The span includes later edits between saved endpoints. Every affected route must enter and leave through the selected boundaries.
 - `insert(sequence, *, before=None, after=None)` requires at least one side. Every named position needs an adjacent match. A shared insertion, replacement or deletion can connect previously separate routes. Use separate calls to preserve pairings or insert at successive sites.
-- Edits use the current neighbors and resolve imported junctions as needed. Check `pos.is_adjacent_to_junction` or resolve connections explicitly with `pos.resolve_junctions()` or `graph.resolve_junctions(after=..., before=...)`. Both methods return the number resolved and record an operation only when the count is positive.
+- Edits use the current neighbors.
 - Use `add_variant`, `add_insertion`, `add_bypass` and `add_subgraph` to add alternatives without changing the current path. They take the same arguments as `replace`, `insert`, `delete` and `splice`, respectively. The public `stack` parameter has been removed.
 - `span_between(after, before)` converts exclusive flanks into an inclusive span.
 - Outside a transaction each edit records one operation. Use `graph.transaction(message)` for a custom commit message.
@@ -153,5 +153,5 @@ Changes since the latest release, `v0.3.1`.
 - `make stubs` and `make stubs-check` are new Makefile targets.
 - pyo3 is upgraded to 0.27.
 - `API.md` documents the surface, and the README is rewritten.
-- The [editing primitives](examples/editing_primitives.ipynb), [forks and junctions](examples/editing_targets_and_junctions.ipynb) and [junction selection](examples/junction_selection.ipynb) notebooks show inclusive tuple targets, shared insertions and independent edits.
+- The [editing primitives](examples/editing_primitives.ipynb), [forks and joins](examples/editing_targets_and_junctions.ipynb) and [junction selection](examples/junction_selection.ipynb) notebooks show inclusive tuple targets, shared insertions and independent edits.
 - The agent skill is replaced by a `gen-sequences` router with per-task references.

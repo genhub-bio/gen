@@ -117,27 +117,17 @@ print(starts, ends)
 ```
 
 Check the returned positions before editing. A walk can pick up unrelated branches
-at a shared junction. With merged ends or multi-node parts, inspect the annotations
+at a fork or join. With merged ends or multi-node parts, inspect the annotations
 and combine the intended boundaries explicitly with `|`. Node indexing reads forward.
 Once verified, pass the whole column as an inclusive target, for example
 `library.replace((starts, ends), "AC")`. This replaces all selected alternatives
 with a single shared locus.
 
-### Checking junctions
+### Selecting a single connection
 
-Imported variants that touch can share a zero-width junction. Python edits connect
-neighbors directly and resolve the junctions they reach, so checking is optional.
-
-`position.is_adjacent_to_junction` checks both sides of the base in its attached graph.
-`position.resolve_junctions()` stores the direct connections through adjacent junctions.
-For one side or multiple positions, use `graph.resolve_junctions(after=left, before=right)`.
-Both sides accept a `Position` or `SuperPosition`. Supply at least one.
-Both methods accept an optional keyword-only `message`. They return the number of
-junctions resolved and record no operation for zero.
-Resolution preserves existing routes and makes individual connections editable.
-Use `graph.insert("AC", after=left, before=right)` to tag one adjacent pair. The
-call resolves junctions as needed. Selecting several sources and destinations
-in one call can still create new pairings through the shared insertion.
+Use `graph.insert("AC", after=left, before=right)` to tag one adjacent pair.
+Selecting several sources and destinations in one call can create new pairings
+through the shared insertion.
 
 ### Finding shared boundaries
 

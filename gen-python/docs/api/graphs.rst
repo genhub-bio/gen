@@ -44,7 +44,7 @@ Consider a fork where each letter is one base::
 
 Choose at most one start and one end per route. Replacement shares a single node
 and deletion joins the flanks directly. Both can add previously missing combinations
-of flanks even after junction resolution. Edit isolated arms separately if needed.
+of flanks. Edit isolated arms separately if needed.
 
 Selecting connections for insertions
 -------------------------------------
@@ -96,14 +96,6 @@ original part across any shared ends. Reverse-strand loci return uppercase DNA.
     assert donor[:].sequence == "GCTT"
     first = donor.get_annotation("first").locus
     assert (first.strand, first.sequence) == ("-", "AA")
-
-Gen resolves shared junctions automatically as needed for insertion. Resolution
-makes existing connections individually editable while preserving the routes.
-Use :attr:`Position.is_adjacent_to_junction` to check both sides without writing.
-:meth:`Position.resolve_junctions` resolves both sides of one position.
-:meth:`SequenceGraph.resolve_junctions` accepts ``after=``, ``before=`` or both
-and can also prepare a cut beside an alternative. Both methods return a
-count and record no operation when it is zero.
 
 :meth:`SequenceGraph.splice` uses a single shared graph fragment. With only
 ``after=``, all selected positions must have the same set of immediate successors
