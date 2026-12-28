@@ -172,6 +172,43 @@ stay in memory. Gen saves the DNA graph with all live variants and one
 reference path. Enumerating `dna.all_sequences()` can include additional
 combinations and collapses identical strings, losing the label mapping.
 
+## Choose a host by taxid
+
+`CodonOptimize(species=...)` accepts a numeric NCBI taxonomy ID as well
+as a bundled table name. For example, `CodonOptimize(species=4922)` uses
+the [Kazusa *Pichia pastoris* table](https://www.kazusa.or.jp/codon/cgi-bin/showcodon.cgi?species=4922).
+Numeric IDs trigger a Kazusa lookup through `python_codon_tables` and
+require network access on the first lookup. Verify that Kazusa has a
+table for the intended host. For offline use or a strain-specific table,
+pass `CodonOptimize(codon_usage_table=usage)` as in the example above.
+Keep `codon_table` for the genetic code used to translate DNA.
+
+## Reuse synthesis constraints
+
+Pass `constraints=synthesis_constraints()` to either reverse translation
+method. Adjust these example limits to the synthesis provider's requirements.
+The GC window must fit the shortest complete DNA route. For the 27-base
+yeast example above, use `synthesis_constraints(window=20)`.
+
+```python
+from gen.codon_optimization import AvoidPattern, EnforceGCContent, UniquifyAllKmers
+
+def synthesis_constraints(window=50):
+    return [
+        EnforceGCContent(mini=0.30, maxi=0.65),
+        EnforceGCContent(mini=0.25, maxi=0.75, window=window),
+        AvoidPattern("6xA"),
+        AvoidPattern("6xC"),
+        UniquifyAllKmers(k=20),
+    ]
+```
+
+The two patterns cap runs of any base at five because both strands are
+checked. `UniquifyAllKmers` checks for repeated 20-mers within each route,
+including reverse complements. Shared sequence across variants is fine.
+Pass every intended combination to `reverse_translate_with_paths()` to
+check all of them. Add enzyme sites only when the assembly requires it.
+
 ## Reproduce a run or vary the starting codons
 
 DNA Chisel randomizes the starting codons for each backing node and can
@@ -205,7 +242,7 @@ Check the installed specification's help for supported parameters and roles.
 |---|---|
 | Express codon preferences | `CodonOptimize`, `MaximizeCAI`, `MatchTargetCodonUsage`, `HarmonizeRCA` |
 | Restrict choices or length | `EnforceChoice`, `AvoidRareCodons`, `SequenceLengthBounds` |
-| Check motifs and composition | `AvoidPattern`, `EnforceGCContent`, `EnforceTerminalGCContent` |
+| Check motifs, repeats and composition | `AvoidPattern`, `UniquifyAllKmers`, `EnforceGCContent`, `EnforceTerminalGCContent` |
 
 Gen optimizes the current path first. If there is no live current path,
 Gen prefers chromosome-zero edges, then fewer edges. It processes supplied

@@ -15,7 +15,8 @@ print(plasmid.all_sequences())
 ```
 
 Install Gen with `pip install gen`. Use `pip install "gen[jupyter]"` for interactive
-notebook widgets, `pip install "gen[codon]"` for reverse translation with DNA Chisel,
+notebook widgets, `pip install "gen[codon]"` for reverse translation with
+[DNA Chisel](https://edinburgh-genome-foundry.github.io/DnaChisel/),
 or `pip install "gen[all]"` for both.
 
 For protein libraries, use {meth}`gen.SequenceGraph.compose_many` to select

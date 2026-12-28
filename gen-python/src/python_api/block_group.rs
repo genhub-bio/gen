@@ -1634,7 +1634,8 @@ impl PySequenceGraph {
     /// Parameters
     /// ----------
     /// constraints : iterable, optional
-    ///     Required DNA Chisel specifications from ``gen.codon_optimization``.
+    ///     Required `DNA Chisel specifications <https://edinburgh-genome-foundry.github.io/DnaChisel/ref/builtin_specifications.html>`__
+    ///     from ``gen.codon_optimization``.
     ///     Locations use DNA coordinates on each complete path. Only whole-sequence
     ///     ``AvoidPattern`` constraints with ``EnzymeSitePattern`` get an additional
     ///     graph-wide check, including junctions on unselected paths.
@@ -1721,8 +1722,9 @@ impl PySequenceGraph {
     /// check leaves no derived graph.
     ///
     /// Accepts the same options as `SequenceGraph.reverse_translate`, including ``seed`` for
-    /// reproducible starting codons and optimization. Install DNA Chisel
-    /// with ``python -m pip install "gen[codon]"``.
+    /// reproducible starting codons and optimization. For constraints and objectives,
+    /// see the `DNA Chisel specifications <https://edinburgh-genome-foundry.github.io/DnaChisel/ref/builtin_specifications.html>`__.
+    /// Install DNA Chisel with ``python -m pip install "gen[codon]"``.
     ///
     /// Examples
     /// --------

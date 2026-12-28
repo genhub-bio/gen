@@ -540,6 +540,11 @@ the same sample and collection with the name `"<source> (DNA)"`. Use
 Use `CodonOptimize` in `objectives` to express preferences among synonymous
 codons. Pass required conditions in `constraints`. Use `seed` to reproduce a run.
 
+The [*Pichia pastoris* notebook](examples/pichia_codon_optimization.ipynb)
+traces three numbered paths from an 80-member GFP library through reverse
+translation. It uses three seeds, applies synthesis constraints and places
+all 240 DNA paths in one pIB4 graph.
+
 #### Reverse translate a protein library for yeast
 
 This toy library has three choices at residue 6 and two at residue 9,
