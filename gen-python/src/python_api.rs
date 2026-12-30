@@ -3,8 +3,11 @@ use std::path::PathBuf;
 use pyo3::{Bound, prelude::*, types::PyModule};
 use pyo3_stub_gen::derive::gen_stub_pyfunction;
 
+pub mod allele;
 pub mod annotation;
+pub(crate) mod annotation_transfer;
 pub mod block_group;
+mod compose;
 pub mod editing;
 pub mod graph_node;
 pub(crate) mod graph_read;
@@ -14,6 +17,7 @@ pub mod jupyter_widget;
 pub mod locus;
 pub mod position;
 pub mod repository;
+mod reverse_translation;
 pub mod sample;
 pub mod sequence;
 pub(crate) mod subgraph;
@@ -21,6 +25,7 @@ pub mod translation;
 pub mod utils;
 
 use crate::python_api::{
+    allele::PyAllele,
     annotation::PyAnnotation,
     block_group::PySequenceGraph,
     graph_node::PyGraphNode,
@@ -63,6 +68,7 @@ pub fn r#gen(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyAsset>()?;
     m.add_class::<PyRemote>()?;
     m.add_class::<PySequenceGraph>()?;
+    m.add_class::<PyAllele>()?;
     m.add_class::<PyAnnotation>()?;
     m.add_class::<PyHashId>()?;
     m.add_class::<PyGraphNode>()?;

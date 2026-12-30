@@ -1,4 +1,7 @@
+use std::collections::HashSet;
+
 use anyhow::Result;
+use gen_core::Strand;
 use gen_models::{
     block_group::{BlockGroup, NewBlockGroup},
     collection::Collection,
@@ -75,6 +78,8 @@ pub struct LibraryImportOptions<'a> {
     pub merge_ends: bool,
     /// Record one annotation spanning the full route of each original part.
     pub annotate_parts: bool,
+    /// Requested readings by column and assembled part. Unlisted parts read forward.
+    pub annotation_strands: HashSet<(usize, &'a SequencePart, Strand)>,
 }
 
 impl Default for LibraryImportOptions<'_> {
@@ -84,6 +89,7 @@ impl Default for LibraryImportOptions<'_> {
             library_file_path: None,
             merge_ends: false,
             annotate_parts: true,
+            annotation_strands: HashSet::new(),
         }
     }
 }
@@ -102,6 +108,7 @@ pub fn import_library_with_options(
         library_file_path,
         merge_ends,
         annotate_parts,
+        annotation_strands,
     } = options;
     let conn = context.graph().conn();
     match Collection::create(conn, collection_name) {
@@ -138,7 +145,7 @@ pub fn import_library_with_options(
         },
     )?;
 
-    let (_chunk, part_nodes) = build_library(
+    let (_chunk, mut part_nodes) = build_library(
         conn,
         new_block_group.id,
         library_name,
@@ -148,6 +155,28 @@ pub fn import_library_with_options(
     )?;
 
     if annotate_parts {
+        // A palindrome can have two readings on one route. Keep its original
+        // forward accession and allocate the reverse one after the graph options.
+        let mut extra = Vec::new();
+        let option_count = part_nodes.len();
+        for node in &mut part_nodes {
+            let key = |strand| (node.slot, &node.part, strand);
+            if !annotation_strands.contains(&key(Strand::Reverse)) {
+                continue;
+            }
+            let reverse = if annotation_strands.contains(&key(Strand::Forward)) {
+                let mut copy = node.clone();
+                copy.option = option_count + extra.len();
+                extra.push_mut(copy)
+            } else {
+                node
+            };
+            reverse.spans.reverse();
+            for span in &mut reverse.spans {
+                span.strand = span.strand.complement();
+            }
+        }
+        part_nodes.extend(extra);
         create_part_annotations(
             conn,
             new_block_group.id,

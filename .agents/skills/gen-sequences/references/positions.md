@@ -7,19 +7,21 @@ can share bases with other routes.
 ## Loci and positions
 
 ```python
+# The graph is named vector and has at least eight bases.
+# other_graph is a copy that shares the original nodes.
 locus = graph.region("vector:4-8")
 graph.locus(4, 8)             # same span from path coordinates, no region string
 len(locus)
 locus.sequence
 locus.strand
-locus.start()
-locus.end()
+locus.start
+locus.end
 locus[0]
 locus[-1]
 locus[1:3]
 locus.slice(1, 3)
 locus.reverse_complement()
-position = locus.start()
+position = locus.start
 position.node
 position.offset
 position.strand
@@ -27,8 +29,8 @@ position.graph
 position + 1
 position - 1
 position.on(other_graph)
-combined = position | locus.end()
-gen.SuperPosition(position, locus.end())
+combined = position | locus.end
+gen.SuperPosition(position, locus.end)
 combined.positions
 combined.graph
 combined.on(other_graph)
@@ -39,42 +41,99 @@ Region coordinates are 0-based and half-open along a named graph/path or annotat
 `graph.region()` rejects regions resolved to another graph, ambiguous routes, empty
 intervals, and out-of-range spans. Graph-name regions use the current path when available.
 Locus offsets count bases in reading order, including across nodes and on the reverse
-strand. `start()`/`end()` are the first/last **included base**, not interval boundary
-coordinates. In contrast, `graph.start()` and `graph.end()` are zero-width positions outside
-all routes. Test `position.is_start` or `position.is_end`. Moving one step inward can give
-several first or last bases. Moving beyond the graph raises `IndexError`.
-Use `graph.locus()` directly even on unnamed graphs. Integer bounds are half-open
+strand. `start` and `end` are the first/last **included base**, not interval boundary
+coordinates. `graph.start` and `graph.end` cover the first/last base of every route: a
+`Position`, or a `SuperPosition` when routes differ. `graph[0] in graph.start` works on both.
+In contrast, `graph.source` and `graph.sink` are zero-width positions outside all routes.
+A route with no bases contributes the sink to `graph.start` and the source to `graph.end`.
+Test `position.is_source` or `position.is_sink`. Moving beyond the graph raises `IndexError`.
+Use `graph.locus(start, end)` directly on unnamed graphs with a current path. Integer bounds are half-open
 (`graph.locus(4, 8)` reads offsets 4 through 7). Two positions include both bases
-(`graph.locus(locus.start(), locus.end())`) and must follow the current path's strand
+(`graph.locus(locus.start, locus.end)`) and must follow the current path's strand
 and order. Do not mix bound types. Both forms require one nonempty, unambiguous span.
 Use `subgraph()` to retain alternatives across a fork.
 
-Integer indexing returns a `Position`; unit-step slicing returns a `Locus`. Python slicing
-supports omitted/negative/clipped bounds; explicit `slice(start, end)` requires an in-range
+Indexing a graph follows its current path. On a graph or locus, integer indexing
+returns a `Position` and unit-step slicing returns a `Locus`. Python slicing
+supports omitted/negative/clipped bounds; explicit `locus.slice(start, end)` requires an in-range
 nonempty span. Empty slices raise `IndexError` and steps other than one fail. Reverse
 complement changes strand and reading order; use `reverse_complement()`, not `[::-1]`.
 
 A `Node` exposes its bases as `node.sequence` and its length as `len(node)` or `node.length`.
 Indexing and slicing follow the same rules as for loci, on the forward strand. `node[-1]`
-is the last graph-attached position and `node[2:6]` spans node-local offsets 2 through 5
+is the last graph-attached position, also available as `node.end` (`node.start` is `node[0]`), and `node[2:6]` spans node-local offsets 2 through 5
 when present.
-`Position.offset` is relative to its node, not a path coordinate. Use typed endpoints rather
+`Position.offset` counts from the start of the current node on the forward strand, even for a reverse hit. Use typed endpoints rather
 than reconstructing targets from offsets.
 
-Positions from search, regions, edits, and annotation loci carry graph context. Arithmetic
-walks the current graph in reading order; a fork can turn a `Position` into `SuperPosition`.
-Adding or subtracting steps from a `SuperPosition` advances every endpoint. Forks add
-endpoints and routes reaching the same position on the same step merge. The result stays
-a `SuperPosition` even with one endpoint. Inspect `.positions` before assuming a single site.
+Positions from search, regions, edits, and annotation loci carry graph context.
+Walking from a `Position` returns a `Position` if all routes reach the same base
+on the final step, or a `SuperPosition` if they reach several distinct bases.
+Walking from a `SuperPosition` advances every member and merges duplicates at
+each step. The result stays a `SuperPosition` even with one endpoint.
+
+Use `gen.SuperPosition(*positions)` with individual positions, for example
+`gen.SuperPosition(a, b)`. Use `|` to combine
+positions or existing superpositions. The expression `a | b` names one boundary,
+while `(a, b)` names an inclusive interval for replacement or deletion.
+For `ends = a | b`, calling `graph.insert("AC", after=ends)` shares one inserted
+node across the selected routes. Iterate over `ends.positions` for independent
+insertions when the pairings must stay separate.
+
 Objects read from one graph share its handle. `.on(graph)`
 attaches the same address to another graph (for example a sample copy); it does not
 translate path coordinates. Unions reject attached positions from different graphs.
+
+### Navigating the current graph
+
+Use `node = position.node` and `graph.predecessors(node)` or `graph.successors(node)`
+to inspect one step across all current routes. `graph.neighbors(node)` also goes
+downstream. `graph.in_degree(node)` and `graph.out_degree(node)` count distinct
+neighbors. Junctions are transparent and the graph start and end nodes remain
+visible. Read `position.node` again after an edit that splits the block.
+
+`graph.has_path(source, target)` checks directed reachability between nodes.
+Each of these six calls loads the full current graph, as does stepping a
+position. For repeated analysis of the underlying connections,
+take one snapshot with `graph.to_dict()`, `graph.to_networkx()` or `graph.to_rustworkx()`.
+Each `edge_id` is a hashable `gen.HashId` that compares by value across snapshots.
+These include junctions and unpruned edges, so a path in a snapshot can be absent
+from the current routes. Refresh after edits. Changing the container leaves Gen
+unchanged, but its nodes still use the repository for sequence and positions.
+For many edits within a simple span, consider [working on a subgraph](assembly.md#extracting-one-interval).
+
+### Selecting a library column from one variant
+
+When each variant occupies a single node and the column shares its neighbors, step
+out of one variant and back across the fork to collect all the first bases. Mirror
+the walk at the join for the last bases, even when the variant lengths differ.
+
+```python
+# Use the cassette library from design.md.
+locus = library.get_annotation("option-a").locus
+starts = (locus[0].node[0] - 1) + 1
+ends = (locus[-1].node[-1] + 1) - 1
+print(starts, ends)
+```
+
+Check the returned positions before editing. A walk can pick up unrelated branches
+at a fork or join. With merged ends or multi-node parts, inspect the annotations
+and combine the intended boundaries explicitly with `|`. Node indexing reads forward.
+Once verified, pass the whole column as an inclusive target, for example
+`library.replace((starts, ends), "AC")`. This replaces all selected alternatives
+with a single shared locus.
+
+### Selecting a single connection
+
+Use `graph.insert("AC", after=left, before=right)` to tag one adjacent pair.
+Selecting several sources and destinations in one call can create new pairings
+through the shared insertion.
 
 ### Finding shared boundaries
 
 Use `graph.mandatory_nodes()` to find nodes every active route visits in traversal order,
 including stacked alternatives. This avoids enumerating a library. To narrow the search,
-pass `start=left.end()`, `end=right.start()`, or both. Each supplied bound excludes its
+pass `start=left.end`, `end=right.start`, or both. Each bound must be a single `Position`. Each supplied bound excludes its
 **entire node**, regardless of offset or strand. An empty list can also mean the end is
 unreachable.
 
@@ -84,36 +143,43 @@ for node in graph.mandatory_nodes():
     print(len(node), node[:].sequence)
 ```
 
-Pass `[node[i]]` to `chunks()` for a cut or `[node[i:j]]` to share that span.
+For a cut at a position with a single preceding base, use
+`graph.chunks([node[i]], new_sample=["left", "right"])`. For an overlap, pass
+`[node[i:j]]` instead. See [assembly.md](assembly.md) for destination rules.
 For libraries, `merge_ends=True` can expose shared bases at internal column boundaries.
 A mandatory node need not cover a whole annotated part.
 
 ## Search and reading sequence
 
 ```python
-graph.search(query, sequence_kind="dna")
-repo.search(query, sgs=None, sequence_kind="dna")
+query = "CCCC"
 graph.build_index(sequence_kind="dna", k=16)
-repo.build_index(sequence_kind="dna", k=16)         # every sequence graph
+hits = graph.search(query, sequence_kind="dna")
+matches = repo.search(query, sgs=[graph], sequence_kind="dna")
 graph.clear_index()
-repo.clear_index(sgs=None)
 graph.all_sequences()
 graph.to_dict()
-graph.to_networkx()
-graph.to_rustworkx()
+graph.to_networkx()   # requires networkx
+graph.to_rustworkx()  # requires rustworkx
 ```
 
-Graph search returns `list[Locus]`; repository search returns
-`list[(SequenceGraph, list[Locus])]`. `sgs` is a list of graph objects to restrict the search to. Kinds: `"exact"`,
-`"dna"`, `"ssdna"`, `"protein"`. Exact is case-sensitive raw-byte matching without IUPAC
+Graph search returns `list[Locus]`. Repository search returns
+`list[tuple[SequenceGraph, list[Locus]]]`, with one pair per graph with hits.
+`repo.build_index(sequence_kind="dna", k=16)` indexes every graph. For
+`repo.search(query, sgs=None, sequence_kind="dna")` and `repo.clear_index(sgs=None)`,
+supply a nonempty list of graphs to restrict the operation. Both `None` and `[]`
+mean **all graphs**, including when clearing indexes.
+
+Search kinds include `"exact"`, `"dna"`, `"ssdna"` and `"protein"`. Exact is case-sensitive raw-byte matching without IUPAC
 expansion or reverse-complement search; DNA matches both strands with IUPAC support. Check
 result count and strand before choosing a target; a restriction site such as `GAATTC` can
 match more than once. Build an index for repeated large-graph searches.
 
 `locus.sequence` is a string in reading order; `str(locus)` also reads sequence.
 `all_sequences()` is a list of distinct `Sequence` objects, one per different spelling of the
-graph's paths, sorted by bases (`str(sequence)` is the bases; they also compare, hash and slice
-like that string). It is built in full, and combinatorial enumeration can be exponential. `node.sequence` reads a `Node`'s bases.
+graph's paths, sorted by bases. They compare and hash by sequence. Indexing gives a
+one-character string and a unit-step slice gives a `Sequence`. Gen builds the
+list in full, and combinatorial enumeration can be exponential.
 Repository and graph handles cannot cross threads; open a repository in the worker and
 retrieve the graph by its typed id instead. NetworkX/rustworkx conversions need their
 optional packages and return `DiGraph`/`PyDiGraph`, respectively.

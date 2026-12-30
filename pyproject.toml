@@ -21,6 +21,8 @@ readme = "README.md"
 
 [project.optional-dependencies]
 jupyter = ["anywidget", "ipywidgets", "traitlets"]
+codon = ["dnachisel"]
+all = ["gen[jupyter,codon]"]
 
 [project.urls]
 Repository = "https://github.com/genhub-bio/gen"

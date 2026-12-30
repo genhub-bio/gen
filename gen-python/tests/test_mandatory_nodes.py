@@ -26,7 +26,7 @@ class MandatoryNodesTests(RepositoryTestCase):
 
     def position(self, part):
         [annotation] = [a for a in self.graph.annotations if a.name == part]
-        return annotation.locus.start()
+        return annotation.locus.start
 
     def test_defaults_to_the_whole_graph(self):
         nodes = self.graph.mandatory_nodes()
@@ -61,12 +61,12 @@ class MandatoryNodesTests(RepositoryTestCase):
 
     def test_replaced_sequence_is_no_longer_a_route(self):
         graph = self.repository.import_sequence("AAAACCCCGGGG", name="replaced")
-        graph.replace("replaced:4-8", "TTTT")
+        graph.replace((graph[4], graph[7]), "TTTT")
         self.assertEqual(sequences(graph.mandatory_nodes()), ["AAAA", "TTTT", "GGGG"])
 
     def test_stacked_alternative_is_a_route(self):
         graph = self.repository.import_sequence("AAAACCCCGGGG", name="stacked")
-        graph.replace("stacked:4-8", "TTTT", stack=True)
+        graph.add_variant((graph[4], graph[7]), "TTTT")
         self.assertEqual(sequences(graph.mandatory_nodes()), ["AAAA", "GGGG"])
 
     def test_circular_graph(self):
@@ -78,7 +78,7 @@ class MandatoryNodesTests(RepositoryTestCase):
     def test_rejects_a_position_from_another_graph(self):
         other = self.repository.import_sequence("ACGTACGT", name="other")
         with self.assertRaisesRegex(ValueError, "invalid position"):
-            self.graph.mandatory_nodes(end=other.locus(0, 4).start())
+            self.graph.mandatory_nodes(end=other.locus(0, 4).start)
 
     def test_rejects_something_other_than_a_position(self):
         with self.assertRaises(TypeError):
@@ -105,7 +105,7 @@ class NodePositionTests(RepositoryTestCase):
         self.assertIsInstance(part, gen.Locus)
         self.assertEqual(part.sequence, "GTTG")
         self.assertEqual(part, self.node[:6][2:])
-        self.assertEqual(part.start(), self.node[2])
+        self.assertEqual(part.start, self.node[2])
         self.assertEqual(self.node[:].sequence, self.node.sequence)
         self.assertEqual(len(self.node), 8)
         with self.assertRaises(IndexError):

@@ -1,4 +1,4 @@
-use std::{path::PathBuf, slice::from_ref};
+use std::{collections::HashSet, path::PathBuf, slice::from_ref};
 
 use r#gen::{
     fasta::FastaError,
@@ -8,10 +8,12 @@ use r#gen::{
         genbank::{GenBankImportOptions, import_genbank},
         gfa::{GFAImportError, import_gfa},
         library::{LibraryImportError, LibraryImportOptions, import_library_with_options},
-        sequences::import_sequences,
+        sequences::{import_sequences, import_sequences_with_type},
     },
 };
-use gen_core::{HashId, NO_CHROMOSOME_INDEX, PATH_END_NODE_ID, PATH_START_NODE_ID, Strand};
+use gen_core::{
+    HashId, NO_CHROMOSOME_INDEX, PATH_END_NODE_ID, PATH_START_NODE_ID, Strand, is_terminal,
+};
 use gen_models::{
     annotations::{AnnotationFileChecksumOverrides, add_annotation_file},
     block_group::BlockGroup,
@@ -19,6 +21,8 @@ use gen_models::{
     db::GraphConnection,
     edge::Edge,
     errors::OperationError,
+    node::Node,
+    operations::{OperationInfo, OperationSummary},
     path::Path,
     sample::{NewSample, Sample},
 };
@@ -28,9 +32,15 @@ use pyo3::{
 };
 use pyo3_stub_gen::derive::gen_stub_pymethods;
 
-use super::{PyRepository, run_context_operation_write, run_context_savepoint_write};
+use super::{
+    PyRepository,
+    alignment::{Alignment, import_error},
+    run_context_operation_write, run_context_savepoint_write,
+};
 use crate::python_api::{
     block_group::PySequenceGraph,
+    graph_read::current_graph,
+    graph_search::PyGraphLocus,
     hash_id::PyHashId,
     sample::PySample,
     sequence::{PySequence, library_parts},
@@ -38,13 +48,13 @@ use crate::python_api::{
 };
 
 /// Biopython `SeqRecord`s are recognised by shape (`id` and `seq`) so gen never imports Biopython.
-fn is_seq_record(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+pub(super) fn is_seq_record(value: &Bound<'_, PyAny>) -> PyResult<bool> {
     Ok(value.hasattr("id")? && value.hasattr("seq")?)
 }
 
 /// Plain strings and Biopython `Seq`/`MutableSeq` (recognised by `reverse_complement`) are
 /// sequences; anything else is rejected rather than stringified.
-fn sequence_text(value: &Bound<'_, PyAny>) -> PyResult<String> {
+pub(super) fn sequence_text(value: &Bound<'_, PyAny>) -> PyResult<String> {
     if let Ok(text) = value.extract::<String>() {
         return Ok(text);
     }
@@ -54,6 +64,14 @@ fn sequence_text(value: &Bound<'_, PyAny>) -> PyResult<String> {
     Err(PyValueError::new_err(
         "sequence must be a string, a Biopython Seq, or a Biopython SeqRecord",
     ))
+}
+
+fn new_sequence_type(sequence_type: Option<&str>) -> PyResult<&str> {
+    let sequence_type = sequence_type.unwrap_or("DNA");
+    if sequence_type.trim().is_empty() {
+        return Err(PyValueError::new_err("sequence_type must not be empty"));
+    }
+    Ok(sequence_type)
 }
 
 /// A sample is given by name or as a `Sample`. Returns the sample name and, for a `Sample`, its
@@ -159,6 +177,7 @@ impl PyRepository {
         collection: &str,
         sample: &str,
         exist_ok: bool,
+        sequence_type: Option<&str>,
     ) -> PyResult<Option<PySequenceGraph>> {
         let (name, text) = entry;
         let exists =
@@ -172,6 +191,20 @@ impl PyRepository {
         if exist_ok {
             let sequences = distinct_sequences(&self.context, &graph.id)?;
             if sequences.as_slice() == [text.clone()] {
+                // Callers omitting the type keep the original sequence-only reuse check.
+                if let Some(expected) = sequence_type {
+                    let conn = self.context.graph().conn();
+                    let live = current_graph(&self.context, &graph.id)?;
+                    for node in live.nodes().filter(|node| !is_terminal(node.node_id)) {
+                        let stored = Node::sequence_type(conn, node.node_id)
+                            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+                        if stored.as_deref() != Some(expected) {
+                            return Err(PyRuntimeError::new_err(format!(
+                                "sequence graph '{name}' already exists with a different sequence type"
+                            )));
+                        }
+                    }
+                }
                 return Ok(Some(graph));
             }
             return Err(PyRuntimeError::new_err(format!(
@@ -192,15 +225,25 @@ impl PyRepository {
         sample: &str,
         circular: bool,
         exist_ok: bool,
+        sequence_type: Option<&str>,
     ) -> PyResult<PySequenceGraph> {
-        if let Some(graph) = self.existing_graph(entry, collection, sample, exist_ok)? {
+        let stored_type = new_sequence_type(sequence_type)?;
+        if let Some(graph) =
+            self.existing_graph(entry, collection, sample, exist_ok, sequence_type)?
+        {
             return Ok(graph);
         }
         run_context_operation_write(
             &self.context,
             |ctx| {
-                let operation_summary = import_sequences(ctx, from_ref(entry), collection, sample)
-                    .map_err(sequence_import_error)?;
+                let operation_summary = import_sequences_with_type(
+                    ctx,
+                    from_ref(entry),
+                    collection,
+                    sample,
+                    stored_type,
+                )
+                .map_err(sequence_import_error)?;
                 let graph = self.get_block_group(collection, sample, &entry.0)?;
                 if circular {
                     circularize(ctx.graph().conn(), &graph.id)?;
@@ -428,6 +471,66 @@ impl PyRepository {
         )
     }
 
+    /// Import a forward alignment and return its graph and one locus per row.
+    ///
+    /// Pass a Biopython ``Bio.Align.Alignment`` from ``Align.read()``, a
+    /// ``Bio.Align.MultipleSeqAlignment`` from ``AlignIO.read()``, or an iterable
+    /// of equal-width strings or ``SeqRecord`` objects. Use ``-`` for gaps.
+    /// Every row must contain at least one residue.
+    ///
+    /// The sequence type defaults to ``"DNA"``. Pass ``"AA"`` for proteins, ``"RNA"`` for RNA,
+    /// or any nonblank type label. Gen stores this label for the whole alignment.
+    ///
+    /// The returned loci preserve row order and duplicates. Only the first row
+    /// is stored as the reference path and supplies graph coordinates.
+    /// Row labels stay with the alignment.
+    #[pyo3(signature = (name, alignment, *, sequence_type=None, sample=None, collection=None))]
+    fn import_alignment(
+        &self,
+        name: &str,
+        #[gen_stub(override_type(type_repr = "collections.abc.Iterable[typing.Any]", imports = ("collections.abc", "typing")))]
+        alignment: &Bound<'_, PyAny>,
+        sequence_type: Option<&str>,
+        #[gen_stub(override_type(type_repr = "str | Sample | None", imports = ()))] sample: Option<
+            &Bound<'_, PyAny>,
+        >,
+        collection: Option<String>,
+    ) -> PyResult<(PySequenceGraph, Vec<PyGraphLocus>)> {
+        let sequence_type = new_sequence_type(sequence_type)?;
+        if name.is_empty() {
+            return Err(PyValueError::new_err("Graph name must not be empty"));
+        }
+        let (sample, sample_collection) = match sample {
+            Some(sample) => sample_reference(sample)?,
+            None => (Sample::DEFAULT_NAME.to_string(), None),
+        };
+        let collection = collection
+            .or(sample_collection)
+            .unwrap_or_else(|| self.get_default_collection());
+        let alignment = Alignment::read(alignment)?;
+        run_context_operation_write(
+            &self.context,
+            |context| {
+                let (graph, loci) = alignment.save(
+                    context.graph().conn(),
+                    &collection,
+                    &sample,
+                    name,
+                    sequence_type,
+                )?;
+                let summary = OperationSummary::new(
+                    OperationInfo {
+                        files: vec![],
+                        description: "import alignment".to_string(),
+                    },
+                    format!(" {name}: {} alignment rows", loci.len()),
+                );
+                Ok((self.to_py_block_group(graph).with_loci(loci), summary))
+            },
+            import_error,
+        )
+    }
+
     /// Add one sequence, given in Python, as a new sequence graph.
     ///
     /// Use it for sequences you have in hand rather than in a file. Call it repeatedly with the
@@ -449,7 +552,10 @@ impl PyRepository {
     ///     Collection to add it to. Defaults to the repository's default collection.
     /// exist_ok : bool, default False
     ///     If the sample already holds a graph of this name with exactly this sequence, return it
-    ///     instead of raising.
+    ///     instead of raising. An explicitly supplied sequence type must also match.
+    /// sequence_type : str, optional
+    ///     Molecule type to store with the sequence. Defaults to ``"DNA"``.
+    ///     Use ``"AA"`` for a protein.
     ///
     /// Returns
     /// -------
@@ -468,7 +574,12 @@ impl PyRepository {
     /// >>> from Bio.SeqRecord import SeqRecord
     /// >>> from Bio.Seq import Seq
     /// >>> graph = repo.import_sequence(SeqRecord(Seq("ATGAAATAG"), id="orf1"), sample="designs")
-    #[pyo3(signature = (sequence, name=None, sample=None, circular=false, collection=None, *, exist_ok=false))]
+    /// >>> protein = repo.import_sequence("MKKW", name="toy", sequence_type="AA")
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "keep the existing Python arguments and expose sequence_type as a keyword-only option"
+    )]
+    #[pyo3(signature = (sequence, name=None, sample=None, circular=false, collection=None, *, exist_ok=false, sequence_type=None))]
     pub fn import_sequence(
         &self,
         sequence: &Bound<'_, PyAny>,
@@ -479,6 +590,7 @@ impl PyRepository {
         circular: bool,
         collection: Option<String>,
         exist_ok: bool,
+        sequence_type: Option<&str>,
     ) -> PyResult<PySequenceGraph> {
         let entry = parse_sequence_entry(sequence, name)?;
         let (sample, sample_collection) = match sample {
@@ -488,7 +600,14 @@ impl PyRepository {
         let collection = collection
             .or(sample_collection)
             .unwrap_or_else(|| self.get_default_collection());
-        self.import_sequence_entry(&entry, &collection, &sample, circular, exist_ok)
+        self.import_sequence_entry(
+            &entry,
+            &collection,
+            &sample,
+            circular,
+            exist_ok,
+            sequence_type,
+        )
     }
 
     /// Add one sequence, given in Python, to a reference sample.
@@ -532,7 +651,7 @@ impl PyRepository {
         let collection = collection
             .or(reference_collection)
             .unwrap_or_else(|| self.get_default_collection());
-        if let Some(graph) = self.existing_graph(&entry, &collection, &reference, exist_ok)? {
+        if let Some(graph) = self.existing_graph(&entry, &collection, &reference, exist_ok, None)? {
             return Ok(graph);
         }
         run_context_operation_write(
@@ -696,12 +815,20 @@ impl PyRepository {
     /// through the graph picks one part per column, so the graph holds every combination without
     /// listing them. Read the designs with `SequenceGraph.all_sequences`.
     ///
+    /// To attach the library to a target, import it in a separate sample so the donor
+    /// stays out of target exports. Use `SequenceGraph.add_subgraph` to keep the target's
+    /// original routes or `SequenceGraph.splice` to replace the interval between flanks.
+    ///
     /// Parameters
     /// ----------
     /// library_name : str
     ///     Name of the new sequence graph.
     /// parts_list : list of list of Sequence
     ///     The columns in order, each a list of named `Sequence` alternatives.
+    ///     Use `Sequence.reverse_complement` to place a DNA part on the reverse strand.
+    ///     The graph uses the supplied bases. Reverse-strand annotations read the original
+    ///     part in uppercase.
+    ///     To reverse a whole design, also reverse the order of the columns.
     /// sample : str, optional
     ///     Sample to add the library to. Defaults to the default sample, ``"reference"``.
     /// collection : str, optional
@@ -740,6 +867,18 @@ impl PyRepository {
         let collection = collection.unwrap_or_else(|| self.get_default_collection());
         let sample = sample.unwrap_or_else(|| Sample::DEFAULT_NAME.to_string());
         let rust_parts_list = library_parts(&parts_list)?;
+        // Only columns with reverse parts need explicit readings. Include forward
+        // alternatives there so a palindrome can be annotated on both strands.
+        let mut annotation_strands = HashSet::new();
+        if annotate_parts {
+            for (slot, column) in parts_list.iter().enumerate() {
+                if column.iter().any(|part| part.strand == Strand::Reverse) {
+                    for (part, original) in rust_parts_list[slot].iter().zip(column) {
+                        annotation_strands.insert((slot, part, original.strand));
+                    }
+                }
+            }
+        }
         run_context_operation_write(
             &self.context,
             |ctx| {
@@ -752,6 +891,7 @@ impl PyRepository {
                     LibraryImportOptions {
                         merge_ends,
                         annotate_parts,
+                        annotation_strands,
                         ..Default::default()
                     },
                 )
@@ -790,6 +930,8 @@ impl PyRepository {
     /// Build a combinatorial library from a parts FASTA file and a layout CSV file.
     ///
     /// The same as `import_library`, with the parts and columns read from files.
+    /// Pass the returned graph to `SequenceGraph.add_subgraph` or `SequenceGraph.splice`
+    /// in the same repository.
     ///
     /// Parameters
     /// ----------
@@ -906,6 +1048,7 @@ mod tests {
                         circular,
                         None,
                         false,
+                        None,
                     )
                     .unwrap();
                 let conn = repository.context.graph().conn();

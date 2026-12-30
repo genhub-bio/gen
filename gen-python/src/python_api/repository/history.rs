@@ -48,7 +48,7 @@ fn add_files_err_to_pyerr(path: &str, error: AddFilesOperationError) -> PyErr {
 /// A branch of the repository's history.
 ///
 /// A branch is a line of operations that can be edited independently of other branches, then
-/// merged. Get branches from `Repository.get_branches`, `Repository.current_branch`,
+/// merged. Get branches from `Repository.branches`, `Repository.current_branch`,
 /// `Repository.create_branch` or `Repository.checkout`. Methods that take a branch accept either a
 /// `Branch` or its name. ``str(branch)`` is its name.
 ///
@@ -163,10 +163,10 @@ pub struct PyOperation {
 /// Examples
 /// --------
 /// >>> with repo.transaction("Swap the promoter") as transaction:
-/// ...     graph.replace(promoter, new_promoter)
-/// ...     graph.add_annotation(new_promoter_locus, "pTet")
+/// ...     replacement = graph.replace((promoter.start, promoter.end), new_promoter)
+/// ...     graph.add_annotation(replacement.locus, "pTet")
 /// >>> transaction = repo.transaction()
-/// >>> graph.delete("demo:4-8")
+/// >>> graph.delete((graph[4], graph[7]))
 /// >>> transaction.rollback()  # nothing is recorded
 #[gen_stub_pyclass]
 #[pyclass(name = "Transaction", unsendable)]
@@ -236,8 +236,8 @@ impl PyOperation {
         )
     }
 
-    fn __hash__(&self) -> isize {
-        PyHashId::from_dolt(self.id).__hash__()
+    fn __hash__(&self, python: Python<'_>) -> PyResult<isize> {
+        Bound::new(python, PyHashId::from_dolt(self.id))?.hash()
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
@@ -491,8 +491,8 @@ impl PyAsset {
         )
     }
 
-    fn __hash__(&self) -> isize {
-        PyHashId::new(self.asset.id).__hash__()
+    fn __hash__(&self, python: Python<'_>) -> PyResult<isize> {
+        Bound::new(python, PyHashId::new(self.asset.id))?.hash()
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
@@ -601,7 +601,8 @@ impl PyRepository {
     /// -------
     /// list of Branch
     ///     The branches, including the one checked out.
-    fn get_branches(&self) -> PyResult<Vec<PyBranch>> {
+    #[getter]
+    fn branches(&self) -> PyResult<Vec<PyBranch>> {
         let history_store = DoltHistoryStore::new(self.context.graph().conn());
         let current_branch = history_store
             .current_branch()
@@ -618,7 +619,7 @@ impl PyRepository {
     /// The checked-out branch, or ``None`` if there is none.
     #[getter]
     fn current_branch(&self) -> PyResult<Option<PyBranch>> {
-        self.get_branches()
+        self.branches()
             .map(|branches| branches.into_iter().find(|branch| branch.is_current))
     }
 
@@ -712,7 +713,7 @@ impl PyRepository {
     /// Examples
     /// --------
     /// >>> repo.checkout("golden-gate-site", create=True)
-    /// >>> graph.replace(site, "GGTCTC", message="Add a BsaI site")
+    /// >>> graph.replace((site.start, site.end), "GGTCTC")
     /// >>> repo.checkout("main")
     /// >>> repo.merge("golden-gate-site")
     #[pyo3(signature = (branch, *, create=false, exist_ok=false, start=None))]
@@ -1018,7 +1019,7 @@ impl PyRepository {
     /// Examples
     /// --------
     /// >>> before = repo.get_operations(limit=1)[0]
-    /// >>> graph.delete("demo:4-8")
+    /// >>> graph.delete((graph[4], graph[7]))
     /// >>> repo.reset(before)  # the deletion is gone
     fn reset(
         &self,

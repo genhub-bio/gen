@@ -1795,6 +1795,7 @@ mod tests {
         let span = AnnotationSpan {
             id: gen_core::HashId::convert_str("overlay-span"),
             name: "overlay".to_string(),
+            feature_type: None,
             segments: vec![],
         };
         let mut overlays = vec![
@@ -1817,6 +1818,7 @@ mod tests {
                 content: OverlayContent::Span(AnnotationSpan {
                     id: gen_core::HashId::convert_str("search-span"),
                     name: "search".to_string(),
+                    feature_type: None,
                     segments: vec![],
                 }),
                 source: OverlaySource::Search,
@@ -1853,6 +1855,7 @@ mod tests {
         AnnotationSpan {
             id: HashId::convert_str("span"),
             name: String::new(),
+            feature_type: None,
             segments: segments
                 .into_iter()
                 .map(|(label, start, end, strand)| AnnotationSegment {

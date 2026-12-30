@@ -5,7 +5,8 @@ use std::{
 };
 
 use gen_core::{
-    HashId, PATH_END_NODE_ID, PATH_START_NODE_ID, Strand, Workspace, calculate_hash, is_terminal,
+    HashId, PATH_END_NODE_ID, PATH_START_NODE_ID, PRESERVE_EDIT_SITE_CHROMOSOME_INDEX,
+    RESOLVED_JUNCTION_CHROMOSOME_INDEX, Strand, Workspace, calculate_hash, is_terminal,
     traits::Capnp,
 };
 use gen_graph::{GenGraph, GraphEdge, GraphNode};
@@ -494,7 +495,17 @@ impl Edge {
     /// A scalar subquery for the closest edge endpoint coordinate on `:node_id` in one
     /// direction. Source and target endpoints are seeked through their own indexes and merged,
     /// so a port lookup stays bounded even on chromosome-length nodes.
-    fn nearest_port_subquery(comparison: &str, order: &str, aggregate: &str) -> String {
+    fn nearest_port_subquery(
+        comparison: &str,
+        order: &str,
+        aggregate: &str,
+        active_only: bool,
+    ) -> String {
+        let filter = if active_only {
+            format!("AND bge.chromosome_index != {PRESERVE_EDIT_SITE_CHROMOSOME_INDEX}")
+        } else {
+            String::new()
+        };
         format!(
             "(
             SELECT {aggregate}(coordinate) FROM (
@@ -506,6 +517,7 @@ impl Edge {
                       AND e.source_coordinate {comparison} :coordinate
                       AND bge.block_group_id = :block_group_id
                       AND bge.edge_id = e.id
+                    {filter}
                     ORDER BY e.source_coordinate {order}
                     LIMIT 1
                 )
@@ -518,6 +530,7 @@ impl Edge {
                       AND e.target_coordinate {comparison} :coordinate
                       AND bge.block_group_id = :block_group_id
                       AND bge.edge_id = e.id
+                    {filter}
                     ORDER BY e.target_coordinate {order}
                     LIMIT 1
                 )
@@ -536,6 +549,7 @@ impl Edge {
         coordinate: i64,
         direction: Direction,
         include_current: bool,
+        active_only: bool,
     ) -> Result<Option<i64>, EdgeError> {
         let (comparison, order, aggregate) = match (direction, include_current) {
             (Direction::Outgoing, false) => (">", "ASC", "MIN"),
@@ -545,7 +559,7 @@ impl Edge {
         };
         let query = format!(
             "SELECT {}",
-            Self::nearest_port_subquery(comparison, order, aggregate)
+            Self::nearest_port_subquery(comparison, order, aggregate, active_only)
         );
         let mut statement = conn.prepare_cached(&query)?;
         Ok(statement.query_row(
@@ -566,11 +580,12 @@ impl Edge {
         block_group_id: &HashId,
         node_id: HashId,
         coordinate: i64,
+        active_only: bool,
     ) -> Result<(Option<i64>, Option<i64>), EdgeError> {
         let query = format!(
             "SELECT {}, {}",
-            Self::nearest_port_subquery("<", "DESC", "MAX"),
-            Self::nearest_port_subquery(">", "ASC", "MIN"),
+            Self::nearest_port_subquery("<", "DESC", "MAX", active_only),
+            Self::nearest_port_subquery(">", "ASC", "MIN", active_only),
         );
         let mut statement = conn.prepare_cached(&query)?;
         Ok(statement.query_row(
@@ -698,6 +713,14 @@ impl Edge {
             }
         }
 
+        for row in edges {
+            if row.chromosome_index == RESOLVED_JUNCTION_CHROMOSOME_INDEX {
+                incoming_coordinates.remove(&BlockKey {
+                    node_id: row.edge.source_node_id,
+                    coordinate: row.edge.source_coordinate,
+                });
+            }
+        }
         incoming_coordinates
     }
 
@@ -865,6 +888,13 @@ impl Edge {
         let sequences_by_node_id =
             Node::get_sequences_by_node_ids(conn, workspace, &node_ids, history_ref);
 
+        // A projected edge may still end at the original port. Keep the sequence
+        // cut there, but suppress even outer and same-node jump junctions.
+        let resolved = routing_edges
+            .iter()
+            .filter(|row| row.chromosome_index == RESOLVED_JUNCTION_CHROMOSOME_INDEX)
+            .map(|row| (row.edge.source_node_id, row.edge.source_coordinate))
+            .collect::<HashSet<_>>();
         let mut blocks = vec![];
         let mut block_index = 0;
         // we sort by keys to exploit the external sequence cache which keeps the most recently used
@@ -911,6 +941,9 @@ impl Edge {
             let block_intervals = Edge::get_block_intervals(starts, ends, &junction_coordinates)?;
 
             for (start, end) in block_intervals {
+                if start == end && resolved.contains(&(*node_id, start)) {
+                    continue;
+                }
                 blocks.push(GroupBlock::new(block_index, *node_id, sequence, start, end));
                 block_index += 1;
             }
@@ -1176,6 +1209,9 @@ impl Edge {
             graph.add_node(graph_node_for_block(block));
         }
         for (edge_index, augmented_edge) in edges.iter().enumerate() {
+            if augmented_edge.chromosome_index == RESOLVED_JUNCTION_CHROMOSOME_INDEX {
+                continue;
+            }
             let edge = &augmented_edge.edge;
             let source_key = BlockKey {
                 node_id: edge.source_node_id,

@@ -1,67 +1,63 @@
-//! Edits to a sequence graph made through the Python API, each recorded as one operation.
+//! Plan each edit against the live graph and record it as one operation.
 //!
-//! An edit works directly on stored edges, which join node coordinates (ports). It replaces the
-//! span between a left port and a right port with a new sequence node, or with a deletion edge, and
-//! writes only those edges. Where several routes meet at a port, graph construction manifests the
-//! port as a zero-width routing block, so every route there reaches the edit without the edit
-//! naming each one, and pruning drops the retired routes.
+//! A shared port connects all incoming and outgoing routes through a zero-width junction.
+//! Before changing one connection, materialize the pairs at that junction and mark the port
+//! resolved. Leave cuts inside a block unmarked so adjacent edits on separate branches can merge.
 //!
-//! Insertions are addressed by `SuperPosition`s and attach to every position a superposition
-//! covers. An insertion is given either `after` or `before` and finds the other side by stepping
-//! each position once, so a fork contributes a route per branch. Which routes an insertion lands
-//! on is chosen by the positions the superposition names.
+//! Insertions share one node across the selected pairs, which can recombine parallel routes.
+//! Replacements and deletions enclose a span with inclusive endpoints. Splices select the
+//! donor the same way and use exclusive flanks on the destination.
 //!
-//! Replacements and deletions are addressed by a region string, `Locus`, or `Annotation`, which
-//! is canonicalized to node-absolute ranges and checked against the current graph. The ranges
-//! need only be present and connected, directly or across routing blocks; they need not lie on one
-//! path.
-//!
-//! Unless stacked, an edit retires the routes it replaces: a marker edge at each port, which keeps
-//! the original sequence continuous, is written as retired, and the stored connections an
-//! insertion sits on are removed. A stacked edit keeps the markers live and gives its edges the
-//! index pruning never competes on, so both routes remain. A new sequence is stored as a node keyed
-//! by the ports it sits between and what it reads. The current path is spliced when the edit lies
-//! on it.
+//! A stacked edit keeps the old connections and uses an index exempt from pruning.
+//! Other edits retire the replaced connections and update the current path if it crosses them.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use gen_core::{
-    HashId, INDETERMINATE_CHROMOSOME_INDEX, PRESERVE_EDIT_SITE_CHROMOSOME_INDEX, Sha256Hash,
-    Strand, is_terminal,
+    HashId, INDETERMINATE_CHROMOSOME_INDEX, PATH_END_NODE_ID, PATH_START_NODE_ID,
+    PRESERVE_EDIT_SITE_CHROMOSOME_INDEX, RESOLVED_JUNCTION_CHROMOSOME_INDEX, Sha256Hash, Strand,
+    is_terminal,
 };
 use gen_graph::{GenGraph, GraphNode, GraphNodeSlice};
 use gen_models::{
-    block_group::{BlockGroup, BlockGroupError},
+    block_group::BlockGroup,
     block_group_edge::{AugmentedEdge, BlockGroupEdge, BlockGroupEdgeData},
     db::{DbContext, GraphConnection},
     edge::{Edge, EdgeData},
-    errors::{OperationError, QueryError},
+    errors::OperationError,
     locus::GraphLocus,
     node::Node,
     operations::{OperationInfo, OperationSummary},
     path::Path,
     sequence::{Sequence, reverse_complement},
 };
-use petgraph::Direction::{self, Incoming, Outgoing};
+use petgraph::{
+    Direction::{self, Incoming, Outgoing},
+    algo::kosaraju_scc,
+};
 use pyo3::{
-    Bound, PyAny, PyErr, PyRef, PyResult,
+    Bound, PyErr, PyResult,
     exceptions::{PyRuntimeError, PyTypeError, PyValueError},
-    types::PyAnyMethods as _,
+    types::{PyTuple, PyTupleMethods as _},
 };
 
 use super::{
-    annotation::PyAnnotation,
     block_group::PySequenceGraph,
-    graph_read::{LocusTarget, current_graph, locus_from_region},
-    graph_search::PyGraphLocus,
-    locus::GraphLocusExt as _,
-    position::{Position, adjacent_blocks, is_routing_block, require_blocks},
+    graph_read::{current_graph, current_path},
+    position::{
+        Position, adjacent_blocks, blocks_past_routing, canonical, is_routing_block, positions_of,
+        require_blocks, step,
+    },
     repository::run_context_operation_write,
     utils::block_group_err_to_pyerr,
 };
 
+mod fragment;
+pub(crate) mod junctions;
 mod splice;
-pub(crate) use splice::{SpliceSite, copy_annotations, splice_graph};
+use fragment::Fragment;
+pub(crate) use fragment::derive_fragment;
+pub(crate) use splice::splice_graph;
 
 /// The chromosome indexes an edge is recorded under. Edits never write phases.
 type Rows = BTreeSet<i64>;
@@ -85,6 +81,15 @@ impl Port {
         Self {
             node_id: edge.target_node_id,
             coordinate: edge.target_coordinate,
+        }
+    }
+
+    /// The zero-width block graph construction makes where routes share this port.
+    const fn junction(self) -> GraphNode {
+        GraphNode {
+            node_id: self.node_id,
+            sequence_start: self.coordinate,
+            sequence_end: self.coordinate,
         }
     }
 
@@ -167,76 +172,157 @@ fn describe_anchors(anchors: &[Anchor]) -> String {
         .join(",")
 }
 
-/// Where an insertion goes relative to the positions it is given.
-pub(crate) enum InsertSite<'a> {
+/// Positions bounding an edit in reading order.
+#[derive(Clone, Copy)]
+pub(crate) enum TargetSite<'a> {
     Before(&'a [Position]),
     After(&'a [Position]),
+    Between {
+        after: &'a [Position],
+        before: &'a [Position],
+    },
 }
 
-/// Inserts `sequence` at `site` in `sequence_graph` as one operation and returns its locus, read on
-/// the positions' strand.
-pub(crate) fn insert_at_positions(
-    sequence_graph: &PySequenceGraph,
-    site: &InsertSite<'_>,
-    sequence: &str,
-    message: Option<&str>,
-    mode: EditMode,
-) -> PyResult<GraphLocus> {
-    let EditMode { stack } = mode;
-    if sequence.is_empty() {
-        return Err(PyValueError::new_err("insert needs a non-empty sequence"));
+impl<'a> TargetSite<'a> {
+    pub(crate) fn new(
+        after: Option<&'a [Position]>,
+        before: Option<&'a [Position]>,
+        operation: &str,
+    ) -> PyResult<Self> {
+        match (after, before) {
+            (Some(after), Some(before)) => Ok(Self::Between { after, before }),
+            (Some(after), None) => Ok(Self::After(after)),
+            (None, Some(before)) => Ok(Self::Before(before)),
+            (None, None) => Err(PyTypeError::new_err(format!(
+                "{operation}() needs a position: pass after= or before=",
+            ))),
+        }
     }
-    let context = sequence_graph.require_context("insert")?;
-    run_context_operation_write(
-        context,
-        |context| {
-            let conn = context.graph().conn();
-            let block_group = BlockGroup::get_by_id(conn, &sequence_graph.id, None)
-                .map_err(block_group_err_to_pyerr)?;
-            let graph = current_graph(context, &block_group.id)?;
-            let connections = reading_connections(&graph, site)?;
-            let is_reverse = connections.is_reverse;
-            let stored = BlockGroupEdge::edges_for_block_group(conn, &block_group.id, None);
-            let named_left = matches!(site, InsertSite::After(_)) != is_reverse;
-            refuse_splits_other_routes_share(&stored, &connections.pairs, &graph, named_left)?;
-            let plan = insertion_plan(&graph, &stored, &connections.pairs, stack);
+}
 
-            // Capture the path before writing the edited routes.
-            let path_before = if stack {
-                None
-            } else {
-                current_path(conn, &block_group.id)?
-            };
-            let stored_text = stored_sequence(sequence, is_reverse);
-            let (node_id, length) = inserted_node(conn, &plan.lefts, &plan.rights, &stored_text)?;
-            write_edit(conn, &block_group.id, &plan, Some((node_id, length)))?;
-            if let Some(path) = path_before {
-                splice_path(
-                    conn,
-                    &path,
-                    &PathEdit {
-                        lefts: &plan.lefts,
-                        rights: &plan.rights,
-                        allele: Some((node_id, length)),
-                        removed: None,
-                    },
-                )?;
-            }
+/// Inclusive endpoints in reading order. Either boundary can span several routes.
+pub(crate) struct TargetInterval {
+    pub(crate) starts: Vec<Position>,
+    pub(crate) ends: Vec<Position>,
+}
 
-            let locus = inserted_locus(node_id, length, is_reverse);
-            let summary = edit_summary(message, || {
-                format!(
-                    "{}: insert {} at {} in sample '{}'",
-                    block_group.name,
-                    describe_sequence(sequence),
-                    describe_site(&plan.lefts, &plan.rights),
-                    block_group.sample_name
-                )
+impl TargetInterval {
+    pub(crate) fn from_tuple(span: &Bound<'_, PyTuple>) -> PyResult<Self> {
+        if span.len() != 2 {
+            return Err(PyTypeError::new_err(
+                "span must be a tuple of two positions",
+            ));
+        }
+        Ok(Self {
+            starts: positions_of(&span.get_item(0)?)?,
+            ends: positions_of(&span.get_item(1)?)?,
+        })
+    }
+
+    /// Step on the receiving graph even when the caller supplied coordinates
+    /// saved on a different sample. A fork contributes every distinct base.
+    pub(crate) fn between(
+        graph: &GenGraph,
+        after: &[Position],
+        before: &[Position],
+    ) -> PyResult<Option<Self>> {
+        let reverse = reads_reverse(after)?;
+        if reads_reverse(before)? != reverse {
+            return Err(PyValueError::new_err("edit positions mix strands"));
+        }
+        let left = anchors(graph, after, !reverse)?;
+        let right = anchors(graph, before, reverse)?;
+        let interval = Self {
+            starts: inward_positions(graph, after, true, &right, &left, reverse)?,
+            ends: inward_positions(graph, before, false, &left, &right, !reverse)?,
+        };
+        // An adjacent pair denotes an insertion. The insertion planner checks
+        // every named position has a match, including sparse junctions.
+        if before.iter().any(|point| interval.starts.contains(point)) {
+            return Ok(None);
+        }
+        Ok(Some(interval))
+    }
+}
+
+/// At a fork, keep only the neighbors reachable from the opposite flank.
+/// Each named position must contribute at least one base.
+fn inward_positions(
+    graph: &GenGraph,
+    boundary: &[Position],
+    forward: bool,
+    opposite: &[Anchor],
+    stops: &[Anchor],
+    walk_from_opposite: bool,
+) -> PyResult<Vec<Position>> {
+    let mut groups = boundary
+        .iter()
+        .map(|point| step(graph, point, forward))
+        .collect::<PyResult<Vec<_>>>()?;
+    if groups.len() > 1 || groups.iter().any(|neighbors| neighbors.len() > 1) {
+        let reachable = enclosed_blocks(graph, opposite, stops, walk_from_opposite)?;
+        for neighbors in &mut groups {
+            neighbors.retain(|point| {
+                point
+                    .block(graph)
+                    .is_some_and(|block| reachable.contains(&block))
             });
-            Ok((locus, summary))
-        },
-        edit_error,
-    )
+        }
+    }
+    if groups.iter().any(Vec::is_empty) {
+        return Err(PyValueError::new_err(
+            "before must be reachable downstream of after",
+        ));
+    }
+    Ok(canonical(groups.into_iter().flatten().collect()))
+}
+
+pub(crate) fn span_between(
+    graph: &GenGraph,
+    after: &[Position],
+    before: &[Position],
+) -> PyResult<TargetInterval> {
+    let interval = TargetInterval::between(graph, after, before)?
+        .ok_or_else(|| PyValueError::new_err("adjacent boundaries have no inclusive span"))?;
+    locate_span(graph, &interval)?;
+    Ok(interval)
+}
+
+/// Only a splice can reuse nodes from another graph.
+enum Edit<'a> {
+    Insert {
+        site: TargetSite<'a>,
+        sequence: &'a str,
+    },
+    Replace {
+        interval: TargetInterval,
+        sequence: &'a str,
+    },
+    Delete {
+        interval: TargetInterval,
+    },
+    Splice {
+        site: TargetSite<'a>,
+        insert: &'a PySequenceGraph,
+        interval: Option<&'a TargetInterval>,
+    },
+}
+
+pub(crate) fn insert_at_positions(
+    graph: &PySequenceGraph,
+    site: TargetSite<'_>,
+    sequence: &str,
+    stack: bool,
+) -> PyResult<GraphLocus> {
+    let method = if stack { "add_insertion" } else { "insert" };
+    if sequence.is_empty() {
+        return Err(PyValueError::new_err(format!(
+            "{method} needs a non-empty sequence"
+        )));
+    }
+    let context = graph.require_context(method)?;
+    let locus = Edit::Insert { site, sequence }.apply(context, graph, stack)?;
+    Ok(locus.expect("should return the inserted locus"))
 }
 
 /// What an edit writes: the anchors its new edges leave from and arrive at, the chromosomes those
@@ -248,27 +334,45 @@ struct EditPlan {
     entry_rows: Vec<Rows>,
     /// The rows of the edge arriving at each right anchor, in the order of `rights`.
     exit_rows: Vec<Rows>,
-    /// The rows of the edge that skips from the left anchor to the right one, for a deletion.
-    skip_rows: Rows,
-    /// Stored edges an insertion replaces, whose rows are removed.
+    /// Stored connections superseded by this edit.
     retired_edges: HashSet<HashId>,
-    /// A node taken out of the graph by the edit, whose own edges are removed.
-    dissolved: Option<HashId>,
     /// Ports inside a node where the edit splits its sequence, which needs a marker edge to say
     /// whether the sequence stays continuous across the split.
     split_ports: BTreeSet<Port>,
-    /// The split ports where the sequence is cut, so the routes the edit replaces end there. At
-    /// the others the original sequence stays continuous.
-    cut_ports: BTreeSet<Port>,
+    /// The bases a replacement or deletion selects, which find it on the current path.
+    span: Option<EditSpan>,
     stack: bool,
 }
 
 impl EditPlan {
+    /// Keep each anchor paired with its inherited rows until the ordered anchor
+    /// lists are needed for node identity, path updates and graph splicing.
+    fn new(
+        entries: impl IntoIterator<Item = (Anchor, Rows)>,
+        exits: impl IntoIterator<Item = (Anchor, Rows)>,
+        split_ports: BTreeSet<Port>,
+        retired_edges: HashSet<HashId>,
+        stack: bool,
+    ) -> Self {
+        let (lefts, entry_rows) = entries.into_iter().unzip();
+        let (rights, exit_rows) = exits.into_iter().unzip();
+        Self {
+            lefts,
+            rights,
+            entry_rows,
+            exit_rows,
+            split_ports,
+            retired_edges,
+            span: None,
+            stack,
+        }
+    }
+
     /// The new edges and what each is recorded under. A stacked edit uses the index pruning never
     /// competes on, so the routes it sits beside stay. Otherwise edges inherit the routes they
     /// replace, and edges arriving from one node on the same index would prune each other, so
     /// those use the index pruning never competes on.
-    fn edges(&self, allele: Option<(HashId, i64)>) -> Vec<(EdgeData, Rows)> {
+    fn edges(&self, graph: &GenGraph, allele: Option<(HashId, i64)>) -> Vec<(EdgeData, Rows)> {
         let never_pruned = || Rows::from([INDETERMINATE_CHROMOSOME_INDEX]);
         let inherited = |rows: &Rows| {
             if self.stack {
@@ -280,7 +384,18 @@ impl EditPlan {
             }
         };
         let Some((node_id, length)) = allele else {
-            let skip_rows = inherited(&self.skip_rows);
+            // Pruning compares the edges leaving one block. A bypass that is alone there keeps
+            // the rows of both connections it replaces. At a fork, an index that only the exit
+            // carries could belong to a sibling route and prune it, so the bypass keeps just the
+            // rows of the entry it replaces. Parallel bypasses must coexist in any case.
+            let is_fork = |anchor: &Anchor| {
+                *anchor == Anchor::end_of(anchor.block) && graph.neighbors(anchor.block).count() > 1
+            };
+            let skip_rows = match (&self.entry_rows[..], &self.exit_rows[..]) {
+                ([entry], [_]) if is_fork(&self.lefts[0]) => inherited(entry),
+                ([entry], [exit]) => inherited(&entry.union(exit).copied().collect()),
+                _ => never_pruned(),
+            };
             return self
                 .lefts
                 .iter()
@@ -328,6 +443,13 @@ impl EditPlan {
     }
 }
 
+/// Whether a row stores a route, rather than marking an edge retired or a port resolved.
+/// The markers of a port share the edge that keeps the sequence continuous there.
+fn is_route(row: &AugmentedEdge) -> bool {
+    row.chromosome_index != PRESERVE_EDIT_SITE_CHROMOSOME_INDEX
+        && row.chromosome_index != RESOLVED_JUNCTION_CHROMOSOME_INDEX
+}
+
 fn row_data(block_group_id: &HashId, row: &AugmentedEdge) -> BlockGroupEdgeData {
     BlockGroupEdgeData {
         block_group_id: *block_group_id,
@@ -340,30 +462,19 @@ fn row_data(block_group_id: &HashId, row: &AugmentedEdge) -> BlockGroupEdgeData 
 /// Writes an edit's edges, the markers that keep or cut the sequence at its ports, and removes
 /// the connections it supersedes, all in one block group.
 ///
-/// Rows already recorded for an edge the edit writes are dropped and written again, so pruning
-/// ranks them as this edit's. Writing a node again, such as after deleting it, first removes the
-/// edges inside it that earlier edits made, so the node reads whole again.
-fn write_edit(
-    conn: &GraphConnection,
-    block_group_id: &HashId,
-    plan: &EditPlan,
-    allele: Option<(HashId, i64)>,
-) -> PyResult<()> {
-    let additions = plan
-        .edges(allele)
-        .into_iter()
-        .flat_map(|(edge, rows)| rows.into_iter().map(move |index| (edge, index, 0)));
-    write_edges(conn, block_group_id, plan, allele, additions)
-}
-
+/// Superseded rows are removed rather than outranked, so nothing here depends on when a row was
+/// created. Writing a node again, such as after deleting it, first removes the edges inside it
+/// that earlier edits made, so the node reads whole again.
+///
+/// Returns whether the stored rows differ afterwards.
 fn write_edges(
     conn: &GraphConnection,
     block_group_id: &HashId,
     plan: &EditPlan,
     allele: Option<(HashId, i64)>,
-    additions: impl IntoIterator<Item = (EdgeData, i64, i64)>,
-) -> PyResult<()> {
-    let existing = BlockGroupEdge::edges_for_block_group(conn, block_group_id, None);
+    existing: &[AugmentedEdge],
+    additions: Vec<(EdgeData, i64, i64)>,
+) -> PyResult<bool> {
     let new_row = |edge: &EdgeData, chromosome_index: i64| BlockGroupEdgeData {
         block_group_id: *block_group_id,
         edge_id: edge.id_hash(),
@@ -382,20 +493,15 @@ fn write_edges(
         });
     }
 
-    for existing_row in &existing {
-        let superseded = existing_row.chromosome_index != PRESERVE_EDIT_SITE_CHROMOSOME_INDEX
-            && plan.retired_edges.contains(&existing_row.edge.id);
-        let inside_allele = allele
-            .map(|(node_id, _)| node_id)
-            .into_iter()
-            .chain(plan.dissolved)
-            .any(|node_id| {
-                existing_row.edge.source_node_id == node_id
-                    && existing_row.edge.target_node_id == node_id
-            });
-        let data = row_data(block_group_id, existing_row);
-        if superseded || inside_allele || created.contains(&data) {
-            doomed.insert(data);
+    for existing_row in existing {
+        let superseded =
+            is_route(existing_row) && plan.retired_edges.contains(&existing_row.edge.id);
+        let inside_allele = allele.is_some_and(|(node_id, _)| {
+            existing_row.edge.source_node_id == node_id
+                && existing_row.edge.target_node_id == node_id
+        });
+        if superseded || inside_allele {
+            doomed.insert(row_data(block_group_id, existing_row));
         }
     }
 
@@ -404,13 +510,16 @@ fn write_edges(
         let marker = port.edge_to(port);
         let marker_rows = existing
             .iter()
-            .filter(|existing_row| existing_row.edge.id == marker.id_hash())
+            .filter(|existing_row| {
+                existing_row.edge.id == marker.id_hash()
+                    && existing_row.chromosome_index != RESOLVED_JUNCTION_CHROMOSOME_INDEX
+            })
             .collect::<Vec<_>>();
         let retired = marker_rows.iter().any(|existing_row| {
             existing_row.chromosome_index == PRESERVE_EDIT_SITE_CHROMOSOME_INDEX
         });
         new_edges.insert(marker);
-        if !plan.cut_ports.contains(&port) {
+        if plan.stack {
             if marker_rows.is_empty() {
                 created.insert(new_row(&marker, 0));
             }
@@ -451,10 +560,15 @@ fn write_edges(
         }
     }
 
+    let stored = existing
+        .iter()
+        .map(|row| row_data(block_group_id, row))
+        .collect::<BTreeSet<_>>();
+    let changed = !doomed.is_subset(&created) || !created.is_subset(&stored);
     BlockGroupEdge::bulk_delete(conn, &doomed.into_iter().collect::<Vec<_>>());
     Edge::bulk_create(conn, &new_edges.into_iter().collect::<Vec<_>>());
     BlockGroupEdge::bulk_create(conn, &created.into_iter().collect::<Vec<_>>());
-    Ok(())
+    Ok(changed)
 }
 
 /// The chromosome indexes of the routes entering or leaving `block`, looking through routing
@@ -484,287 +598,337 @@ fn routed_rows(graph: &GenGraph, block: GraphNode, direction: Direction) -> Rows
     rows
 }
 
-/// The stored connections from `left` to `right`, other than retired markers.
-fn stored_connection<'a>(
-    stored: &'a [AugmentedEdge],
-    left: &Anchor,
-    right: &Anchor,
-) -> impl Iterator<Item = &'a AugmentedEdge> {
-    let (left, right) = (left.port(), right.port());
-    stored.iter().filter(move |row| {
-        row.chromosome_index != PRESERVE_EDIT_SITE_CHROMOSOME_INDEX
-            && row.edge.source_strand == Strand::Forward
-            && row.edge.target_strand == Strand::Forward
-            && Port::source(&row.edge) == left
-            && Port::target(&row.edge) == right
-    })
-}
-
-/// Plans an insertion over the connections it sits on, each a left and a right anchor in node
-/// order. Inside a block both anchors are one point and the edit splits the block; between blocks
-/// the stored connection from the left anchor to the right one is replaced.
-fn insertion_plan(
+/// An insertion uses both ends of each selected connection. Other edits, which cover
+/// whatever lies between, keep the left ends of the first cut and the right ends of the second.
+fn boundary_plan(
     graph: &GenGraph,
-    stored: &[AugmentedEdge],
-    pairs: &[(Anchor, Anchor)],
+    entry: &[(Anchor, Anchor)],
+    exit: Option<&[(Anchor, Anchor)]>,
     stack: bool,
 ) -> EditPlan {
-    let unique = |mut anchors: Vec<Anchor>| {
-        anchors.sort_unstable();
-        anchors.dedup();
-        anchors
-    };
-    let lefts = unique(pairs.iter().map(|(left, _)| *left).collect());
-    let rights = unique(pairs.iter().map(|(_, right)| *right).collect());
-    let side_rows = |anchor: &Anchor, entering: bool| {
-        let mut rows = Rows::new();
-        for (left, right) in pairs
-            .iter()
-            .filter(|(left, right)| anchor == if entering { left } else { right })
-        {
-            if left.port() == right.port() {
-                rows.extend(routed_rows(graph, left.block, Incoming));
-            } else {
-                // The replacing edge takes over the chromosomes of the connection it replaces. A
-                // connection only on never-pruned indexes passes them on, since an edge on a
-                // chromosome index would prune the unrelated routes already on that index.
-                let connection = stored_connection(stored, left, right)
-                    .map(|connection| connection.chromosome_index)
-                    .collect::<Rows>();
-                let chromosomes = connection
-                    .iter()
-                    .filter(|index| **index >= 0)
-                    .copied()
-                    .collect::<Rows>();
-                rows.extend(if chromosomes.is_empty() {
-                    connection
-                } else {
-                    chromosomes
-                });
+    let mut split_ports = BTreeSet::new();
+    let mut retired_edges = HashSet::new();
+    let mut cut = |left: &Anchor, right: &Anchor| {
+        if left.block == right.block {
+            if !is_terminal(left.block.node_id) {
+                split_ports.insert(left.port());
             }
+            return routed_rows(graph, left.block, Incoming);
+        }
+        let connections = graph
+            .edge_weight(left.block, right.block)
+            .map_or(&[][..], Vec::as_slice);
+        if !stack {
+            retired_edges.extend(connections.iter().map(|edge| edge.edge_id));
+        }
+        let mut rows = connections
+            .iter()
+            .map(|edge| edge.chromosome_index)
+            .collect::<Rows>();
+        if rows.iter().any(|index| *index >= 0) {
+            // The marker joining two halves of a node is not recorded per chromosome.
+            if left.port() == right.port() {
+                return routed_rows(graph, left.block, Incoming);
+            }
+            // Negative indexes stay only when they are alone, so unrelated routes
+            // are not pruned.
+            rows.retain(|index| *index >= 0);
         }
         rows
     };
-    let retired_edges = if stack {
-        HashSet::new()
-    } else {
-        pairs
-            .iter()
-            .filter(|(left, right)| left.port() != right.port())
-            .flat_map(|(left, right)| stored_connection(stored, left, right))
-            .map(|connection| connection.edge.id)
-            .collect()
-    };
-    // An insertion inside a block splits the sequence at its point and, unless stacked, cuts it
-    // there. One between two stored ports replaces the connection joining them and leaves the
-    // sequence at those ports alone.
-    let split_ports = pairs
-        .iter()
-        .filter(|(left, right)| left.port() == right.port())
-        .map(|(left, _)| left.port())
-        .filter(|port| !is_terminal(port.node_id))
-        .collect::<BTreeSet<_>>();
-    let cut_ports = if stack {
-        BTreeSet::new()
-    } else {
-        split_ports.clone()
-    };
-    EditPlan {
-        entry_rows: lefts.iter().map(|left| side_rows(left, true)).collect(),
-        exit_rows: rights.iter().map(|right| side_rows(right, false)).collect(),
-        lefts,
-        rights,
-        skip_rows: Rows::new(),
-        retired_edges,
-        dissolved: None,
-        split_ports,
-        cut_ports,
-        stack,
+    let mut entries = BTreeMap::<Anchor, Rows>::new();
+    let mut exits = BTreeMap::<Anchor, Rows>::new();
+    for (left, right) in entry {
+        let rows = cut(left, right);
+        if exit.is_none() {
+            exits.entry(*right).or_default().extend(&rows);
+        }
+        entries.entry(*left).or_default().extend(rows);
     }
+    for (left, right) in exit.unwrap_or_default() {
+        exits.entry(*right).or_default().extend(cut(left, right));
+    }
+    EditPlan::new(entries, exits, split_ports, retired_edges, stack)
 }
 
-/// Refuses an insertion that would split a point other routes also pass through.
-///
-/// Inside a node an insertion splits the sequence at one point, leaving and rejoining it there.
-/// Graph construction joins every route arriving at a point to every route leaving it, so routes
-/// already there would read the new sequence too: after the point, every route arriving at it;
-/// before the point, every route leaving it. The original sequence of a stacked edit meets this at
-/// its first and last base, which its alternative leaves from and rejoins at. An insertion between
-/// two stored ports replaces the edge joining them and reaches exactly what that edge reached, so
-/// it is not checked.
-///
-/// Routes through the blocks the caller named are wanted, such as the end of every arm of a join.
-/// Earlier insertions at the same point leave and rejoin it too. Combining with them is how
-/// insertions at one point behave, in either order, so their routes are no conflict either.
-fn refuse_splits_other_routes_share(
-    stored: &[AugmentedEdge],
-    pairs: &[(Anchor, Anchor)],
-    graph: &GenGraph,
-    named_left: bool,
-) -> PyResult<()> {
-    let split_ports = pairs
+/// The distinct anchors on one side of `positions`, in node order.
+fn anchors(graph: &GenGraph, positions: &[Position], left: bool) -> PyResult<Vec<Anchor>> {
+    let blocks = require_blocks(graph, positions)?;
+    let anchors = positions
         .iter()
-        .filter(|(left, right)| left.port() == right.port())
-        .map(|(left, _)| left.port())
-        .filter(|port| !is_terminal(port.node_id))
-        .collect::<BTreeSet<_>>();
-    if split_ports.is_empty() {
-        return Ok(());
-    }
-    let routes = stored
-        .iter()
-        .filter(|row| {
-            row.chromosome_index != PRESERVE_EDIT_SITE_CHROMOSOME_INDEX
-                && Port::source(&row.edge) != Port::target(&row.edge)
+        .zip(blocks)
+        .map(|(position, block)| {
+            if position.points_outside(left) {
+                return Err(PyValueError::new_err(
+                    "cannot insert before the graph start or after the graph end",
+                ));
+            }
+            let coordinate = (position.coordinate + i64::from(left)).min(block.sequence_end);
+            Ok(Anchor { block, coordinate })
         })
-        .map(|row| (Port::source(&row.edge), Port::target(&row.edge)))
-        .collect::<Vec<_>>();
-    // A node entered from a split point and leaving back to it is an insertion at that point.
-    let inserted_at = |port: &Port, node_id: HashId| {
-        routes
-            .iter()
-            .any(|(source, target)| source == port && target.node_id == node_id)
-            && routes
-                .iter()
-                .any(|(source, target)| source.node_id == node_id && target == port)
+        .collect::<PyResult<BTreeSet<_>>>()?;
+    Ok(Vec::from_iter(anchors))
+}
+
+/// At an interior base the two ports coincide. At a block boundary the next
+/// port can belong to a routing block, which has no user-facing Position.
+fn neighbors(graph: &GenGraph, anchor: Anchor, forward: bool) -> PyResult<Vec<Anchor>> {
+    let block = anchor.block;
+    if (forward && anchor.coordinate < block.sequence_end)
+        || (!forward && anchor.coordinate > block.sequence_start)
+    {
+        return Ok(vec![anchor]);
+    }
+    let facing = if forward {
+        Anchor::start_of
+    } else {
+        Anchor::end_of
     };
-    let named = pairs
-        .iter()
-        .map(|(left, right)| if named_left { left.block } else { right.block })
-        .collect::<HashSet<_>>();
-    for (source, target) in &routes {
-        let (point, other) = if named_left {
-            (target, sequence_block(graph, source, false))
-        } else {
-            (source, sequence_block(graph, target, true))
-        };
-        let Some(other) = other else {
-            continue;
-        };
-        if !split_ports.contains(point)
-            || named.contains(&other)
-            || inserted_at(point, other.node_id)
-        {
-            continue;
+    Ok(adjacent_blocks(graph, block, forward)?
+        .into_iter()
+        .map(facing)
+        .collect())
+}
+
+/// Enumerate stored connections in node order, including the ports of routing
+/// blocks. Interval edits use the entire flank; insertions select from it.
+fn incident_pairs(
+    graph: &GenGraph,
+    named: &[Anchor],
+    forward: bool,
+) -> PyResult<Vec<(Anchor, Anchor)>> {
+    let mut pairs = Vec::new();
+    for &anchor in named {
+        for neighbor in neighbors(graph, anchor, forward)? {
+            pairs.push(if forward {
+                (anchor, neighbor)
+            } else {
+                (neighbor, anchor)
+            });
         }
-        let relation = if named_left {
-            "arrives at"
-        } else {
-            "leaves from"
-        };
-        return Err(PyValueError::new_err(format!(
-            "insert would also put the new sequence on the route through {}, which {relation} \
-             the same point {}: every route reaching a point reads every route leaving it. This \
-             happens at the first and last base of the original sequence of a stacked edit, \
-             which its alternative leaves from and rejoins at. Insert inside that sequence, or \
-             at the ends of the alternative, instead",
-            describe_block(&other),
-            describe_point(point),
-        )));
+    }
+    if pairs.is_empty() {
+        return Err(PyValueError::new_err(
+            "insertion needs at least one connection",
+        ));
+    }
+    pairs.sort_unstable();
+    Ok(pairs)
+}
+
+/// A shared insertion must not lead back into itself. Walk from the selected
+/// destinations toward the sources, accounting for cuts within the same block.
+fn check_insertion_cycle(
+    graph: &GenGraph,
+    sources: &[Anchor],
+    destinations: &BTreeSet<Anchor>,
+    forward: bool,
+) -> PyResult<()> {
+    let cycle = || {
+        PyValueError::new_err(
+            "a shared insertion at successive sites would create a cycle. Insert separately at each site",
+        )
+    };
+    let mut pending = Vec::new();
+    let mut seen = HashSet::new();
+    let direction = if forward { Outgoing } else { Incoming };
+    let blocks = sources
+        .iter()
+        .map(|anchor| anchor.block)
+        .collect::<HashSet<_>>();
+    for target in destinations {
+        // Equal coordinates are the two sides of one cut inside a block.
+        if sources.iter().any(|source| {
+            source.block == target.block
+                && if forward {
+                    source.coordinate > target.coordinate
+                } else {
+                    source.coordinate < target.coordinate
+                }
+        }) {
+            return Err(cycle());
+        }
+        pending.push(target.block);
+    }
+    while let Some(block) = pending.pop() {
+        if seen.insert(block) {
+            for next in graph.neighbors_directed(block, direction) {
+                if blocks.contains(&next) {
+                    return Err(cycle());
+                }
+                pending.push(next);
+            }
+        }
     }
     Ok(())
 }
 
-/// A block for an error message: a short node id and the slice of the node it holds.
-fn describe_block(block: &GraphNode) -> String {
-    let node_id = block.node_id.to_string();
-    format!(
-        "{}[{}:{}]",
-        &node_id[..8.min(node_id.len())],
-        block.sequence_start,
-        block.sequence_end
-    )
+/// Select existing pairs to cut. Every named position must participate. Only a
+/// one-sided graph splice requires every selected position to connect to the
+/// same set of positions on the opposite side of the cut.
+fn selected_connections(
+    graph: &GenGraph,
+    named: &[Anchor],
+    forward: bool,
+    other: Option<&[Anchor]>,
+    splice: bool,
+) -> PyResult<Vec<(Anchor, Anchor)>> {
+    let mut pairs = incident_pairs(graph, named, forward)?;
+    let ends = |(left, right): (Anchor, Anchor)| {
+        if forward {
+            (left, right)
+        } else {
+            (right, left)
+        }
+    };
+    if let Some(selected) = other {
+        pairs.retain(|&pair| selected.contains(&ends(pair).1));
+    }
+    let mut reached = BTreeMap::<Anchor, BTreeSet<Anchor>>::new();
+    for &pair in &pairs {
+        let (source, target) = ends(pair);
+        reached.entry(source).or_default().insert(target);
+    }
+    let destinations = reached.values().flatten().copied().collect::<BTreeSet<_>>();
+    if reached.len() != named.len()
+        || other.is_some_and(|selected| !destinations.iter().eq(selected))
+    {
+        return Err(PyValueError::new_err(
+            "each position must have an adjacent match on the other side",
+        ));
+    }
+    if reached.values().any(|row| row.len() != destinations.len()) {
+        if splice {
+            return Err(PyValueError::new_err(
+                "attaching a graph on one side requires a complete rectangle of adjacent positions",
+            ));
+        }
+        check_insertion_cycle(graph, named, &destinations, forward)?;
+    }
+    Ok(pairs)
 }
 
-/// A point between two bases of a node for an error message, as a short node id and coordinate.
-fn describe_point(port: &Port) -> String {
-    let node_id = port.node_id.to_string();
-    format!("{}:{}", &node_id[..8.min(node_id.len())], port.coordinate)
+/// Follow each flank up to the opposite boundary. Sharing the insert connects
+/// every left to every right, so each pairing must already be reachable.
+/// When cutting, any route escaping the interval would lose its connection.
+fn check_splice_interval(
+    graph: &GenGraph,
+    starts: &[Anchor],
+    ends: &[Anchor],
+    forward: bool,
+    stack: bool,
+) -> PyResult<()> {
+    let boundaries = ends
+        .iter()
+        .map(|anchor| anchor.block)
+        .collect::<HashSet<_>>();
+    if boundaries.len() != ends.len() {
+        return Err(PyValueError::new_err(
+            "multiple graph boundaries on one block",
+        ));
+    }
+    for start in starts {
+        let mut pending = vec![start.block];
+        let mut seen = HashSet::new();
+        let mut reached = 0;
+        while let Some(block) = pending.pop() {
+            if !seen.insert(block) {
+                continue;
+            }
+            if boundaries.contains(&block) {
+                reached += 1;
+                continue;
+            }
+            let neighbors = adjacent_blocks(graph, block, forward)?;
+            if !stack && neighbors.is_empty() {
+                return Err(PyValueError::new_err(
+                    "splice boundaries do not enclose every affected route",
+                ));
+            }
+            pending.extend(neighbors);
+        }
+        if reached != boundaries.len()
+            || ends.iter().any(|end| {
+                start.block == end.block
+                    && if forward {
+                        start.coordinate > end.coordinate
+                    } else {
+                        start.coordinate < end.coordinate
+                    }
+            })
+        {
+            return Err(PyValueError::new_err(
+                "before must be reachable downstream of after",
+            ));
+        }
+    }
+    Ok(())
 }
 
-/// The block holding sequence that starts at `port` when `starting`, else the one ending there.
-fn sequence_block(graph: &GenGraph, port: &Port, starting: bool) -> Option<GraphNode> {
-    graph.nodes().find(|block| {
-        block.node_id == port.node_id
-            && !is_routing_block(*block)
-            && port.coordinate
-                == if starting {
-                    block.sequence_start
-                } else {
-                    block.sequence_end
-                }
-    })
-}
-
-/// The connections an insertion sits on, in node order.
-struct Connections {
-    pairs: Vec<(Anchor, Anchor)>,
+/// The positions an insertion names, in node order: those it follows and those it precedes.
+/// Either side can be left out, which selects every neighbor there.
+struct InsertionSite {
+    after: Option<Vec<Anchor>>,
+    before: Option<Vec<Anchor>>,
     is_reverse: bool,
 }
 
-/// The connections one position has on the side an insertion reads from it, as a (left, right)
-/// pair of anchors in node order for each block the graph continues into.
-///
-/// Inside a block the connection is a single point. At a block edge it names the neighbouring
-/// block, which can be a zero-width routing block, and so is the stored port the edge reaches.
-fn position_connections(
-    graph: &GenGraph,
-    position: &Position,
-    toward_node_end: bool,
-) -> PyResult<Vec<(Anchor, Anchor)>> {
-    let block = require_blocks(graph, &[*position])?[0];
-    if position.points_outside(toward_node_end) {
-        return Err(PyValueError::new_err(
-            "cannot insert before the graph start or after the graph end",
-        ));
+fn locate_site(graph: &GenGraph, site: &TargetSite<'_>) -> PyResult<InsertionSite> {
+    let (after, before) = match *site {
+        TargetSite::After(after) => (Some(after), None),
+        TargetSite::Before(before) => (None, Some(before)),
+        TargetSite::Between { after, before } => (Some(after), Some(before)),
+    };
+    let strands = [after, before]
+        .into_iter()
+        .flatten()
+        .map(reads_reverse)
+        .collect::<PyResult<BTreeSet<_>>>()?;
+    if strands.len() > 1 {
+        return Err(PyValueError::new_err("edit positions mix strands"));
     }
-    if toward_node_end {
-        let this = Anchor {
-            block,
-            // A zero-width start already sits at the outgoing port.
-            coordinate: (position.coordinate + 1).min(block.sequence_end),
-        };
-        if this.coordinate < block.sequence_end {
-            return Ok(vec![(this, this)]);
-        }
-        Ok(adjacent_blocks(graph, block, true)?
-            .into_iter()
-            .map(|neighbor| (this, Anchor::start_of(neighbor)))
-            .collect())
+    let is_reverse = strands.contains(&true);
+    let (after, before) = if is_reverse {
+        (before, after)
     } else {
-        let this = Anchor {
-            block,
-            coordinate: position.coordinate,
-        };
-        if this.coordinate > block.sequence_start {
-            return Ok(vec![(this, this)]);
-        }
-        Ok(adjacent_blocks(graph, block, false)?
-            .into_iter()
-            .map(|neighbor| (Anchor::end_of(neighbor), this))
-            .collect())
-    }
+        (after, before)
+    };
+    let side = |positions: Option<&[Position]>, left| {
+        positions
+            .map(|positions| anchors(graph, positions, left))
+            .transpose()
+    };
+    Ok(InsertionSite {
+        after: side(after, true)?,
+        before: side(before, false)?,
+        is_reverse,
+    })
 }
 
-fn reading_connections(graph: &GenGraph, site: &InsertSite<'_>) -> PyResult<Connections> {
-    let (positions, after) = match site {
-        InsertSite::After(positions) => (*positions, true),
-        InsertSite::Before(positions) => (*positions, false),
+/// A two-sided splice cuts everything after its left flank and before its right one.
+/// Other insertions cut only the connections between the named positions.
+fn plan_site(
+    graph: &GenGraph,
+    site: &InsertionSite,
+    splice: bool,
+    stack: bool,
+) -> PyResult<EditPlan> {
+    if splice && let (Some(after), Some(before)) = (&site.after, &site.before) {
+        let entry = incident_pairs(graph, after, true)?;
+        let exit = incident_pairs(graph, before, false)?;
+        let plan = boundary_plan(graph, &entry, Some(&exit), stack);
+        check_splice_interval(graph, &plan.lefts, &plan.rights, true, stack)?;
+        check_splice_interval(graph, &plan.rights, &plan.lefts, false, stack)?;
+        return Ok(plan);
+    }
+    let pairs = match (&site.after, &site.before) {
+        (Some(after), before) => {
+            selected_connections(graph, after, true, before.as_deref(), splice)?
+        }
+        (None, Some(before)) => selected_connections(graph, before, false, None, splice)?,
+        (None, None) => unreachable!("an insertion names at least one side"),
     };
-    let is_reverse = reads_reverse(positions)?;
-    require_blocks(graph, positions)?;
-    let mut pairs = vec![];
-    for position in positions {
-        pairs.extend(position_connections(graph, position, after != is_reverse)?);
-    }
-    pairs.sort_unstable();
-    pairs.dedup();
-    if pairs.is_empty() {
-        return Err(PyValueError::new_err(
-            "insertion has no route on one of its sides to attach to",
-        ));
-    }
-    Ok(Connections { pairs, is_reverse })
+    Ok(boundary_plan(graph, &pairs, None, stack))
 }
 
 /// Whether the positions read on the reverse strand. Every position must agree, since one inserted
@@ -782,366 +946,433 @@ fn reads_reverse(positions: &[Position]) -> PyResult<bool> {
     Ok(strands.contains(&true))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum EditKind {
-    Replace,
-    Delete,
-}
-
-impl EditKind {
-    const fn verb(self) -> &'static str {
-        match self {
-            EditKind::Replace => "replace",
-            EditKind::Delete => "delete",
-        }
+pub(crate) fn replace_span(
+    graph: &PySequenceGraph,
+    interval: TargetInterval,
+    sequence: &str,
+    stack: bool,
+) -> PyResult<GraphLocus> {
+    let context = graph.require_context(if stack { "add_variant" } else { "replace" })?;
+    if sequence.is_empty() {
+        return Err(PyValueError::new_err(if stack {
+            "add_variant() needs a non-empty sequence. Use add_bypass() to skip a target"
+        } else {
+            "replace() needs a non-empty sequence. Use delete() to remove a target"
+        }));
     }
+    let locus = Edit::Replace { interval, sequence }.apply(context, graph, stack)?;
+    Ok(locus.expect("should return the replacement locus"))
 }
 
-/// What to write at a target, and which sample the result lands in.
-pub(crate) struct EditRequest<'a> {
-    pub kind: EditKind,
-    pub sequence: &'a str,
-    pub message: Option<&'a str>,
-    pub mode: EditMode,
-}
-
-/// The switch every editing method takes to choose how an edit is routed.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct EditMode {
-    /// Add the edit as an alternative next to the target instead of superseding it. The
-    /// current path is left unchanged.
-    pub stack: bool,
-}
-
-/// The resolved attachment points of an edit in the destination graph.
-struct EditSpan {
-    start: Anchor,
-    end: Anchor,
-    is_reverse: bool,
-    /// The routes entering the start of the target.
-    entry_rows: Rows,
-    /// The routes leaving the end of the target.
-    exit_rows: Rows,
-}
-
-/// Replaces or deletes the sequence a target covers, in place.
-pub(crate) fn edit_sequence_graph(
-    sequence_graph: &PySequenceGraph,
-    target: &Bound<'_, PyAny>,
-    request: &EditRequest<'_>,
-) -> PyResult<Option<GraphLocus>> {
-    let context = sequence_graph.require_context(request.kind.verb())?;
-    let target = resolve_target(
-        context,
-        target,
-        &sequence_graph.collection_name,
-        &sequence_graph.sample_name,
-    )?;
-    if let Some(block_group_id) = target.block_group_id
-        && block_group_id != sequence_graph.id
-    {
-        return Err(PyValueError::new_err(format!(
-            "region resolves outside sequence graph '{}'",
-            sequence_graph.name
-        )));
-    }
-    apply_edit(context, &sequence_graph.id, &target.locus, request)
-}
-
-fn resolve_target(
-    context: &DbContext,
-    target: &Bound<'_, PyAny>,
-    collection_name: &str,
-    sample_name: &str,
-) -> PyResult<LocusTarget> {
-    let locus = if let Ok(annotation) = target.extract::<PyRef<PyAnnotation>>() {
-        annotation.graph_locus()
-    } else if let Ok(locus) = target.extract::<PyRef<PyGraphLocus>>() {
-        locus.graph_locus()
-    } else if let Ok(region) = target.extract::<&str>() {
-        return locus_from_region(context, region, collection_name, sample_name);
-    } else {
-        return Err(PyTypeError::new_err(
-            "edit target must be a region string, Locus, or Annotation",
-        ));
-    };
-    Ok(LocusTarget {
-        locus,
-        block_group_id: None,
-    })
-}
-
-fn apply_edit(
-    context: &DbContext,
-    source_block_group_id: &HashId,
-    target: &GraphLocus,
-    request: &EditRequest<'_>,
-) -> PyResult<Option<GraphLocus>> {
-    validate_request(target, request)?;
-    let canonical = target.canonical();
-    run_context_operation_write(
-        context,
-        |context| {
-            let conn = context.graph().conn();
-            let source = BlockGroup::get_by_id(conn, source_block_group_id, None)
-                .map_err(block_group_err_to_pyerr)?;
-            let graph = current_graph(context, &source.id)?;
-            let span = locate_span(&graph, &canonical)?;
-
-            // Capture the path before writing the edited routes.
-            let path_before = if request.mode.stack {
-                None
-            } else {
-                current_path(conn, &source.id)?
-            };
-
-            let stored = stored_sequence(request.sequence, span.is_reverse);
-            let existing = BlockGroupEdge::edges_for_block_group(conn, &source.id, None);
-            let lone = if request.mode.stack {
-                None
-            } else {
-                lone_insertion(&existing, &span)
-            };
-            // Taking out a whole insertion restores the original sequence at its site, so the
-            // new sequence, if any, is written there as a fresh insertion.
-            let (lefts, rights) = match &lone {
-                Some(lone) => (vec![lone.left], vec![lone.right]),
-                None => (vec![span.start], vec![span.end]),
-            };
-            let allele = match request.kind {
-                EditKind::Delete => None,
-                EditKind::Replace => Some(inserted_node(conn, &lefts, &rights, &stored)?),
-            };
-            let skip_rows = if span.entry_rows.is_empty() {
-                span.exit_rows.clone()
-            } else {
-                span.entry_rows.clone()
-            };
-            let mut plan = EditPlan {
-                lefts,
-                rights,
-                entry_rows: vec![span.entry_rows.clone()],
-                exit_rows: vec![span.exit_rows.clone()],
-                skip_rows,
-                retired_edges: HashSet::new(),
-                dissolved: None,
-                split_ports: BTreeSet::from([span.start.port(), span.end.port()])
-                    .into_iter()
-                    .filter(|port| !is_terminal(port.node_id))
-                    .collect(),
-                cut_ports: BTreeSet::new(),
-                stack: request.mode.stack,
-            };
-            if !request.mode.stack {
-                plan.cut_ports = plan.split_ports.clone();
-            }
-            let mut removed = None;
-            if let Some(lone) = &lone {
-                plan.entry_rows = vec![lone.entry_rows.clone()];
-                plan.exit_rows = vec![lone.exit_rows.clone()];
-                plan.skip_rows = lone.entry_rows.union(&lone.exit_rows).copied().collect();
-                plan.retired_edges = HashSet::from([lone.entry_edge, lone.exit_edge]);
-                plan.dissolved = Some(lone.node_id);
-                // A replacement inside a node cuts it at the point; between two ports it
-                // replaces the connection the node interrupted.
-                plan.split_ports = if lone.left.port() == lone.right.port() {
-                    BTreeSet::from([lone.left.port()])
-                } else {
-                    BTreeSet::new()
-                };
-                plan.cut_ports = plan.split_ports.clone();
-                removed = Some((lone.entry_edge, lone.exit_edge));
-            }
-            write_edit(conn, &source.id, &plan, allele)?;
-
-            // Update the materialized path only when the edit lies on its route.
-            if let Some(path) = path_before {
-                splice_path(
-                    conn,
-                    &path,
-                    &PathEdit {
-                        lefts: &plan.lefts,
-                        rights: &plan.rights,
-                        allele,
-                        removed,
-                    },
-                )?;
-            }
-
-            let inserted =
-                allele.map(|(node_id, length)| inserted_locus(node_id, length, span.is_reverse));
-            let summary = edit_summary(request.message, || {
-                format!(
-                    "{}: {} {} in sample '{}'",
-                    source.name,
-                    request.kind.verb(),
-                    describe_locus(&canonical),
-                    source.sample_name
-                )
-            });
-            Ok((inserted, summary))
-        },
-        edit_error,
-    )
-}
-
-fn validate_request(target: &GraphLocus, request: &EditRequest<'_>) -> PyResult<()> {
-    if target.slices.is_empty() {
-        return Err(PyValueError::new_err("edit target covers no sequence"));
-    }
-    if target.length() == 0 {
-        return Err(PyValueError::new_err(format!(
-            "{}() needs a target that covers at least one position",
-            request.kind.verb()
-        )));
-    }
-    if request.kind == EditKind::Replace && request.sequence.is_empty() {
-        return Err(PyValueError::new_err(
-            "replace() needs a non-empty sequence; use delete() to remove a target",
-        ));
-    }
+pub(crate) fn delete_span(
+    graph: &PySequenceGraph,
+    interval: TargetInterval,
+    stack: bool,
+) -> PyResult<()> {
+    let context = graph.require_context(if stack { "add_bypass" } else { "delete" })?;
+    Edit::Delete { interval }.apply(context, graph, stack)?;
     Ok(())
 }
 
-/// Resolve the complete target against the current graph before selecting flanking anchors.
-/// Reverse search hits may list slices in graph order, whereas a reverse complement lists them in
-/// reading order; validate connectivity in either order.
-fn locate_span(graph: &GenGraph, canonical: &GraphLocus) -> PyResult<EditSpan> {
-    let is_reverse = canonical.slices[0].strand == Strand::Reverse;
-    if canonical.slices.iter().any(|slice| {
-        if is_reverse {
-            slice.strand != Strand::Reverse
-        } else {
-            !matches!(slice.strand, Strand::Forward | Strand::Unknown)
-        }
-    }) {
-        return Err(PyValueError::new_err(
-            "target mixes strands; edit each strand separately",
-        ));
-    }
-    let mut locus = if is_reverse {
-        canonical.reverse_complement()
-    } else {
-        canonical.clone()
-    };
-    let slices = current_slices(graph, &locus).or_else(|error| {
-        if !is_reverse {
-            return Err(error);
-        }
-        locus.slices.reverse();
-        current_slices(graph, &locus)
-    })?;
-    let first = slices.first().expect("should have a target slice");
-    let last = slices.last().expect("should have a target slice");
-    Ok(EditSpan {
-        start: Anchor {
-            block: first.block,
-            coordinate: first.block.sequence_start + first.start as i64,
-        },
-        end: Anchor {
-            block: last.block,
-            coordinate: last.block.sequence_start + last.end as i64,
-        },
-        is_reverse,
-        entry_rows: routed_rows(graph, first.block, Incoming),
-        exit_rows: routed_rows(graph, last.block, Outgoing),
-    })
+/// Each boundary belongs to the selected base. Moving it onto a neighboring block
+/// could also cut an unselected arm of a fork.
+struct EditSpan {
+    starts: Vec<Anchor>,
+    ends: Vec<Anchor>,
+    is_reverse: bool,
 }
 
-/// Whether `target` follows `source` along forward edges that cross only routing blocks, which
-/// hold no sequence and so leave the two adjacent in the sequence they read.
-fn follows(graph: &GenGraph, source: GraphNode, target: GraphNode) -> PyResult<bool> {
-    let mut pending = vec![source];
-    let mut crossed = HashSet::from([source]);
-    while let Some(current) = pending.pop() {
-        for neighbor in adjacent_blocks(graph, current, true)? {
-            if neighbor == target {
-                return Ok(true);
+/// The blocks on both sides of each boundary, whose ports an edit there writes to.
+///
+/// Inside a block nothing else uses the port yet. At the edge of a block other routes
+/// can arrive at the port or leave it, and must not combine with the ones the edit adds.
+fn boundary_ports(
+    graph: &GenGraph,
+    boundary: &[Anchor],
+    forward: bool,
+) -> PyResult<BTreeSet<Port>> {
+    let mut ports = BTreeSet::new();
+    for anchor in boundary {
+        let (edge, facing): (_, fn(GraphNode) -> Anchor) = if forward {
+            (Anchor::end_of(anchor.block), Anchor::start_of)
+        } else {
+            (Anchor::start_of(anchor.block), Anchor::end_of)
+        };
+        if *anchor != edge {
+            continue;
+        }
+        ports.insert(anchor.port());
+        ports.extend(
+            blocks_past_routing(graph, anchor.block, forward)?
+                .into_iter()
+                .map(|block| facing(block).port()),
+        );
+    }
+    ports.retain(|port| !is_terminal(port.node_id));
+    Ok(ports)
+}
+
+/// Connect whatever leads into the span to whatever follows it.
+fn interval_plan(graph: &GenGraph, span: EditSpan, stack: bool) -> PyResult<EditPlan> {
+    let entry = incident_pairs(graph, &span.starts, false)?;
+    let exit = incident_pairs(graph, &span.ends, true)?;
+    let mut plan = boundary_plan(graph, &entry, Some(&exit), stack);
+    plan.span = Some(span);
+    Ok(plan)
+}
+
+impl Edit<'_> {
+    /// The ports at existing block boundaries that this edit connects to.
+    fn ports(&self, graph: &GenGraph) -> PyResult<BTreeSet<Port>> {
+        let (after, before) = match self {
+            Self::Replace { interval, .. } | Self::Delete { interval } => {
+                let span = locate_span(graph, interval)?;
+                (span.ends, span.starts)
             }
-            if is_routing_block(neighbor) && crossed.insert(neighbor) {
+            Self::Insert { site, .. } | Self::Splice { site, .. } => {
+                let site = locate_site(graph, site)?;
+                (
+                    site.after.unwrap_or_default(),
+                    site.before.unwrap_or_default(),
+                )
+            }
+        };
+        let mut ports = boundary_ports(graph, &after, true)?;
+        ports.extend(boundary_ports(graph, &before, false)?);
+        // The junction an insertion returns to also leads back into it. That link is unused
+        // until an edit enters or leaves the insertion partway.
+        for blocks in kosaraju_scc(graph) {
+            if after
+                .iter()
+                .chain(&before)
+                .any(|anchor| blocks.contains(&anchor.block))
+            {
+                ports.extend(
+                    blocks
+                        .into_iter()
+                        .filter(|&block| is_routing_block(block))
+                        .map(|block| Anchor::start_of(block).port()),
+                );
+            }
+        }
+        Ok(ports)
+    }
+
+    fn plan(&self, graph: &GenGraph, stack: bool) -> PyResult<(EditPlan, bool)> {
+        match self {
+            Self::Replace { interval, .. } | Self::Delete { interval } => {
+                let span = locate_span(graph, interval)?;
+                let is_reverse = span.is_reverse;
+                Ok((interval_plan(graph, span, stack)?, is_reverse))
+            }
+            Self::Insert { site, .. } | Self::Splice { site, .. } => {
+                let splice = matches!(self, Self::Splice { .. });
+                let site = locate_site(graph, site)?;
+                Ok((plan_site(graph, &site, splice, stack)?, site.is_reverse))
+            }
+        }
+    }
+
+    fn description(
+        &self,
+        destination: &PySequenceGraph,
+        source: &BlockGroup,
+        plan: &EditPlan,
+    ) -> String {
+        let method = |regular, alternative| if plan.stack { alternative } else { regular };
+        let verb = match self {
+            Self::Splice { insert, .. } => {
+                let verb = method("Splice", "add_subgraph");
+                return format!("{verb} {} into {}", insert.name, destination.name);
+            }
+            Self::Insert { sequence, .. } => {
+                return format!(
+                    "{}: {} {} at {} in sample '{}'",
+                    source.name,
+                    method("insert", "add_insertion"),
+                    describe_sequence(sequence),
+                    describe_site(&plan.lefts, &plan.rights),
+                    source.sample_name
+                );
+            }
+            Self::Replace { .. } => method("replace", "add_variant"),
+            Self::Delete { .. } => method("delete", "add_bypass"),
+        };
+        let description = describe_site(&plan.lefts, &plan.rights);
+        format!(
+            "{}: {} {} in sample '{}'",
+            source.name, verb, description, source.sample_name
+        )
+    }
+
+    fn apply(
+        self,
+        context: &DbContext,
+        destination: &PySequenceGraph,
+        stack: bool,
+    ) -> PyResult<Option<GraphLocus>> {
+        run_context_operation_write(
+            context,
+            |context| {
+                let conn = context.graph().conn();
+                let source = BlockGroup::get_by_id(conn, &destination.id, None)
+                    .map_err(block_group_err_to_pyerr)?;
+                let mut graph = current_graph(context, &source.id)?;
+                let mut existing = BlockGroupEdge::edges_for_block_group(conn, &source.id, None);
+                let ports = self.ports(&graph)?;
+                if junctions::resolve_ports(conn, &source.id, &graph, &existing, ports)? {
+                    graph = current_graph(context, &source.id)?;
+                    existing = BlockGroupEdge::edges_for_block_group(conn, &source.id, None);
+                }
+                let (mut plan, is_reverse) = self.plan(&graph, stack)?;
+                let allele = match &self {
+                    Self::Insert { sequence, .. } | Self::Replace { sequence, .. } => {
+                        let text = stored_sequence(sequence, is_reverse);
+                        Some(inserted_node(conn, &plan, &text)?)
+                    }
+                    Self::Delete { .. } | Self::Splice { .. } => None,
+                };
+                let path = if stack {
+                    None
+                } else {
+                    current_path(conn, &source.id)?
+                };
+                let (additions, reference) = match &self {
+                    Self::Splice {
+                        site,
+                        insert,
+                        interval,
+                    } => {
+                        if is_reverse {
+                            return Err(PyValueError::new_err(
+                                "attaching a graph requires forward positions",
+                            ));
+                        }
+                        let mut fragment =
+                            Fragment::new(context, insert, *interval, SpanKind::Enclosed)?;
+                        splice::prepare_nodes(&graph, &mut plan, site, &mut fragment)?;
+                        let mut additions = splice::graph_edges(fragment.rows(conn), &plan);
+                        let reference = if let Some(path) = path {
+                            splice::splice_reference(
+                                conn,
+                                path,
+                                &mut fragment,
+                                &plan,
+                                site,
+                                &mut additions,
+                            )?
+                        } else {
+                            None
+                        };
+                        fragment.save_copies(context, destination)?;
+                        (additions, reference)
+                    }
+                    Self::Insert { .. } | Self::Replace { .. } | Self::Delete { .. } => {
+                        let reference = path
+                            .and_then(|path| linear_reference(conn, path, &plan, &self, allele));
+                        let additions = plan
+                            .edges(&graph, allele)
+                            .into_iter()
+                            .flat_map(|(edge, rows)| {
+                                rows.into_iter().map(move |index| (edge, index, 0))
+                            })
+                            .collect();
+                        (additions, reference)
+                    }
+                };
+                if let Some((node_id, _)) = allele {
+                    // Replacing a whole node by its own sequence changes nothing.
+                    let itself = plan.span.as_ref().is_some_and(|span| {
+                        span.starts
+                            .iter()
+                            .any(|start| start.block.node_id == node_id)
+                    });
+                    if !itself {
+                        refuse_edited_allele(&existing, node_id, &additions)?;
+                    }
+                }
+                let changed = write_edges(conn, &source.id, &plan, allele, &existing, additions)?;
+                if !changed && reference.is_none() {
+                    return Err(edit_error(OperationError::NoChanges));
+                }
+                if let Some((path, ids)) = reference {
+                    create_path(conn, &path, ids)?;
+                }
+                let inserted =
+                    allele.map(|(node_id, length)| inserted_locus(node_id, length, is_reverse));
+                let summary = edit_summary(None, || self.description(destination, &source, &plan));
+                Ok((inserted, summary))
+            },
+            edit_error,
+        )
+    }
+}
+
+/// Traverse all arms together, stopping at the opposite boundary. A block can
+/// contribute a partial prefix or suffix, so check the offsets separately below.
+fn enclosed_blocks(
+    graph: &GenGraph,
+    origins: &[Anchor],
+    stops: &[Anchor],
+    forward: bool,
+) -> PyResult<HashSet<GraphNode>> {
+    let boundaries: HashSet<_> = stops.iter().map(|anchor| anchor.block).collect();
+    if boundaries.len() != stops.len() {
+        return Err(PyValueError::new_err(
+            "multiple interval boundaries on one block",
+        ));
+    }
+    let mut pending: Vec<_> = origins.iter().map(|anchor| anchor.block).collect();
+    let mut seen = HashSet::new();
+    while let Some(block) = pending.pop() {
+        if seen.insert(block) && !boundaries.contains(&block) {
+            pending.extend(adjacent_blocks(graph, block, forward)?);
+        }
+    }
+    Ok(seen)
+}
+
+/// A shared replacement must not feed back into itself. Two starts on one
+/// route (or two ends on one route) would join successive edits into a cycle
+/// or leave a nested boundary inside the sequence being removed.
+fn validate_boundary(
+    graph: &GenGraph,
+    anchors: &[Anchor],
+    direction: Direction,
+    kind: SpanKind,
+) -> PyResult<()> {
+    if anchors.len() < 2 {
+        return Ok(());
+    }
+    let blocks: HashSet<_> = anchors.iter().map(|anchor| anchor.block).collect();
+    let mut pending = Vec::from_iter(blocks.iter().copied());
+    let mut seen = HashSet::new();
+    while let Some(block) = pending.pop() {
+        for neighbor in graph.neighbors_directed(block, direction) {
+            if blocks.contains(&neighbor) {
+                return Err(PyValueError::new_err(match kind {
+                    SpanKind::Enclosed => {
+                        "multiple starts or ends on the same route require separate edits"
+                    }
+                    // graph.start and graph.end hit this when one route begins or
+                    // ends inside another, where the sentinels still work.
+                    SpanKind::Subgraph => {
+                        "a subgraph cannot have multiple starts or ends on the same route. \
+                         Use graph.source to include every beginning or graph.sink to include every ending"
+                    }
+                }));
+            }
+            if seen.insert(neighbor) {
                 pending.push(neighbor);
             }
         }
     }
-    Ok(false)
+    Ok(())
 }
 
-/// Resolve every immutable position, so an edit cannot silently skip missing interior segments.
-///
-/// Each base of the target must be in the graph and each block must follow the one before it,
-/// directly or across routing blocks. The target need not lie on one path: several routes may
-/// pass through it.
-fn current_slices(graph: &GenGraph, locus: &GraphLocus) -> PyResult<Vec<GraphNodeSlice>> {
-    let mut slices: Vec<GraphNodeSlice> = Vec::new();
-    for slice in &locus.canonical().slices {
-        let range = slice.block;
-        let mut blocks = graph
-            .nodes()
-            .filter(|block| {
-                block.node_id == range.node_id
-                    && block.length() > 0
-                    && block.sequence_start < range.sequence_end
-                    && range.sequence_start < block.sequence_end
-            })
-            .collect::<Vec<_>>();
-        blocks.sort();
-        if blocks.is_empty() {
+fn locate_span(graph: &GenGraph, interval: &TargetInterval) -> PyResult<EditSpan> {
+    span_blocks(graph, interval, SpanKind::Enclosed).map(|(span, _)| span)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpanKind {
+    Enclosed,
+    Subgraph,
+}
+
+fn span_blocks(
+    graph: &GenGraph,
+    interval: &TargetInterval,
+    kind: SpanKind,
+) -> PyResult<(EditSpan, HashSet<GraphNode>)> {
+    let is_reverse = reads_reverse(&interval.starts)?;
+    if reads_reverse(&interval.ends)? != is_reverse {
+        return Err(PyValueError::new_err("edit positions mix strands"));
+    }
+    let (starts, ends) = if is_reverse {
+        (&interval.ends, &interval.starts)
+    } else {
+        (&interval.starts, &interval.ends)
+    };
+    let boundary = |positions: &[Position], end: bool| -> PyResult<Vec<Anchor>> {
+        let sentinel = if end {
+            PATH_END_NODE_ID
+        } else {
+            PATH_START_NODE_ID
+        };
+        if kind == SpanKind::Subgraph
+            && let [point] = positions
+            && point.node_id == sentinel
+        {
+            let block = require_blocks(graph, positions)?[0];
+            return Ok(vec![Anchor::start_of(block)]);
+        }
+        if positions.is_empty() || positions.iter().any(|point| is_terminal(point.node_id)) {
             return Err(PyValueError::new_err(
-                "Target sequence is not present in the current graph",
+                "start and end must name bases inside the graph",
             ));
         }
-        let mut coordinate = range.sequence_start;
-        for block in blocks {
-            if graph.edges_directed(block, Incoming).any(|(_, _, edges)| {
-                edges
-                    .iter()
-                    .any(|edge| edge.target_strand != Strand::Forward)
-            }) || graph.edges(block).any(|(_, _, edges)| {
-                edges
-                    .iter()
-                    .any(|edge| edge.source_strand != Strand::Forward)
-            }) {
-                return Err(PyValueError::new_err(
-                    "Target cannot be applied to the current graph orientation",
-                ));
-            }
-            let start = range.sequence_start.max(block.sequence_start);
-            let end = range.sequence_end.min(block.sequence_end);
-            if start != coordinate {
-                return Err(PyValueError::new_err(
-                    "Target sequence is not present in the current graph",
-                ));
-            }
-            let current = GraphNodeSlice {
-                block,
-                start: (start - block.sequence_start) as usize,
-                end: (end - block.sequence_start) as usize,
-                strand: Strand::Forward,
-            };
-            if let Some(previous) = slices.last() {
-                let connected = if previous.block == block {
-                    previous.end == current.start
-                } else {
-                    previous.end == previous.block.length() as usize
-                        && current.start == 0
-                        && follows(graph, previous.block, block)?
-                };
-                if !connected {
-                    return Err(PyValueError::new_err(
-                        "Target is not a connected span in the current graph",
-                    ));
-                }
-            }
-            slices.push(current);
-            coordinate = end;
-        }
-        if coordinate != range.sequence_end {
+        anchors(graph, positions, end)
+    };
+    let starts = boundary(starts, false)?;
+    let ends = boundary(ends, true)?;
+    for start in &starts {
+        adjacent_blocks(graph, start.block, false)?;
+        if ends
+            .iter()
+            .any(|end| start.block == end.block && start.coordinate >= end.coordinate)
+        {
             return Err(PyValueError::new_err(
-                "Target sequence is not present in the current graph",
+                "end must follow or equal start in reading order",
             ));
         }
     }
-    Ok(slices)
+    for end in &ends {
+        adjacent_blocks(graph, end.block, true)?;
+    }
+    // A junction can lead back into the insertion that made it, which is not a route out
+    // of the span.
+    let direct;
+    let graph = if kind == SpanKind::Enclosed {
+        direct = junctions::without_junctions(graph.clone());
+        &direct
+    } else {
+        graph
+    };
+    validate_boundary(graph, &starts, Outgoing, kind)?;
+    validate_boundary(graph, &ends, Incoming, kind)?;
+    let mut blocks = enclosed_blocks(graph, &starts, &ends, true)?;
+    let upstream = enclosed_blocks(graph, &ends, &starts, false)?;
+    match kind {
+        // Edits would cut a side entrance or exit. A standalone subgraph
+        // can simply omit routes that miss either of its boundaries.
+        SpanKind::Enclosed if blocks != upstream => {
+            return Err(PyValueError::new_err(
+                "start and end must enclose every affected route",
+            ));
+        }
+        SpanKind::Subgraph => {
+            blocks.retain(|block| upstream.contains(block));
+            if starts
+                .iter()
+                .chain(&ends)
+                .any(|anchor| !blocks.contains(&anchor.block))
+            {
+                return Err(PyValueError::new_err(
+                    "each subgraph endpoint must be on a route from a start to an end",
+                ));
+            }
+        }
+        SpanKind::Enclosed => {}
+    }
+    Ok((
+        EditSpan {
+            starts,
+            ends,
+            is_reverse,
+        },
+        blocks,
+    ))
 }
 
 /// The locus of a new node's whole sequence, read on the strand it was inserted on.
@@ -1164,22 +1395,6 @@ fn inserted_locus(node_id: HashId, length: i64, is_reverse: bool) -> GraphLocus 
     }
 }
 
-fn describe_range(range: &GraphNode) -> String {
-    format!(
-        "{}:{}-{}",
-        range.node_id, range.sequence_start, range.sequence_end
-    )
-}
-
-fn describe_locus(locus: &GraphLocus) -> String {
-    locus
-        .slices
-        .iter()
-        .map(|slice| describe_range(&slice.block))
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
 /// The sequence as stored in node order. Reverse-strand edits are written reverse complemented so
 /// that reading the edit site on its strand yields `sequence`.
 fn stored_sequence(sequence: &str, is_reverse: bool) -> String {
@@ -1197,155 +1412,66 @@ fn stored_sequence(sequence: &str, is_reverse: bool) -> String {
 /// so the same sequence in the same place is the same node whichever sample writes it: writing it
 /// again, such as after deleting it, reuses the node and the edges already recorded for it
 /// instead of adding another.
-fn inserted_node(
-    conn: &GraphConnection,
-    lefts: &[Anchor],
-    rights: &[Anchor],
-    stored: &str,
-) -> PyResult<(HashId, i64)> {
+fn inserted_node(conn: &GraphConnection, plan: &EditPlan, stored: &str) -> PyResult<(HashId, i64)> {
     let saved = Sequence::new()
         .sequence_type("DNA")
         .sequence(stored)
         .save(conn)
         .map_err(|error| PyRuntimeError::new_err(format!("cannot store sequence: {error}")))?;
-    let node_id = Node::create(
-        conn,
-        &saved.hash,
-        &allele_node_id(lefts, rights, &saved.hash),
-    )
-    .map_err(|error| PyRuntimeError::new_err(format!("cannot create node: {error}")))?;
+    let node_id = Node::create(conn, &saved.hash, &allele_node_id(plan, &saved.hash))
+        .map_err(|error| PyRuntimeError::new_err(format!("cannot create node: {error}")))?;
     Ok((node_id, saved.length))
 }
 
-/// The id of the node holding `sequence_hash` between `starts` and `ends`. Only where it sits and
-/// what it reads matter, so every edit putting the same sequence in the same place shares the
-/// node, whichever sample or tool makes it.
-fn allele_node_id(starts: &[Anchor], ends: &[Anchor], sequence_hash: &Sha256Hash) -> HashId {
-    let describe = |anchors: &[Anchor]| {
-        let mut points = anchors
-            .iter()
-            .map(|anchor| (anchor.block.node_id, anchor.coordinate))
-            .collect::<Vec<_>>();
-        points.sort_unstable();
-        points.dedup();
-        points
-            .iter()
-            .map(|(node_id, coordinate)| format!("{node_id}:{coordinate}"))
+/// The id of the node holding `sequence_hash` at the site of `plan`. Only where it sits and what
+/// it reads matter, so every edit putting the same sequence in the same place shares the node,
+/// whichever sample or tool makes it.
+///
+/// Replacing part of a node puts the sequence where those bases were, whatever was edited beside
+/// them. A whole node, such as an insertion, gives way to its replacement between its neighbors.
+fn allele_node_id(plan: &EditPlan, sequence_hash: &Sha256Hash) -> HashId {
+    let ports = |anchors: &[Anchor]| anchors.iter().map(Anchor::port).collect::<BTreeSet<_>>();
+    let mut sides = [ports(&plan.lefts), ports(&plan.rights)];
+    if let Some(span) = &plan.span {
+        let selected = [ports(&span.starts), ports(&span.ends)];
+        if (0..2).any(|side| !selected[side].is_disjoint(&sides[side])) {
+            sides = selected;
+        }
+    }
+    let [left, right] = sides.map(|side| {
+        side.iter()
+            .map(|port| format!("{}:{}", port.node_id, port.coordinate))
             .collect::<Vec<_>>()
             .join(",")
-    };
-    HashId::convert_str(&format!(
-        "{}|{}|{sequence_hash}",
-        describe(starts),
-        describe(ends)
-    ))
+    });
+    HashId::convert_str(&format!("{left}|{right}|{sequence_hash}"))
 }
 
-/// A node an earlier insertion put on one connection, and nothing else uses.
-struct LoneInsertion {
-    node_id: HashId,
-    /// The ports the insertion leaves from and returns to; one port for an insertion inside a
-    /// node.
-    left: Anchor,
-    right: Anchor,
-    entry_edge: HashId,
-    exit_edge: HashId,
-    entry_rows: Rows,
-    exit_rows: Rows,
-}
-
-/// Finds whether `span` is one whole node with one edge entering it and one leaving it, which no
-/// other edit touches.
+/// Refuses to store a sequence again at a site whose earlier copy has since been edited.
 ///
-/// Such a node is an insertion on a single connection. Inside a node the connection is a loop
-/// through one port, which a deletion edge across the node would leave as a cycle of routing
-/// blocks that reaches the sequence retired at that port again. So the node is taken out and the
-/// connection it interrupted is restored, which also leaves the graph as it was before the
-/// insertion rather than growing it.
-fn lone_insertion(stored: &[AugmentedEdge], span: &EditSpan) -> Option<LoneInsertion> {
-    let node_id = span.start.block.node_id;
-    if span.end.block != span.start.block
-        || span.start.coordinate != 0
-        || span.start.block.sequence_start != 0
-        || span.end.coordinate != span.start.block.sequence_end
-        || is_terminal(node_id)
-    {
-        return None;
-    }
-    let incident = stored
+/// The node id follows from the site and the sequence, so both copies would be one node.
+/// Writing it again would undo or redirect the edits made inside the first copy.
+fn refuse_edited_allele(
+    stored: &[AugmentedEdge],
+    node_id: HashId,
+    additions: &[(EdgeData, i64, i64)],
+) -> PyResult<()> {
+    let rewritten = additions
         .iter()
-        .filter(|row| {
-            row.chromosome_index != PRESERVE_EDIT_SITE_CHROMOSOME_INDEX
-                && (row.edge.source_node_id == node_id || row.edge.target_node_id == node_id)
-        })
-        .collect::<Vec<_>>();
-    let entries = incident
-        .iter()
-        .filter(|row| row.edge.target_node_id == node_id && row.edge.source_node_id != node_id)
-        .collect::<Vec<_>>();
-    let exits = incident
-        .iter()
-        .filter(|row| row.edge.source_node_id == node_id && row.edge.target_node_id != node_id)
-        .collect::<Vec<_>>();
-    let inside = incident.len() - entries.len() - exits.len();
-    let entry_edges = entries
-        .iter()
-        .map(|row| row.edge.id)
+        .map(|(edge, ..)| edge.id_hash())
         .collect::<HashSet<_>>();
-    let exit_edges = exits.iter().map(|row| row.edge.id).collect::<HashSet<_>>();
-    if inside != 0 || entry_edges.len() != 1 || exit_edges.len() != 1 {
-        return None;
+    let edited = stored.iter().any(|row| {
+        is_route(row)
+            && (row.edge.source_node_id == node_id || row.edge.target_node_id == node_id)
+            && !rewritten.contains(&row.edge.id)
+    });
+    if edited {
+        return Err(PyValueError::new_err(
+            "the same sequence was already added at this site and has been edited since. \
+             Edit that copy instead, or add a different sequence",
+        ));
     }
-    let (entry, exit) = (&entries[0].edge, &exits[0].edge);
-    let (left, right) = (Port::source(entry), Port::target(exit));
-    let whole_node =
-        Port::target(entry).coordinate == 0 && Port::source(exit).coordinate == span.end.coordinate;
-    if !whole_node {
-        return None;
-    }
-    let anchor = |port: Port| Anchor {
-        block: GraphNode {
-            node_id: port.node_id,
-            sequence_start: port.coordinate,
-            sequence_end: port.coordinate,
-        },
-        coordinate: port.coordinate,
-    };
-    let rows = |rows: &[&&AugmentedEdge]| {
-        rows.iter()
-            .filter(|row| row.chromosome_index >= 0)
-            .map(|row| row.chromosome_index)
-            .collect::<Rows>()
-    };
-    Some(LoneInsertion {
-        node_id,
-        left: anchor(left),
-        right: anchor(right),
-        entry_edge: entry.id,
-        exit_edge: exit.id,
-        entry_rows: rows(&entries),
-        exit_rows: rows(&exits),
-    })
-}
-
-/// The sequence graph's current path, if it has one.
-fn current_path(conn: &GraphConnection, block_group_id: &HashId) -> PyResult<Option<Path>> {
-    match BlockGroup::get_current_path(conn, block_group_id, None) {
-        Ok(path) => Ok(Some(path)),
-        Err(BlockGroupError::QueryError(QueryError::ResultsNotFound(_))) => Ok(None),
-        Err(error) => Err(block_group_err_to_pyerr(error)),
-    }
-}
-
-/// An edit to splice into a path: the anchors it runs from and to, and the node it reads, or
-/// nothing for a deletion.
-struct PathEdit<'a> {
-    lefts: &'a [Anchor],
-    rights: &'a [Anchor],
-    allele: Option<(HashId, i64)>,
-    /// The entering and leaving edges of a node the edit takes out, which the path drops where it
-    /// reads that node.
-    removed: Option<(HashId, HashId)>,
+    Ok(())
 }
 
 /// A stretch of a path inside one node, from the coordinate its entering edge arrives at to the
@@ -1356,7 +1482,7 @@ struct Stretch {
     exit: i64,
 }
 
-/// Writes the path an edit leaves behind next to the current one, if the path runs through the
+/// Plans the path an edit leaves behind next to the current one, if the path runs through the
 /// edit's anchors.
 ///
 /// The path is a list of edges, so the edit replaces the edges between its anchors with its own.
@@ -1364,30 +1490,16 @@ struct Stretch {
 /// reads and an insertion after it steps to both the arm and the position after it, so the pair
 /// closest together along the path is the one the edit replaces there. Only the path's own edges
 /// are read, so the edit need not lie on a single linear route of the graph.
-fn splice_path(conn: &GraphConnection, path: &Path, edit: &PathEdit<'_>) -> PyResult<()> {
+fn linear_reference(
+    conn: &GraphConnection,
+    path: Path,
+    plan: &EditPlan,
+    edit: &Edit<'_>,
+    allele: Option<(HashId, i64)>,
+) -> Option<(Path, Vec<HashId>)> {
     let edges = Path::edges_for_path(conn, &path.id, None);
     if edges.is_empty() {
-        return Ok(());
-    }
-    if let Some((entry, exit)) = edit.removed {
-        let Some(index) = edges
-            .windows(2)
-            .position(|pair| pair[0].id == entry && pair[1].id == exit)
-        else {
-            return Ok(());
-        };
-        let replacement =
-            new_allele_edges(&edit.lefts[0].port(), &edit.rights[0].port(), edit.allele);
-        return create_path(
-            conn,
-            path,
-            edges[..index]
-                .iter()
-                .map(|edge| edge.id)
-                .chain(replacement)
-                .chain(edges[index + 2..].iter().map(|edge| edge.id))
-                .collect(),
-        );
+        return None;
     }
     let stretches = (0..=edges.len())
         .map(|index| {
@@ -1400,44 +1512,85 @@ fn splice_path(conn: &GraphConnection, path: &Path, edit: &PathEdit<'_>) -> PyRe
             }
         })
         .collect::<Vec<_>>();
-    let holds = |stretch: &Stretch, anchor: &Anchor| {
+    let holds = |stretch: &Stretch, anchor: &Anchor, start: bool| {
+        // At a split, two stretches can touch the same port. Match the one
+        // containing the selected base, so a neighboring insertion survives.
+        if matches!(edit, Edit::Replace { .. } | Edit::Delete { .. }) {
+            let base = anchor.coordinate - i64::from(!start);
+            return stretch.node_id == anchor.block.node_id
+                && (stretch.enter..stretch.exit).contains(&base);
+        }
         stretch.node_id == anchor.block.node_id
             && stretch.enter <= anchor.coordinate
             && anchor.coordinate <= stretch.exit
     };
+    // An edit attached to its neighbors begins on the path edge entering the selected
+    // base, or ends on the one leaving it. Skip arms the edit does not attach to.
+    let ports = |anchors: &[Anchor]| anchors.iter().map(Anchor::port).collect::<BTreeSet<_>>();
+    let (left_ports, right_ports) = (ports(&plan.lefts), ports(&plan.rights));
+    let (lefts, rights) = plan
+        .span
+        .as_ref()
+        .map_or((&plan.lefts, &plan.rights), |span| {
+            (&span.starts, &span.ends)
+        });
+    let attach_left = |index: usize, port: Port| {
+        if left_ports.contains(&port) {
+            return Some((index, port));
+        }
+        let previous = index.checked_sub(1)?;
+        let port = Port::source(&edges[previous]);
+        left_ports.contains(&port).then_some((previous, port))
+    };
+    let attach_right = |index: usize, port: Port| {
+        if right_ports.contains(&port) {
+            return Some((index, port));
+        }
+        let port = Port::target(edges.get(index)?);
+        right_ports.contains(&port).then_some((index + 1, port))
+    };
     let mut candidates = vec![];
-    for left in edit.lefts {
+    for left in lefts {
         for (left_index, left_stretch) in stretches.iter().enumerate() {
-            if !holds(left_stretch, left) {
+            if !holds(left_stretch, left, true) {
                 continue;
             }
-            for right in edit.rights {
+            for right in rights {
                 for (right_index, right_stretch) in stretches.iter().enumerate() {
-                    if holds(right_stretch, right)
+                    // A shortcut and a longer route can share both endpoints. An
+                    // insertion on the shortcut must leave the longer path intact.
+                    if matches!(edit, Edit::Insert { .. }) {
+                        let same_point = left_index == right_index && left.port() == right.port();
+                        let direct_edge = right_index == left_index + 1
+                            && left_stretch.exit == left.coordinate
+                            && right_stretch.enter == right.coordinate;
+                        if !same_point && !direct_edge {
+                            continue;
+                        }
+                    }
+                    if holds(right_stretch, right, false)
                         && (left_index < right_index
                             || (left_index == right_index && left.coordinate <= right.coordinate))
+                        && let Some((first, entry)) = attach_left(left_index, left.port())
+                        && let Some((last, exit)) = attach_right(right_index, right.port())
                     {
                         candidates.push((
                             (right_index - left_index, right.coordinate - left.coordinate),
-                            left_index,
-                            right_index,
-                            left.port(),
-                            right.port(),
+                            first,
+                            last,
+                            entry,
+                            exit,
                         ));
                     }
                 }
             }
         }
     }
-    let Some((_, left_index, right_index, left, right)) =
-        candidates.into_iter().min_by_key(|candidate| candidate.0)
-    else {
-        return Ok(());
-    };
+    let (_, left_index, right_index, left, right) =
+        candidates.into_iter().min_by_key(|candidate| candidate.0)?;
 
-    let replacement = new_allele_edges(&left, &right, edit.allele);
-    create_path(
-        conn,
+    let replacement = new_allele_edges(&left, &right, allele);
+    Some((
         path,
         edges[..left_index]
             .iter()
@@ -1445,7 +1598,7 @@ fn splice_path(conn: &GraphConnection, path: &Path, edit: &PathEdit<'_>) -> PyRe
             .chain(replacement)
             .chain(edges[right_index..].iter().map(|edge| edge.id))
             .collect(),
-    )
+    ))
 }
 
 /// The ids of the edges an edit writes between two ports: the pair around a new node, or the one
@@ -1501,7 +1654,10 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use r#gen::test_helpers::{TestContext, setup_gen_on_disk};
-    use gen_core::{HashId, PATH_END_NODE_ID, PATH_START_NODE_ID, Strand};
+    use gen_core::{
+        HashId, PATH_END_NODE_ID, PATH_START_NODE_ID, PRESERVE_EDIT_SITE_CHROMOSOME_INDEX,
+        RESOLVED_JUNCTION_CHROMOSOME_INDEX, Strand,
+    };
     use gen_models::{
         block_group::{BlockGroup, NewBlockGroup},
         block_group_edge::{BlockGroupEdge, BlockGroupEdgeData},
@@ -1514,13 +1670,13 @@ mod tests {
         sample::{NewSample, Sample},
         sequence::Sequence,
     };
-    use pyo3::{Py, PyErr, PyResult, Python};
+    use pyo3::{PyErr, PyResult, Python};
 
     use crate::python_api::{
         block_group::PySequenceGraph,
         editing::{
-            EditKind, EditMode, EditRequest, InsertSite, SpliceSite, edit_sequence_graph,
-            insert_at_positions, splice_graph,
+            TargetInterval, TargetSite, delete_span, insert_at_positions, replace_span,
+            splice::splice_graph,
         },
         graph_search::PyGraphLocus,
         position::Position,
@@ -1528,6 +1684,15 @@ mod tests {
 
     const START: &str = "start";
     const END: &str = "end";
+
+    impl TargetInterval {
+        fn from_locus(locus: &PyGraphLocus) -> PyResult<Self> {
+            Ok(Self {
+                starts: vec![locus.start()?.position],
+                ends: vec![locus.end()?.position],
+            })
+        }
+    }
 
     /// A sequence graph whose nodes are named by their sequences.
     struct Fixture {
@@ -1554,76 +1719,37 @@ mod tests {
 
         fn insert(
             &self,
-            site: InsertSite<'_>,
+            site: TargetSite<'_>,
             sequence: &str,
             stack: bool,
         ) -> PyResult<GraphLocus> {
-            self.insert_with(site, sequence, EditMode { stack })
-        }
-
-        fn insert_with(
-            &self,
-            site: InsertSite<'_>,
-            sequence: &str,
-            mode: EditMode,
-        ) -> PyResult<GraphLocus> {
             Python::initialize();
-            insert_at_positions(&self.graph, &site, sequence, None, mode)
+            insert_at_positions(&self.graph, site, sequence, stack)
         }
 
-        /// Replaces or deletes the sequence of `locus`, passed in as a Python `Locus`.
         fn edit(
             &self,
             locus: GraphLocus,
-            kind: EditKind,
-            sequence: &str,
+            replacement: Option<&str>,
         ) -> PyResult<Option<GraphLocus>> {
-            self.edit_with(locus, kind, sequence, EditMode::default())
+            self.edit_with(locus, replacement, false)
         }
 
-        /// Like `edit`, with the stacking and path switches given.
         fn edit_with(
             &self,
             locus: GraphLocus,
-            kind: EditKind,
-            sequence: &str,
-            mode: EditMode,
+            replacement: Option<&str>,
+            stack: bool,
         ) -> PyResult<Option<GraphLocus>> {
             Python::initialize();
-            Python::attach(|python| {
-                let locus = Py::new(python, PyGraphLocus::from_locus(locus))
-                    .expect("should wrap the locus");
-                edit_sequence_graph(
-                    &self.graph,
-                    locus.bind(python).as_any(),
-                    &EditRequest {
-                        kind,
-                        sequence,
-                        message: None,
-                        mode,
-                    },
-                )
-            })
-        }
-
-        /// Replaces the sequence of `locus` as a stacked alternative.
-        fn edit_stacked(&self, locus: GraphLocus, sequence: &str) -> PyResult<GraphLocus> {
-            Python::initialize();
-            Python::attach(|python| {
-                let locus = Py::new(python, PyGraphLocus::from_locus(locus))
-                    .expect("should wrap the locus");
-                edit_sequence_graph(
-                    &self.graph,
-                    locus.bind(python).as_any(),
-                    &EditRequest {
-                        kind: EditKind::Replace,
-                        sequence,
-                        message: None,
-                        mode: EditMode { stack: true },
-                    },
-                )
-                .map(|inserted| inserted.expect("should return the replacement"))
-            })
+            let interval = TargetInterval::from_locus(&PyGraphLocus::from_locus(locus))?;
+            match replacement {
+                Some(sequence) => replace_span(&self.graph, interval, sequence, stack).map(Some),
+                None => {
+                    delete_span(&self.graph, interval, stack)?;
+                    Ok(None)
+                }
+            }
         }
 
         fn sequences(&self) -> HashSet<String> {
@@ -1634,6 +1760,35 @@ mod tests {
                 true,
             )
             .expect("should read sequences")
+        }
+
+        /// Stores the rows of a deletion that shares its ports with the routes beside it, which
+        /// is how other writers than the Python edits record one.
+        fn store_deletion(&self, node: &str, start: i64, end: i64) {
+            let conn = self.context.graph().conn();
+            let node_id = self.nodes[node];
+            let rows = [
+                (start, start, PRESERVE_EDIT_SITE_CHROMOSOME_INDEX),
+                (start, end, 0),
+                (end, end, PRESERVE_EDIT_SITE_CHROMOSOME_INDEX),
+            ]
+            .map(|(source, target, chromosome_index)| BlockGroupEdgeData {
+                block_group_id: self.graph.id,
+                edge_id: Edge::create(
+                    conn,
+                    node_id,
+                    source,
+                    Strand::Forward,
+                    node_id,
+                    target,
+                    Strand::Forward,
+                )
+                .expect("should create edge")
+                .id,
+                chromosome_index,
+                phased: 0,
+            });
+            BlockGroupEdge::bulk_create(conn, &rows);
         }
 
         fn path_sequence(&self) -> String {
@@ -1776,6 +1931,35 @@ mod tests {
     }
 
     #[test]
+    fn test_splice_relabel_preserves_sequence_hash_and_coordinates() {
+        let fixture = fixture(&[(START, "ACGT", 0), ("ACGT", END, 0)], &["ACGT"]);
+        let interval = TargetInterval {
+            starts: vec![fixture.position("ACGT", 1)],
+            ends: vec![fixture.position("ACGT", 2)],
+        };
+        let site = TargetSite::Before(&[fixture.position(END, 0)]);
+        splice_graph(&fixture.graph, &fixture.graph, Some(&interval), site, false)
+            .expect("should append a copy of the middle bases");
+        let conn = fixture.context.graph().conn();
+        let path = BlockGroup::get_current_path(conn, &fixture.graph.id, None)
+            .expect("should find the updated path");
+        let edges = Path::edges_for_path(conn, &path.id, None);
+        let original = fixture.nodes["ACGT"];
+        let copy = edges[1].target_node_id;
+        assert_ne!(original, copy);
+        assert_eq!(edges[2].source_node_id, copy);
+        assert_eq!(
+            (edges[1].target_coordinate, edges[2].source_coordinate),
+            (1, 3)
+        );
+        let nodes = Node::select(conn)
+            .query_by_ids([original, copy])
+            .expect("should load both nodes");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].sequence_hash, nodes[1].sequence_hash);
+    }
+
+    #[test]
     fn test_substitution_boundary_indexes() {
         for stack in [false, true] {
             let fixture = bubble();
@@ -1790,7 +1974,7 @@ mod tests {
             let original = stored();
             let left = fixture.position("ABCD", 3);
             let right = fixture.position("MNOP", 0);
-            let site = SpliceSite::Between {
+            let site = TargetSite::Between {
                 after: &[left],
                 before: &[right],
             };
@@ -1800,14 +1984,16 @@ mod tests {
                 &[(START, "TT", 0), ("TT", END, 0)],
                 &["TT"],
             );
-            splice_graph(graph, &insert.graph, &site, EditMode { stack }, false)
+            splice_graph(graph, &insert.graph, None, site, stack)
                 .expect("should splice across the bubble");
             let rows = stored();
             let mut junctions = 0;
             let mut boundaries = 0;
             for row in rows {
                 let edge = &row.edge;
-                if edge.source_node_id != left.node_id && edge.target_node_id != right.node_id {
+                let elsewhere =
+                    edge.source_node_id != left.node_id && edge.target_node_id != right.node_id;
+                if elsewhere || row.chromosome_index == RESOLVED_JUNCTION_CHROMOSOME_INDEX {
                     continue;
                 }
                 if let Some(previous) = original.iter().find(|old| old.edge.id == edge.id) {
@@ -1988,7 +2174,7 @@ for annotation in annotations:
     assert annotation.locus is not None
     assert len(annotation.locus) == len(annotation) == 3
     assert len(annotation.locus.sequence) == 3
-    assert len(annotation.locus.start().node.sequence) >= 3
+    assert len(annotation.locus.start.node.sequence) >= 3
 assert any(annotation.metadata for annotation in annotations)
 "#,
                 "AAACCCGGGTTTAAACCCGGGTTT",
@@ -2000,13 +2186,12 @@ assert any(annotation.metadata for annotation in annotations)
             run_edit_test(
                 r#"
 annotation = next(item for item in graph.annotations if item.name == 'second')
-before = annotation.locus
 locus = annotation.locus
 [whole] = graph.search('AAACCCGGGTTTAAACCCGGGTTT', sequence_kind='exact')
-graph.insert('AG', after=whole.start())
-assert annotation.locus == before
-assert next(item for item in graph.annotations if item.id == annotation.id).locus == before
-graph.delete(locus)
+graph.insert('AG', after=whole.start)
+assert annotation.locus == locus
+assert next(item for item in graph.annotations if item.id == annotation.id).locus == locus
+graph.delete((locus.start, locus.end))
 "#,
                 "AAGAACCCGGGAAACCCGGGTTT",
             );
@@ -2017,7 +2202,7 @@ graph.delete(locus)
             run_edit_test(
                 r#"
 for annotation in graph.annotations:
-    graph.delete(annotation.locus)
+    graph.delete((annotation.locus.start, annotation.locus.end))
 "#,
                 "AAAGGGAAAGGGTTT",
             );
@@ -2028,12 +2213,12 @@ for annotation in graph.annotations:
             run_edit_test(
                 r#"
 target = graph.search('CCCGGG', sequence_kind='exact')[0]
-inserted = graph.replace(target, 'ATGC')
+inserted = graph.replace((target.start, target.end), 'ATGC').locus
 assert len(inserted) == 4
-middle = graph.insert('TT', after=inserted.slice(1, 2).start())
+middle = graph.insert('TT', after=inserted.slice(1, 2).start).locus
 assert len(middle) == 2
-graph.delete(middle)
-graph.insert('C', after=inserted.end())
+graph.delete((middle.start, middle.end))
+graph.insert('C', after=inserted.end)
 "#,
                 "AAAATGCCTTTAAACCCGGGTTT",
             );
@@ -2045,11 +2230,11 @@ graph.insert('C', after=inserted.end())
                 r#"
 annotation = next(item for item in graph.annotations if item.name == 'reverse')
 assert annotation.locus.strand == '-'
-inserted = graph.replace(annotation, 'AGT')
+inserted = graph.replace((annotation.locus.start, annotation.locus.end), 'AGT').locus
 assert inserted.strand == '-'
-assert inserted.start().offset == 2
-assert inserted.end().offset == 0
-graph.delete(inserted.slice(0, 1))
+assert inserted.start.offset == 2
+assert inserted.end.offset == 0
+graph.delete((inserted[0], inserted[0]))
 "#,
                 "AAACCCGGGTTTAAAACGGGTTT",
             );
@@ -2060,12 +2245,12 @@ graph.delete(inserted.slice(0, 1))
             run_edit_test(
                 r#"
 annotation = next(item for item in graph.annotations if item.name == 'first')
-graph.delete(annotation)
+graph.delete((annotation.locus.start, annotation.locus.end))
 count = len(repo.get_operations())
 try:
-    graph.delete(annotation)
+    graph.delete((annotation.locus.start, annotation.locus.end))
 except ValueError as error:
-    assert 'not present' in str(error)
+    assert 'invalid position' in str(error)
 else:
     assert False, 'deleted target must fail'
 assert len(repo.get_operations()) == count
@@ -2079,11 +2264,11 @@ assert len(repo.get_operations()) == count
             run_edit_test(
                 r#"
 count = len(repo.get_operations())
-graph.delete('edits:3-6')
+graph.delete((graph[3], graph[5]))
 assert len(repo.get_operations()) == count + 1
-inserted = graph.replace('edits:9-12', 'GA')
+inserted = graph.replace((graph[9], graph[11]), 'GA').locus
 assert len(repo.get_operations()) == count + 2
-graph.insert('C', before=inserted.start())
+graph.insert('C', before=inserted.start)
 assert len(repo.get_operations()) == count + 3
 "#,
                 // 'edits:9-12' resolves against the path after the first delete.
@@ -2098,10 +2283,10 @@ assert len(repo.get_operations()) == count + 3
 annotation = next(item for item in graph.annotations if item.name == 'first')
 count = len(repo.get_operations())
 child = sample.copy('child')
-inserted = child[0].replace(annotation, 'ATGC')
+inserted = child[0].replace((annotation.locus.start, annotation.locus.end), 'ATGC').locus
 assert len(inserted) == 4
 assert len(repo.get_operations()) == count + 2
-child[0].delete(inserted)
+child[0].delete((inserted.start, inserted.end))
 assert len(repo.get_operations()) == count + 3
 assert child[0].search('AAAGGGTTT', sequence_kind='exact')
 "#,
@@ -2114,25 +2299,25 @@ assert child[0].search('AAAGGGTTT', sequence_kind='exact')
             run_edit_test(
                 r#"
 [whole] = graph.search('AAACCCGGGTTTAAACCCGGGTTT', sequence_kind='exact')
-graph.delete(whole.slice(3, 6))
-graph.delete(whole.slice(6, 9))
-graph.delete(whole.slice(0, 3))
-graph.delete(whole.slice(21, 24))
-graph.insert('AG', before=whole.slice(9, 10).start())
-graph.insert('TC', after=whole.slice(20, 21).start())
+graph.delete((whole[3], whole[5]))
+graph.delete((whole[6], whole[8]))
+graph.delete((whole[0], whole[2]))
+graph.delete((whole[21], whole[23]))
+graph.insert('AG', before=whole.slice(9, 10).start)
+graph.insert('TC', after=whole.slice(20, 21).start)
 "#,
                 "AGTTTAAACCCGGGTC",
             );
         }
 
         #[test]
-        fn test_edit_deleted_interior_and_invalid_targets_fail() {
+        fn test_edit_accepts_deleted_interior_but_rejects_missing_endpoints() {
             run_edit_test(
                 r#"
 whole = graph.search('AAACCCGGGTTTAAACCCGGGTTT', sequence_kind='exact')[0]
-graph.delete(whole.slice(3, 6))
+graph.delete((whole[3], whole[5]))
 count = len(repo.get_operations())
-for target in [whole.slice(2, 7), whole.slice(4, 5), 'edits:50-60', 123]:
+for target in [(whole[4], whole[4]), 'edits:50-60', 123]:
     try:
         graph.delete(target)
     except (ValueError, TypeError):
@@ -2140,8 +2325,10 @@ for target in [whole.slice(2, 7), whole.slice(4, 5), 'edits:50-60', 123]:
     else:
         assert False, 'invalid target must fail'
 assert len(repo.get_operations()) == count
+graph.delete((whole[2], whole[6]))
+assert len(repo.get_operations()) == count + 1
 "#,
-                "AAAGGGTTTAAACCCGGGTTT",
+                "AAGGTTTAAACCCGGGTTT",
             );
         }
 
@@ -2150,9 +2337,9 @@ assert len(repo.get_operations()) == count
         fn test_edit_bases_next_to_an_earlier_deletion() {
             run_edit_test(
                 r#"
-graph.delete('edits:3-6')
-graph.replace('edits:3-4', 'T')
-graph.replace('edits:2-3', 'C')
+graph.delete((graph[3], graph[5]))
+graph.replace((graph[3], graph[3]), 'T')
+graph.replace((graph[2], graph[2]), 'C')
 "#,
                 "AACTGGTTTAAACCCGGGTTT",
             );
@@ -2165,8 +2352,8 @@ graph.replace('edits:2-3', 'C')
 [whole] = graph.search('AAACCCGGGTTTAAACCCGGGTTT', sequence_kind='exact')
 count = len(repo.get_operations())
 for _ in range(3):
-    inserted = graph.insert('AG', after=whole.slice(2, 3).start())
-    graph.delete(inserted)
+    inserted = graph.insert('AG', after=whole.slice(2, 3).start).locus
+    graph.delete((inserted.start, inserted.end))
 assert len(repo.get_operations()) == count + 6
 "#,
                 "AAACCCGGGTTTAAACCCGGGTTT",
@@ -2178,10 +2365,11 @@ assert len(repo.get_operations()) == count + 6
             run_edit_test(
                 r#"
 [whole] = graph.search('AAACCCGGGTTTAAACCCGGGTTT', sequence_kind='exact')
-graph.insert('AG', after=whole.slice(2, 3).start())
+graph.insert('AG', after=whole.slice(2, 3).start)
 target = graph.search('AAGCC', sequence_kind='exact')[0]
 assert len({target[index].node for index in range(len(target))}) == 3
-inserted = graph.replace(target.reverse_complement(), 'TCA')
+reverse = target.reverse_complement()
+inserted = graph.replace((reverse.start, reverse.end), 'TCA').locus
 assert len(inserted) == 3
 "#,
                 "AATGACGGGTTTAAACCCGGGTTT",
@@ -2192,8 +2380,8 @@ assert len(inserted) == 3
         fn test_edit_entire_graph_and_inserted_locus() {
             run_edit_test(
                 r#"
-inserted = graph.replace('edits', 'AGTC')
-graph.delete(inserted)
+inserted = graph.replace((graph[0], graph[-1]), 'AGTC').locus
+graph.delete((inserted.start, inserted.end))
 "#,
                 "",
             );
@@ -2203,7 +2391,8 @@ graph.delete(inserted)
         fn test_edit_annotation_region_uses_resolved_offsets() {
             run_edit_test(
                 r#"
-graph.delete('second:1-2')
+site = graph.region('second:1-2')
+graph.delete((site.start, site.end))
 "#,
                 "AAACCCGGGTTAAACCCGGGTTT",
             );
@@ -2215,7 +2404,7 @@ graph.delete('second:1-2')
                 r#"
 count = len(repo.get_operations())
 try:
-    graph.delete('second:0-100')
+    graph.region('second:0-100')
 except ValueError:
     pass
 else:
@@ -2229,13 +2418,18 @@ assert len(repo.get_operations()) == count
 
     /// Deletion and replacement boundaries shared by several library routes.
     mod junction_edits {
-        use gen_core::Strand;
+        use std::collections::BTreeSet;
+
+        use gen_core::{PRESERVE_EDIT_SITE_CHROMOSOME_INDEX, Strand};
         use gen_graph::{GraphNode, GraphNodeSlice};
-        use gen_models::locus::GraphLocus;
+        use gen_models::{block_group_edge::BlockGroupEdge, locus::GraphLocus};
 
         use super::{END, Fixture, START, dna_bubble, error_message, fixture, strings};
         use crate::python_api::{
-            editing::{EditKind, EditMode, EditRequest, InsertSite, apply_edit},
+            editing::{
+                TargetSite::{After, Before, Between},
+                junctions,
+            },
             locus::GraphLocusExt as _,
         };
 
@@ -2255,9 +2449,110 @@ assert len(repo.get_operations()) == count
         }
 
         #[test]
+        fn test_resolve_prefix_replaces_live_legs_with_a_stored_bypass() {
+            let fixture = fixture(&[(START, "AACC", 0), ("AACC", END, 0)], &["AACC"]);
+            fixture.store_deletion("AACC", 0, 2);
+            let start = fixture.position(START, 0);
+            let rows = || {
+                BlockGroupEdge::edges_for_block_group(
+                    fixture.context.graph().conn(),
+                    &fixture.graph.id,
+                    None,
+                )
+            };
+            let legs = rows()
+                .into_iter()
+                .filter(|row| {
+                    row.edge.target_node_id == fixture.nodes["AACC"]
+                        && row.chromosome_index != PRESERVE_EDIT_SITE_CHROMOSOME_INDEX
+                })
+                .map(|row| row.edge.id)
+                .collect::<BTreeSet<_>>();
+            assert_eq!(legs.len(), 2);
+
+            let count = junctions::resolve(&fixture.graph, &[start], &[], None)
+                .expect("should resolve the first junction");
+            assert_eq!(count, 1);
+            let stored = rows();
+            assert!(stored.iter().all(|row| !legs.contains(&row.edge.id)
+                || row.chromosome_index == PRESERVE_EDIT_SITE_CHROMOSOME_INDEX));
+            assert!(
+                stored
+                    .iter()
+                    .any(|row| row.edge.source_node_id == start.node_id
+                        && row.edge.target_node_id == fixture.nodes["AACC"]
+                        && row.edge.target_coordinate == 2
+                        && row.chromosome_index != PRESERVE_EDIT_SITE_CHROMOSOME_INDEX)
+            );
+            assert_eq!(fixture.sequences(), strings(&["CC"]));
+
+            let site = Between {
+                after: &[start],
+                before: &[fixture.position("AACC", 2)],
+            };
+            fixture
+                .insert(site, "N", false)
+                .unwrap_or_else(|error| panic!("{}", error_message(error)));
+            assert_eq!(fixture.sequences(), strings(&["NCC"]));
+        }
+
+        #[test]
+        fn test_deleting_an_alternative_keeps_the_sibling_on_the_exit_chromosome() {
+            let fixture = fixture(
+                &[
+                    (START, "AA", 0),
+                    ("AA", "CC", -3),
+                    ("AA", "GG", 0),
+                    ("CC", "TT", 0),
+                    ("GG", "TT", 0),
+                    ("TT", END, 0),
+                ],
+                &["AA", "GG", "TT"],
+            );
+            fixture
+                .edit(target(&fixture, "CC", 0, 2), None)
+                .unwrap_or_else(|error| panic!("{}", error_message(error)));
+
+            assert_eq!(fixture.sequences(), strings(&["AAGGTT", "AATT"]));
+            assert_eq!(fixture.path_sequence(), "AAGGTT");
+        }
+
+        #[test]
+        fn test_removing_a_whole_node_restores_rows_from_both_connections() {
+            let fixture = fixture(
+                &[
+                    (START, "AA", 0),
+                    ("AA", "CC", 0),
+                    ("AA", "CC", 1),
+                    ("CC", "TT", 1),
+                    ("CC", "TT", 2),
+                    ("TT", END, 0),
+                ],
+                &["AA", "CC", "TT"],
+            );
+            fixture
+                .edit(target(&fixture, "CC", 0, 2), None)
+                .unwrap_or_else(|error| panic!("{}", error_message(error)));
+            let indexes = BlockGroupEdge::edges_for_block_group(
+                fixture.context.graph().conn(),
+                &fixture.graph.id,
+                None,
+            )
+            .into_iter()
+            .filter(|row| {
+                row.edge.source_node_id == fixture.nodes["AA"]
+                    && row.edge.target_node_id == fixture.nodes["TT"]
+            })
+            .map(|row| row.chromosome_index)
+            .collect::<BTreeSet<_>>();
+            assert_eq!(indexes, BTreeSet::from([0, 1, 2]));
+            assert_eq!(fixture.path_sequence(), "AATT");
+        }
+
+        #[test]
         #[ignore = "Needs Path::validate_ordered_edges to accept edges that meet at the same coordinate; that relaxation is a separate PR. Re-enable when it lands."]
         fn test_delete_and_replace_at_a_heterozygous_join_on_both_strands() {
-            for kind in [EditKind::Delete, EditKind::Replace] {
+            for sequence in [None, Some("AG")] {
                 for reverse in [false, true] {
                     let fixture = dna_bubble();
                     let locus = target(&fixture, "CAAT", 0, 2);
@@ -2266,7 +2561,7 @@ assert len(repo.get_operations()) == count
                     } else {
                         locus
                     };
-                    let replacement = if kind == EditKind::Delete {
+                    let replacement = if sequence.is_none() {
                         ""
                     } else if reverse {
                         "CT"
@@ -2274,7 +2569,7 @@ assert len(repo.get_operations()) == count
                         "AG"
                     };
                     fixture
-                        .edit(locus, kind, "AG")
+                        .edit(locus, sequence)
                         .unwrap_or_else(|error| panic!("{}", error_message(error)));
                     assert_eq!(
                         fixture.sequences(),
@@ -2291,7 +2586,7 @@ assert len(repo.get_operations()) == count
         #[test]
         #[ignore = "Needs Path::validate_ordered_edges to accept edges that meet at the same coordinate; that relaxation is a separate PR. Re-enable when it lands."]
         fn test_junction_edits_preserve_stacked_routes_and_unrelated_alternatives() {
-            for kind in [EditKind::Delete, EditKind::Replace] {
+            for sequence in [None, Some("ATAT")] {
                 for stack in [false, true] {
                     let fixture = fixture(
                         &[
@@ -2310,23 +2605,10 @@ assert len(repo.get_operations()) == count
                         ],
                         &["AAAA", "GGGG", "TTTT"],
                     );
-                    let replacement = if kind == EditKind::Replace {
-                        "ATAT"
-                    } else {
-                        ""
-                    };
-                    apply_edit(
-                        &fixture.context,
-                        &fixture.graph.id,
-                        &target(&fixture, "GGGG", 0, 4),
-                        &EditRequest {
-                            kind,
-                            sequence: replacement,
-                            message: None,
-                            mode: EditMode { stack },
-                        },
-                    )
-                    .unwrap_or_else(|error| panic!("{}", error_message(error)));
+                    let replacement = sequence.unwrap_or_default();
+                    fixture
+                        .edit_with(target(&fixture, "GGGG", 0, 4), sequence, stack)
+                        .unwrap_or_else(|error| panic!("{}", error_message(error)));
                     let mut expected = strings(&[]);
                     for left in ["AAAA", "CCCC"] {
                         for right in ["TTTT", "CTCT"] {
@@ -2348,7 +2630,7 @@ assert len(repo.get_operations()) == count
                     );
                     if stack {
                         fixture
-                            .edit(target(&fixture, "GGGG", 0, 4), EditKind::Replace, "TATA")
+                            .edit(target(&fixture, "GGGG", 0, 4), Some("TATA"))
                             .unwrap_or_else(|error| panic!("{}", error_message(error)));
                         expected.retain(|sequence| !sequence.contains("GGGG"));
                         for left in ["AAAA", "CCCC"] {
@@ -2366,7 +2648,7 @@ assert len(repo.get_operations()) == count
         #[test]
         #[ignore = "Needs Path::validate_ordered_edges to accept edges that meet at the same coordinate; that relaxation is a separate PR. Re-enable when it lands."]
         fn test_delete_and_replace_at_a_join_allow_followup_insertions() {
-            for kind in [EditKind::Delete, EditKind::Replace] {
+            for sequence in [None, Some("ATAT")] {
                 let fixture = fixture(
                     &[
                         (START, "TTTTTTTTTT", -3),
@@ -2377,13 +2659,9 @@ assert len(repo.get_operations()) == count
                     ],
                     &["TTTTTTTTTT", "GGGGGAAAAA"],
                 );
-                let replacement = if kind == EditKind::Replace {
-                    "ATAT"
-                } else {
-                    ""
-                };
+                let replacement = sequence.unwrap_or_default();
                 fixture
-                    .edit(target(&fixture, "GGGGGAAAAA", 0, 5), kind, replacement)
+                    .edit(target(&fixture, "GGGGGAAAAA", 0, 5), sequence)
                     .unwrap_or_else(|error| panic!("{}", error_message(error)));
                 assert_eq!(
                     fixture.sequences(),
@@ -2397,18 +2675,10 @@ assert len(repo.get_operations()) == count
                     format!("TTTTTTTTTT{replacement}AAAAA")
                 );
                 fixture
-                    .insert(
-                        InsertSite::Before(&[fixture.position("GGGGGAAAAA", 5)]),
-                        "CG",
-                        false,
-                    )
+                    .insert(Before(&[fixture.position("GGGGGAAAAA", 5)]), "CG", false)
                     .unwrap_or_else(|error| panic!("{}", error_message(error)));
                 fixture
-                    .insert(
-                        InsertSite::After(&[fixture.position("TTTTTTTTTT", 9)]),
-                        "AC",
-                        false,
-                    )
+                    .insert(After(&[fixture.position("TTTTTTTTTT", 9)]), "AC", false)
                     .unwrap_or_else(|error| panic!("{}", error_message(error)));
                 assert_eq!(
                     fixture.sequences(),
@@ -2423,7 +2693,7 @@ assert len(repo.get_operations()) == count
         #[test]
         #[ignore = "Needs Path::validate_ordered_edges to accept edges that meet at the same coordinate; that relaxation is a separate PR. Re-enable when it lands."]
         fn test_delete_and_replace_at_a_fork_keep_every_successor() {
-            for kind in [EditKind::Delete, EditKind::Replace] {
+            for sequence in [None, Some("ATAT")] {
                 let fixture = fixture(
                     &[
                         (START, "AAAAAGGGGG", -3),
@@ -2434,13 +2704,9 @@ assert len(repo.get_operations()) == count
                     ],
                     &["AAAAAGGGGG", "TTTTTTTTTT"],
                 );
-                let replacement = if kind == EditKind::Replace {
-                    "ATAT"
-                } else {
-                    ""
-                };
+                let replacement = sequence.unwrap_or_default();
                 fixture
-                    .edit(target(&fixture, "AAAAAGGGGG", 5, 10), kind, replacement)
+                    .edit(target(&fixture, "AAAAAGGGGG", 5, 10), sequence)
                     .unwrap_or_else(|error| panic!("{}", error_message(error)));
                 assert_eq!(
                     fixture.sequences(),
@@ -2454,11 +2720,7 @@ assert len(repo.get_operations()) == count
                     format!("AAAAA{replacement}TTTTTTTTTT")
                 );
                 fixture
-                    .insert(
-                        InsertSite::After(&[fixture.position("AAAAAGGGGG", 4)]),
-                        "CG",
-                        false,
-                    )
+                    .insert(After(&[fixture.position("AAAAAGGGGG", 4)]), "CG", false)
                     .unwrap_or_else(|error| panic!("{}", error_message(error)));
                 assert_eq!(
                     fixture.sequences(),
@@ -2477,7 +2739,15 @@ assert len(repo.get_operations()) == count
         use gen_graph::{GenGraph, GraphEdge, GraphNode, GraphNodeSlice};
         use gen_models::locus::GraphLocus;
 
-        use crate::python_api::editing::{Rows, locate_span};
+        use crate::python_api::{
+            editing::{Rows, TargetInterval, interval_plan, locate_span},
+            graph_search::PyGraphLocus,
+        };
+
+        fn interval(locus: GraphLocus) -> TargetInterval {
+            TargetInterval::from_locus(&PyGraphLocus::from_locus(locus))
+                .expect("should have endpoints")
+        }
 
         fn graph_node(name: &str, start: i64, end: i64) -> GraphNode {
             GraphNode {
@@ -2510,7 +2780,7 @@ assert len(repo.get_operations()) == count
                 )],
             };
             assert!(
-                locate_span(&graph, &locus).is_err(),
+                locate_span(&graph, &interval(locus)).is_err(),
                 "coverage alone must not establish connectivity"
             );
         }
@@ -2529,12 +2799,13 @@ assert len(repo.get_operations()) == count
                 slices: vec![GraphNodeSlice::full(target, Strand::Forward)],
             };
 
-            let span = locate_span(&graph, &locus).expect("should locate a whole-node span");
+            let span =
+                locate_span(&graph, &interval(locus)).expect("should locate a whole-node span");
 
-            assert_eq!(span.start.block, target);
-            assert_eq!(span.start.coordinate, 0);
-            assert_eq!(span.end.block, target);
-            assert_eq!(span.end.coordinate, 10);
+            assert_eq!(span.starts[0].block, target);
+            assert_eq!(span.starts[0].coordinate, 0);
+            assert_eq!(span.ends[0].block, target);
+            assert_eq!(span.ends[0].coordinate, 10);
         }
 
         #[test]
@@ -2555,9 +2826,15 @@ assert len(repo.get_operations()) == count
             };
 
             graph.add_edge(target, graph_node("right", 0, 10), vec![forward_edge()]);
-            let span = locate_span(&graph, &locus).expect("should locate a whole-block span");
+            let span =
+                locate_span(&graph, &interval(locus)).expect("should locate a whole-block span");
 
-            assert_eq!(span.entry_rows, Rows::from([2]));
+            assert_eq!(
+                interval_plan(&graph, span, false)
+                    .expect("should plan the span")
+                    .entry_rows,
+                vec![Rows::from([2])]
+            );
         }
 
         #[test]
@@ -2578,7 +2855,7 @@ assert len(repo.get_operations()) == count
                 )],
             };
             assert!(
-                locate_span(&graph, &locus).is_err(),
+                locate_span(&graph, &interval(locus)).is_err(),
                 "unsupported graph orientation must fail before mutation"
             );
         }
@@ -2595,7 +2872,7 @@ assert len(repo.get_operations()) == count
 
         use super::{END, Fixture, START, bubble, error_message, fixture, strings};
         use crate::python_api::{
-            editing::{EditKind, EditMode, InsertSite},
+            editing::TargetSite::{After, Before},
             position::{Position, step},
         };
 
@@ -2624,17 +2901,17 @@ assert len(repo.get_operations()) == count
         }
 
         #[test]
-        fn test_stacked_insertions_at_one_point_spell_both_orders() {
+        fn test_stacked_insertions_at_one_point_join_current_neighbors() {
             let fixture = single_node();
             for sequence in ["GG", "TT"] {
                 fixture
-                    .insert(InsertSite::After(&after(&fixture, 2)), sequence, true)
+                    .insert(After(&after(&fixture, 2)), sequence, true)
                     .unwrap_or_else(|error| panic!("{}", error_message(error)));
             }
 
             assert_eq!(
                 fixture.sequences(),
-                strings(&["AAACCC", "AAAGGCCC", "AAATTCCC", "AAAGGTTCCC", "AAATTGGCCC"])
+                strings(&["AAACCC", "AAAGGCCC", "AAATTCCC", "AAATTGGCCC"])
             );
             assert_eq!(fixture.path_sequence(), "AAACCC");
         }
@@ -2643,17 +2920,17 @@ assert len(repo.get_operations()) == count
         fn test_repeated_insertions_at_one_point_stay_on_one_route() {
             let fixture = single_node();
             fixture
-                .insert(InsertSite::After(&after(&fixture, 2)), "GG", false)
+                .insert(After(&after(&fixture, 2)), "GG", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             let second = fixture
-                .insert(InsertSite::After(&after(&fixture, 2)), "TT", false)
+                .insert(After(&after(&fixture, 2)), "TT", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["AAATTGGCCC"]));
             assert_eq!(fixture.path_sequence(), "AAATTGGCCC");
 
             fixture
-                .edit(second, EditKind::Replace, "CA")
+                .edit(second, Some("CA"))
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             assert_eq!(fixture.sequences(), strings(&["AAACAGGCCC"]));
             assert_eq!(fixture.path_sequence(), "AAACAGGCCC");
@@ -2663,18 +2940,18 @@ assert len(repo.get_operations()) == count
         fn test_replacing_and_deleting_an_insertion_inside_a_node_restores_its_site() {
             let fixture = single_node();
             let inserted = fixture
-                .insert(InsertSite::After(&after(&fixture, 2)), "GG", false)
+                .insert(After(&after(&fixture, 2)), "GG", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             let replacement = fixture
-                .edit(inserted, EditKind::Replace, "TT")
+                .edit(inserted, Some("TT"))
                 .unwrap_or_else(|error| panic!("{}", error_message(error)))
                 .expect("should return the replacement");
             assert_eq!(fixture.sequences(), strings(&["AAATTCCC"]));
             assert_eq!(fixture.path_sequence(), "AAATTCCC");
 
             fixture
-                .edit(replacement, EditKind::Delete, "")
+                .edit(replacement, None)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             assert_eq!(fixture.sequences(), strings(&["AAACCC"]));
             assert_eq!(fixture.path_sequence(), "AAACCC");
@@ -2684,7 +2961,7 @@ assert len(repo.get_operations()) == count
         fn test_replacing_part_of_an_inserted_node_keeps_the_rest() {
             let fixture = single_node();
             let inserted = fixture
-                .insert(InsertSite::After(&after(&fixture, 2)), "GGTT", false)
+                .insert(After(&after(&fixture, 2)), "GGTT", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             let node_id = inserted.slices[0].block.node_id;
             let middle = GraphLocus {
@@ -2701,7 +2978,7 @@ assert len(repo.get_operations()) == count
             };
 
             fixture
-                .edit(middle, EditKind::Replace, "C")
+                .edit(middle, Some("C"))
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["AAAGCTCCC"]));
@@ -2712,11 +2989,11 @@ assert len(repo.get_operations()) == count
         fn test_a_target_across_a_stacked_split_is_one_connected_span() {
             let fixture = single_node();
             fixture
-                .insert(InsertSite::After(&after(&fixture, 2)), "GG", true)
+                .insert(After(&after(&fixture, 2)), "GG", true)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             fixture
-                .edit(slice(&fixture, "AAACCC", 2, 4), EditKind::Replace, "TT")
+                .edit(slice(&fixture, "AAACCC", 2, 4), Some("TT"))
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["AATTCC"]));
@@ -2724,19 +3001,16 @@ assert len(repo.get_operations()) == count
         }
 
         #[test]
-        fn test_a_target_across_a_retired_split_is_not_connected() {
+        fn test_a_target_across_a_retired_split_includes_the_insertion() {
             let fixture = single_node();
             fixture
-                .insert(InsertSite::After(&after(&fixture, 2)), "GG", false)
+                .insert(After(&after(&fixture, 2)), "GG", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
-
-            let Err(error) = fixture.edit(slice(&fixture, "AAACCC", 2, 4), EditKind::Replace, "TT")
-            else {
-                panic!("a target whose halves no route joins must be refused");
-            };
-
-            assert!(error_message(error).contains("not a connected span"));
-            assert_eq!(fixture.sequences(), strings(&["AAAGGCCC"]));
+            fixture
+                .edit(slice(&fixture, "AAACCC", 2, 4), Some("TT"))
+                .unwrap_or_else(|error| panic!("{}", error_message(error)));
+            assert_eq!(fixture.sequences(), strings(&["AATTCC"]));
+            assert_eq!(fixture.path_sequence(), "AATTCC");
         }
 
         #[test]
@@ -2744,20 +3018,16 @@ assert len(repo.get_operations()) == count
         fn test_edits_next_to_a_deleted_prefix_attach_to_the_routing_block() {
             let fixture = bubble();
             fixture
-                .edit(slice(&fixture, "MNOP", 0, 2), EditKind::Delete, "")
+                .edit(slice(&fixture, "MNOP", 0, 2), None)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             assert_eq!(fixture.sequences(), strings(&["ABCDEFGHOP", "ABCDIJKLOP"]));
 
             fixture
-                .insert(
-                    InsertSite::Before(&[fixture.position("MNOP", 2)]),
-                    "XY",
-                    false,
-                )
+                .insert(Before(&[fixture.position("MNOP", 2)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             fixture
                 .insert(
-                    InsertSite::After(&[fixture.position("EFGH", 3), fixture.position("IJKL", 3)]),
+                    After(&[fixture.position("EFGH", 3), fixture.position("IJKL", 3)]),
                     "QQ",
                     false,
                 )
@@ -2777,20 +3047,16 @@ assert len(repo.get_operations()) == count
             let fixture = fixture(&[(START, node, 0), (node, END, 0)], &[node]);
             for (start, end) in [(4, 8), (8, 10)] {
                 fixture
-                    .edit(slice(&fixture, node, start, end), EditKind::Delete, "")
+                    .edit(slice(&fixture, node, start, end), None)
                     .unwrap_or_else(|error| panic!("{}", error_message(error)));
             }
             assert_eq!(fixture.sequences(), strings(&["AAAAGG"]));
 
             fixture
-                .insert(
-                    InsertSite::Before(&[fixture.position(node, 10)]),
-                    "TT",
-                    false,
-                )
+                .insert(Before(&[fixture.position(node, 10)]), "TT", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             fixture
-                .insert(InsertSite::After(&[fixture.position(node, 3)]), "CC", false)
+                .insert(After(&[fixture.position(node, 3)]), "CC", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["AAAACCTTGG"]));
@@ -2809,15 +3075,11 @@ assert len(repo.get_operations()) == count
                 &["ABCD", "EFGH", "IJKL"],
             );
             fixture
-                .edit(slice(&fixture, "EFGH", 0, 4), EditKind::Delete, "")
+                .edit(slice(&fixture, "EFGH", 0, 4), None)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             fixture
-                .insert(
-                    InsertSite::Before(&[fixture.position("IJKL", 0)]),
-                    "XY",
-                    false,
-                )
+                .insert(Before(&[fixture.position("IJKL", 0)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["ABCDXYIJKL"]));
@@ -2830,8 +3092,9 @@ assert len(repo.get_operations()) == count
         fn test_insert_before_a_stacked_alternative_reaches_only_the_alternative() {
             let fixture = single_node();
             let alternative = fixture
-                .edit_stacked(slice(&fixture, "AAACCC", 3, 6), "TT")
-                .unwrap_or_else(|error| panic!("{}", error_message(error)));
+                .edit_with(slice(&fixture, "AAACCC", 3, 6), Some("TT"), true)
+                .unwrap_or_else(|error| panic!("{}", error_message(error)))
+                .expect("should return the stacked alternative");
             let start = Position {
                 node_id: alternative.slices[0].block.node_id,
                 coordinate: 0,
@@ -2839,43 +3102,28 @@ assert len(repo.get_operations()) == count
             };
 
             fixture
-                .insert(InsertSite::Before(&[start]), "GG", false)
+                .insert(Before(&[start]), "GG", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["AAACCC", "AAAGGTT"]));
         }
 
-        /// The alternative of a stacked edit leaves at the first base of the sequence it sits
-        /// beside and rejoins at its last, so an insertion before that first base or after that
-        /// last base would put the new sequence on the alternative too.
         #[test]
-        fn test_insert_at_the_ends_of_a_stacked_original_is_refused() {
+        fn test_insert_at_the_ends_of_a_stacked_original_preserves_the_alternative() {
             let fixture = single_node();
             fixture
-                .edit_stacked(slice(&fixture, "AAACCC", 3, 6), "TT")
+                .edit_with(slice(&fixture, "AAACCC", 3, 6), Some("TT"), true)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
-            let before = fixture.sequences();
-            assert_eq!(before, strings(&["AAACCC", "AAATT"]));
-
             for site in [
-                InsertSite::Before(&[fixture.position("AAACCC", 3)]),
-                InsertSite::After(&[fixture.position("AAACCC", 5)]),
+                Before(&[fixture.position("AAACCC", 3)]),
+                After(&[fixture.position("AAACCC", 5)]),
             ] {
-                let Err(error) = fixture.insert(site, "GG", false) else {
-                    panic!("an insertion at an end of the original must be refused");
-                };
-                assert!(error_message(error).contains("would also put the new sequence"));
-                assert_eq!(fixture.sequences(), before);
+                fixture
+                    .insert(site, "GG", false)
+                    .unwrap_or_else(|error| panic!("{}", error_message(error)));
             }
-
-            fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("AAACCC", 3)]),
-                    "GG",
-                    false,
-                )
-                .unwrap_or_else(|error| panic!("{}", error_message(error)));
-            assert_eq!(fixture.sequences(), strings(&["AAACGGCC", "AAATT"]));
+            assert_eq!(fixture.sequences(), strings(&["AAAGGCCCGG", "AAATT"]));
+            assert_eq!(fixture.path_sequence(), "AAAGGCCCGG");
         }
 
         /// An insertion inside a node leaves and rejoins it at one port, where the original arm of
@@ -2886,23 +3134,15 @@ assert len(repo.get_operations()) == count
         fn test_insert_before_the_original_arm_behind_an_insertion_in_front_of_the_fork() {
             let fixture = single_node();
             fixture
-                .edit_stacked(slice(&fixture, "AAACCC", 3, 6), "TT")
+                .edit_with(slice(&fixture, "AAACCC", 3, 6), Some("TT"), true)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("AAACCC", 2)]),
-                    "GG",
-                    false,
-                )
+                .insert(After(&[fixture.position("AAACCC", 2)]), "GG", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             assert_eq!(fixture.sequences(), strings(&["AAAGGCCC", "AAAGGTT"]));
 
             fixture
-                .insert(
-                    InsertSite::Before(&[fixture.position("AAACCC", 3)]),
-                    "AC",
-                    false,
-                )
+                .insert(Before(&[fixture.position("AAACCC", 3)]), "AC", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["AAAGGACCCC", "AAAGGTT"]));
@@ -2912,12 +3152,7 @@ assert len(repo.get_operations()) == count
         fn test_stepping_crosses_routing_blocks_without_consuming_bases() {
             let fixture = bubble();
             fixture
-                .edit_with(
-                    slice(&fixture, "MNOP", 0, 2),
-                    EditKind::Delete,
-                    "",
-                    EditMode { stack: false },
-                )
+                .edit(slice(&fixture, "MNOP", 0, 2), None)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             let graph = super::super::current_graph(&fixture.context, &fixture.graph.id)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
@@ -2987,7 +3222,10 @@ assert len(repo.get_operations()) == count
         use gen_models::{block_group::BlockGroup, locus::GraphLocus, path::Path};
 
         use super::{Fixture, bubble, error_message, strings};
-        use crate::python_api::editing::{EditKind, InsertSite, create_path};
+        use crate::python_api::editing::{
+            TargetSite::{After, Before},
+            create_path,
+        };
 
         fn path_count(fixture: &Fixture) -> usize {
             Path::query_for_collection_and_sample(
@@ -3004,11 +3242,7 @@ assert len(repo.get_operations()) == count
             let before = path_count(&fixture);
 
             fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("IJKL", 3)]),
-                    "XY",
-                    false,
-                )
+                .insert(After(&[fixture.position("IJKL", 3)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(path_count(&fixture), before);
@@ -3025,17 +3259,13 @@ assert len(repo.get_operations()) == count
             let before = path_count(&fixture);
 
             let inserted = fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("EFGH", 3)]),
-                    "XY",
-                    false,
-                )
+                .insert(After(&[fixture.position("EFGH", 3)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             assert_eq!(path_count(&fixture), before + 1);
             assert_eq!(fixture.path_sequence(), "ABCDEFGHXYMNOP");
 
             fixture
-                .edit(inserted, EditKind::Delete, "")
+                .edit(inserted, None)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             assert_eq!(path_count(&fixture), before + 2);
             assert_eq!(fixture.path_sequence(), "ABCDEFGHMNOP");
@@ -3094,7 +3324,7 @@ assert len(repo.get_operations()) == count
                 }],
             };
             let first_replacement = fixture
-                .edit(target, EditKind::Replace, "WXYZ")
+                .edit(target, Some("WXYZ"))
                 .unwrap_or_else(|error| panic!("{}", error_message(error)))
                 .expect("should return the first replacement locus");
             let first_path = BlockGroup::get_current_path(conn, &fixture.graph.id, None)
@@ -3102,7 +3332,7 @@ assert len(repo.get_operations()) == count
             let first_edge_ids = Path::edge_ids_for_path(conn, &first_path.id, None);
 
             let intermediate_replacement = fixture
-                .edit(first_replacement, EditKind::Replace, "EFGH")
+                .edit(first_replacement, Some("EFGH"))
                 .unwrap_or_else(|error| panic!("{}", error_message(error)))
                 .expect("should return the intermediate replacement locus");
             let intermediate_path = BlockGroup::get_current_path(conn, &fixture.graph.id, None)
@@ -3112,7 +3342,7 @@ assert len(repo.get_operations()) == count
             // Exercise A -> B -> A (WXYZ -> EFGH -> WXYZ). Reusing the first A path would keep its
             // old created_on and leave B current; hashing the parent distinguishes the final A path.
             let _final_replacement = fixture
-                .edit(intermediate_replacement, EditKind::Replace, "WXYZ")
+                .edit(intermediate_replacement, Some("WXYZ"))
                 .unwrap_or_else(|error| panic!("{}", error_message(error)))
                 .expect("should return the final replacement locus");
             let final_path = BlockGroup::get_current_path(conn, &fixture.graph.id, None)
@@ -3131,11 +3361,7 @@ assert len(repo.get_operations()) == count
             let before = path_count(&fixture);
 
             fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("EFGH", 3)]),
-                    "XY",
-                    true,
-                )
+                .insert(After(&[fixture.position("EFGH", 3)]), "XY", true)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(path_count(&fixture), before);
@@ -3146,21 +3372,13 @@ assert len(repo.get_operations()) == count
         fn test_every_earlier_path_stays_valid_after_superseding_edits() {
             let fixture = bubble();
             let inserted = fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("EFGH", 3)]),
-                    "XY",
-                    false,
-                )
+                .insert(After(&[fixture.position("EFGH", 3)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             fixture
-                .insert(
-                    InsertSite::Before(&[fixture.position("MNOP", 0)]),
-                    "QQ",
-                    false,
-                )
+                .insert(Before(&[fixture.position("MNOP", 0)]), "QQ", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             fixture
-                .edit(inserted, EditKind::Replace, "ZZ")
+                .edit(inserted, Some("ZZ"))
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             let conn = fixture.context.graph().conn();
@@ -3183,7 +3401,7 @@ assert len(repo.get_operations()) == count
             ];
             for (round, position) in positions.into_iter().enumerate() {
                 fixture
-                    .insert(InsertSite::After(&[position]), &format!("X{round}"), false)
+                    .insert(After(&[position]), &format!("X{round}"), false)
                     .unwrap_or_else(|error| panic!("{}", error_message(error)));
                 assert!(
                     fixture.sequences().contains(&fixture.path_sequence()),
@@ -3213,7 +3431,10 @@ assert len(repo.get_operations()) == count
             layers, library, seam, strings,
         };
         use crate::python_api::{
-            editing::{EditKind, InsertSite, current_graph},
+            editing::{
+                TargetSite::{After, Before},
+                current_graph,
+            },
             position::{Position, PySuperPosition, require_blocks, step},
         };
 
@@ -3323,11 +3544,7 @@ assert len(repo.get_operations()) == count
             let fixture = bubble();
 
             fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("ABCD", 3)]),
-                    "XY",
-                    false,
-                )
+                .insert(After(&[fixture.position("ABCD", 3)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(
@@ -3343,15 +3560,11 @@ assert len(repo.get_operations()) == count
             let after = bubble();
 
             before
-                .insert(
-                    InsertSite::Before(&[before.position("MNOP", 0)]),
-                    "XY",
-                    false,
-                )
+                .insert(Before(&[before.position("MNOP", 0)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             after
                 .insert(
-                    InsertSite::After(&[after.position("EFGH", 3), after.position("IJKL", 3)]),
+                    After(&[after.position("EFGH", 3), after.position("IJKL", 3)]),
                     "XY",
                     false,
                 )
@@ -3369,11 +3582,7 @@ assert len(repo.get_operations()) == count
             let fixture = bubble();
 
             fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("ABCD", 1)]),
-                    "XY",
-                    false,
-                )
+                .insert(After(&[fixture.position("ABCD", 1)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(
@@ -3398,11 +3607,7 @@ assert len(repo.get_operations()) == count
             );
 
             fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("ABCD", 3)]),
-                    "XY",
-                    false,
-                )
+                .insert(After(&[fixture.position("ABCD", 3)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(
@@ -3417,11 +3622,7 @@ assert len(repo.get_operations()) == count
             let fixture = bubble();
 
             let inserted = fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("ABCD", 3)]),
-                    "XY",
-                    false,
-                )
+                .insert(After(&[fixture.position("ABCD", 3)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(inserted_indexes(&fixture, &inserted), HashSet::from([0, 1]));
@@ -3432,11 +3633,7 @@ assert len(repo.get_operations()) == count
             let fixture = bubble();
 
             let inserted = fixture
-                .insert(
-                    InsertSite::Before(&[fixture.position("IJKL", 0)]),
-                    "XY",
-                    false,
-                )
+                .insert(Before(&[fixture.position("IJKL", 0)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(inserted_indexes(&fixture, &inserted), HashSet::from([1]));
@@ -3451,11 +3648,7 @@ assert len(repo.get_operations()) == count
             let fixture = seam();
 
             let inserted = fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("ABCD", 3)]),
-                    "XY",
-                    false,
-                )
+                .insert(After(&[fixture.position("ABCD", 3)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(
@@ -3466,20 +3659,17 @@ assert len(repo.get_operations()) == count
             assert_eq!(fixture.path_sequence(), "ABCDXYEFGH");
         }
 
-        /// One inserted node shared by parts that never meet lets each part's start read into the
-        /// other part's end.
         #[test]
-        fn test_insert_after_combined_positions_joins_every_left_to_every_right() {
+        fn test_one_insert_joins_parallel_chains() {
             let fixture = library();
-
-            fixture
+            let locus = fixture
                 .insert(
-                    InsertSite::After(&[fixture.position("ABCD", 3), fixture.position("IJKL", 3)]),
+                    After(&[fixture.position("ABCD", 3), fixture.position("IJKL", 3)]),
                     "XY",
                     false,
                 )
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
-
+            assert_eq!(locus.slices.len(), 1);
             assert_eq!(
                 fixture.sequences(),
                 strings(&["ABCDXYEFGH", "ABCDXYMNOP", "IJKLXYEFGH", "IJKLXYMNOP"])
@@ -3492,11 +3682,7 @@ assert len(repo.get_operations()) == count
             let fixture = bubble();
 
             fixture
-                .insert(
-                    InsertSite::Before(&[fixture.position("EFGH", 0)]),
-                    "XY",
-                    false,
-                )
+                .insert(Before(&[fixture.position("EFGH", 0)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(
@@ -3511,11 +3697,7 @@ assert len(repo.get_operations()) == count
             let fixture = bubble();
 
             fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("IJKL", 3)]),
-                    "XY",
-                    false,
-                )
+                .insert(After(&[fixture.position("IJKL", 3)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(
@@ -3530,11 +3712,7 @@ assert len(repo.get_operations()) == count
             let fixture = biclique();
 
             fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("ABCD", 3)]),
-                    "XY",
-                    false,
-                )
+                .insert(After(&[fixture.position("ABCD", 3)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(
@@ -3548,11 +3726,7 @@ assert len(repo.get_operations()) == count
             let fixture = biclique();
 
             fixture
-                .insert(
-                    InsertSite::Before(&[fixture.position("IJKL", 0)]),
-                    "XY",
-                    false,
-                )
+                .insert(Before(&[fixture.position("IJKL", 0)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(
@@ -3570,14 +3744,14 @@ assert len(repo.get_operations()) == count
 
             after
                 .insert(
-                    InsertSite::After(&[after.position("ABCD", 3), after.position("EFGH", 3)]),
+                    After(&[after.position("ABCD", 3), after.position("EFGH", 3)]),
                     "XY",
                     false,
                 )
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             before
                 .insert(
-                    InsertSite::Before(&[before.position("IJKL", 0), before.position("MNOP", 0)]),
+                    Before(&[before.position("IJKL", 0), before.position("MNOP", 0)]),
                     "XY",
                     false,
                 )
@@ -3607,7 +3781,7 @@ assert len(repo.get_operations()) == count
 
             fixture
                 .insert(
-                    InsertSite::After(&[fixture.position("ABCD", 3), fixture.position("EFGH", 3)]),
+                    After(&[fixture.position("ABCD", 3), fixture.position("EFGH", 3)]),
                     "XY",
                     false,
                 )
@@ -3625,7 +3799,7 @@ assert len(repo.get_operations()) == count
 
             fixture
                 .insert(
-                    InsertSite::Before(&[fixture.position("MNOP", 0), fixture.position("QRST", 0)]),
+                    Before(&[fixture.position("MNOP", 0), fixture.position("QRST", 0)]),
                     "XY",
                     false,
                 )
@@ -3645,7 +3819,7 @@ assert len(repo.get_operations()) == count
 
             let inserted = [fixture.position("ABCD", 3), fixture.position("IJKL", 3)].map(|left| {
                 fixture
-                    .insert(InsertSite::After(&[left]), "XY", false)
+                    .insert(After(&[left]), "XY", false)
                     .unwrap_or_else(|error| panic!("{}", error_message(error)))
             });
 
@@ -3662,11 +3836,7 @@ assert len(repo.get_operations()) == count
 
             // The reverse strand reads CAAT into GGGA and TTTC, which both read into AACC.
             let inserted = fixture
-                .insert(
-                    InsertSite::Before(&[fixture.reverse_position("GGGA", 3)]),
-                    "AC",
-                    false,
-                )
+                .insert(Before(&[fixture.reverse_position("GGGA", 3)]), "AC", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(
@@ -3681,18 +3851,10 @@ assert len(repo.get_operations()) == count
             let fixture = seam();
 
             fixture
-                .insert(
-                    InsertSite::Before(&[fixture.position("ABCD", 0)]),
-                    "XY",
-                    false,
-                )
+                .insert(Before(&[fixture.position("ABCD", 0)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("EFGH", 3)]),
-                    "WZ",
-                    false,
-                )
+                .insert(After(&[fixture.position("EFGH", 3)]), "WZ", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["XYABCDEFGHWZ"]));
@@ -3704,18 +3866,10 @@ assert len(repo.get_operations()) == count
             let fixture = seam();
 
             fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("ABCD", 3)]),
-                    "XY",
-                    false,
-                )
+                .insert(After(&[fixture.position("ABCD", 3)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("ABCD", 3)]),
-                    "WZ",
-                    false,
-                )
+                .insert(After(&[fixture.position("ABCD", 3)]), "WZ", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["ABCDWZXYEFGH"]));
@@ -3726,11 +3880,7 @@ assert len(repo.get_operations()) == count
         fn test_insertion_chained_onto_an_insertion_keeps_the_path_connected() {
             let fixture = seam();
             let first = fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("ABCD", 3)]),
-                    "XY",
-                    false,
-                )
+                .insert(After(&[fixture.position("ABCD", 3)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             let inserted_block = first.slices[0].block;
             let end_of_first = Position {
@@ -3740,7 +3890,7 @@ assert len(repo.get_operations()) == count
             };
 
             fixture
-                .insert(InsertSite::After(&[end_of_first]), "WZ", false)
+                .insert(After(&[end_of_first]), "WZ", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["ABCDXYWZEFGH"]));
@@ -3752,11 +3902,7 @@ assert len(repo.get_operations()) == count
             let fixture = bubble();
 
             fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("ABCD", 3)]),
-                    "XY",
-                    true,
-                )
+                .insert(After(&[fixture.position("ABCD", 3)]), "XY", true)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(
@@ -3775,15 +3921,11 @@ assert len(repo.get_operations()) == count
         fn test_replacing_a_stacked_insertion_keeps_the_route_it_was_stacked_beside() {
             let fixture = seam();
             let stacked = fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("ABCD", 3)]),
-                    "XY",
-                    true,
-                )
+                .insert(After(&[fixture.position("ABCD", 3)]), "XY", true)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             fixture
-                .edit(stacked, EditKind::Replace, "WZ")
+                .edit(stacked, Some("WZ"))
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["ABCDWZEFGH", "ABCDEFGH"]));
@@ -3793,15 +3935,11 @@ assert len(repo.get_operations()) == count
         fn test_deleting_an_insertion_reads_as_the_original() {
             let fixture = seam();
             let inserted = fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("ABCD", 3)]),
-                    "XY",
-                    false,
-                )
+                .insert(After(&[fixture.position("ABCD", 3)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             fixture
-                .edit(inserted, EditKind::Delete, "")
+                .edit(inserted, None)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["ABCDEFGH"]));
@@ -3814,15 +3952,11 @@ assert len(repo.get_operations()) == count
         fn test_deleting_an_insertion_inside_a_node_reads_as_the_original() {
             let fixture = bubble();
             let inserted = fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("ABCD", 1)]),
-                    "XY",
-                    false,
-                )
+                .insert(After(&[fixture.position("ABCD", 1)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             fixture
-                .edit(inserted, EditKind::Delete, "")
+                .edit(inserted, None)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(
@@ -3851,15 +3985,11 @@ assert len(repo.get_operations()) == count
             let mut inserted_nodes = HashSet::new();
             for _ in 0..3 {
                 let inserted = fixture
-                    .insert(
-                        InsertSite::After(&[fixture.position("ABCD", 3)]),
-                        "XY",
-                        false,
-                    )
+                    .insert(After(&[fixture.position("ABCD", 3)]), "XY", false)
                     .unwrap_or_else(|error| panic!("{}", error_message(error)));
                 inserted_nodes.insert(inserted.slices[0].block.node_id);
                 fixture
-                    .edit(inserted, EditKind::Delete, "")
+                    .edit(inserted, None)
                     .unwrap_or_else(|error| panic!("{}", error_message(error)));
                 shapes.push(shape());
             }
@@ -3875,14 +4005,10 @@ assert len(repo.get_operations()) == count
             let after = seam();
             let before = seam();
             let from_after = after
-                .insert(InsertSite::After(&[after.position("ABCD", 3)]), "XY", false)
+                .insert(After(&[after.position("ABCD", 3)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             let from_before = before
-                .insert(
-                    InsertSite::Before(&[before.position("EFGH", 0)]),
-                    "XY",
-                    false,
-                )
+                .insert(Before(&[before.position("EFGH", 0)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(
@@ -3913,11 +4039,7 @@ assert len(repo.get_operations()) == count
             );
             let never_had_efgh = fixture_without_efgh();
             let keyed_without_deletion = never_had_efgh
-                .insert(
-                    InsertSite::After(&[never_had_efgh.position("ABCD", 3)]),
-                    "XY",
-                    false,
-                )
+                .insert(After(&[never_had_efgh.position("ABCD", 3)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             let efgh = GraphLocus {
                 slices: vec![GraphNodeSlice {
@@ -3932,15 +4054,11 @@ assert len(repo.get_operations()) == count
                 }],
             };
             fixture
-                .edit(efgh, EditKind::Delete, "")
+                .edit(efgh, None)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             let inserted = fixture
-                .insert(
-                    InsertSite::After(&[fixture.position("ABCD", 3)]),
-                    "XY",
-                    false,
-                )
+                .insert(After(&[fixture.position("ABCD", 3)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["ABCDXYIJKL"]));
@@ -3965,18 +4083,10 @@ assert len(repo.get_operations()) == count
             let fixture = fixture(&[(START, "AAAC", 0), ("AAAC", END, 0)], &["AAAC"]);
 
             let inserted = fixture
-                .insert(
-                    InsertSite::After(&[fixture.reverse_position("AAAC", 3)]),
-                    "AC",
-                    false,
-                )
+                .insert(After(&[fixture.reverse_position("AAAC", 3)]), "AC", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             fixture
-                .insert(
-                    InsertSite::After(&[fixture.reverse_position("AAAC", 0)]),
-                    "AC",
-                    false,
-                )
+                .insert(After(&[fixture.reverse_position("AAAC", 0)]), "AC", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
 
             assert_eq!(fixture.sequences(), strings(&["GTAAAGTC"]));
@@ -3991,7 +4101,7 @@ assert len(repo.get_operations()) == count
             let fixture = dna_bubble();
 
             let Err(error) = fixture.insert(
-                InsertSite::After(&[
+                After(&[
                     fixture.position("AACC", 3),
                     fixture.reverse_position("GGGA", 0),
                 ]),
@@ -4023,11 +4133,7 @@ assert len(repo.get_operations()) == count
             assert!(error_message(error).contains("invalid position"));
 
             other
-                .insert(
-                    InsertSite::After(&[fixture.position("ABCD", 3)]),
-                    "XY",
-                    false,
-                )
+                .insert(After(&[fixture.position("ABCD", 3)]), "XY", false)
                 .unwrap_or_else(|error| panic!("{}", error_message(error)));
             assert_eq!(other.sequences(), strings(&["ABCDXYQRST"]));
             assert_eq!(
@@ -4049,7 +4155,7 @@ assert len(repo.get_operations()) == count
                     .expect("should bind SuperPosition");
                 let script = r#"
 [abcd] = graph.search('ABCD', sequence_kind='exact')
-last = SuperPosition(abcd.end())
+last = SuperPosition(abcd.end)
 assert len(last) == 1 and last.graph is not None
 assert last + 1 == last.on(graph) + 1
 last = last.on(graph)
@@ -4059,20 +4165,20 @@ assert fork + 1 == last + 2
 assert fork - 1 == last
 [efgh] = graph.search('EFGH', sequence_kind='exact')
 [ijkl] = graph.search('IJKL', sequence_kind='exact')
-assert SuperPosition(efgh.start()).on(graph) + 3 == SuperPosition(efgh.end())
-join = SuperPosition(efgh.end()).on(graph) + 1
-assert join == SuperPosition(ijkl.end()).on(graph) + 1
+assert SuperPosition(efgh.start).on(graph) + 3 == SuperPosition(efgh.end)
+join = SuperPosition(efgh.end).on(graph) + 1
+assert join == SuperPosition(ijkl.end).on(graph) + 1
 assert len(join) == 1
-arm_ends = SuperPosition(efgh.end(), ijkl.end())
+arm_ends = SuperPosition(efgh.end, ijkl.end)
 assert arm_ends.graph is not None
-assert arm_ends == SuperPosition(efgh.end()) | SuperPosition(ijkl.end())
-assert arm_ends == efgh.end() | ijkl.end()
-assert efgh.end() + 1 == ijkl.end() + 1
+assert arm_ends == SuperPosition(efgh.end) | SuperPosition(ijkl.end)
+assert arm_ends == efgh.end | ijkl.end
+assert efgh.end + 1 == ijkl.end + 1
 assert join - 1 == arm_ends
 assert fork + 3 == arm_ends
 assert fork + 4 == join
 assert join - 5 == last
-assert abcd.end() + 5 == efgh.end() + 1
+assert abcd.end + 5 == efgh.end + 1
 assert len(fork | join) == 3
 [mnop_start] = join.positions
 assert mnop_start.offset == 0 and mnop_start.strand == '+'
@@ -4082,9 +4188,9 @@ except IndexError:
     pass
 else:
     assert False, 'stepping off the graph must fail'
-inserted = graph.insert('XY', before=join)
+inserted = graph.insert('XY', before=join).locus
 assert len(inserted) == 2
-inserted = graph.insert('WZ', after=abcd.end())
+inserted = graph.insert('WZ', after=abcd.end).locus
 assert len(inserted) == 2
 "#;
                 python

@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::{collections::BTreeSet, rc::Rc};
 
 use r#gen::views::annotation_track::{AnnotationSpan, annotation_segments_from_graph_locus};
 use gen_annotations::projection::AnnotationSegment;
@@ -9,14 +9,17 @@ use pyo3::{exceptions::PyRuntimeError, prelude::*, types::PyAny};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 use serde_json::{Map, Value, to_string as json_to_string, to_value as json_to_value};
 
-use super::{block_group::PySequenceGraph, graph_search::PyGraphLocus, hash_id::PyHashId};
+use super::{
+    block_group::PySequenceGraph, graph_search::PyGraphLocus, hash_id::PyHashId, utils::listed,
+};
 
 /// A named feature on a sequence graph, such as a gene, a promoter or a primer binding site.
 ///
 /// Annotations come from imported GenBank files, from annotation files recorded with
 /// `Repository.import_annotations`, and from `SequenceGraph.add_annotation`. Read them from
-/// `SequenceGraph.annotations`. Pass an annotation, or its `locus`, to editing methods such as
-/// `SequenceGraph.replace` and `SequenceGraph.delete`, or to a widget's ``go_to()``.
+/// `SequenceGraph.annotations`, or get one by name with `SequenceGraph.get_annotation`. Use
+/// ``(annotation.locus.start, annotation.locus.end)``
+/// as the inclusive span for `SequenceGraph.replace` or `SequenceGraph.delete`.
 ///
 /// ``Annotation(locus, name)`` makes an annotation in memory only, for example to show a search hit
 /// in a plot; `SequenceGraph.add_annotation` stores one in the repository. ``len(annotation)`` is
@@ -31,7 +34,7 @@ use super::{block_group::PySequenceGraph, graph_search::PyGraphLocus, hash_id::P
 ///
 /// Examples
 /// --------
-/// >>> bla = next(a for a in plasmid.annotations if a.name == "bla")
+/// >>> bla = plasmid.get_annotation("bla", kind="gene")
 /// >>> len(bla), bla.track
 /// >>> plasmid.plot(go_to=bla)
 #[gen_stub_pyclass]
@@ -45,6 +48,9 @@ pub struct PyAnnotation {
     /// Pre-computed locus; present only for annotations built from a ``Locus``
     /// via the Python constructor.
     pub locus: Option<GraphLocus>,
+    /// Feature type of an annotation read from a file recorded with `Repository.import_annotations`,
+    /// which has no database metadata to hold it.
+    pub file_kind: Option<String>,
     /// The sequence graph this annotation was read from, which its `locus` positions step through.
     pub sequence_graph: Option<Rc<PySequenceGraph>>,
 }
@@ -75,6 +81,7 @@ impl PyAnnotation {
             ann_segments,
             source_block_group_id: Some(sequence_graph.id),
             locus: None,
+            file_kind: span.feature_type.clone(),
             sequence_graph: Some(Rc::clone(sequence_graph)),
         }
     }
@@ -103,6 +110,7 @@ impl PyAnnotation {
             ann_segments,
             source_block_group_id: None,
             locus: Some(graph_locus),
+            file_kind: None,
             sequence_graph: locus.sequence_graph(),
         }
     }
@@ -139,6 +147,18 @@ impl PyAnnotation {
         }
     }
 
+    /// The feature type, such as ``"CDS"`` or ``"gene"``, or ``None`` when there is none.
+    ///
+    /// It comes from the feature key of a GenBank file or the type column of a GFF file. BED
+    /// features have none, and neither do annotations made with `SequenceGraph.add_annotation` or
+    /// ``Annotation(locus, name)``. Case is kept as written in the file.
+    #[getter]
+    pub(crate) fn kind(&self) -> Option<&str> {
+        self.file_kind
+            .as_deref()
+            .or_else(|| self.inner.feature_type())
+    }
+
     /// The annotation's other data, such as its feature type and qualifiers, as a dict, or
     /// ``None``.
     ///
@@ -150,7 +170,8 @@ impl PyAnnotation {
     ///
     /// Examples
     /// --------
-    /// >>> cds = [a for a in plasmid.annotations if a.metadata and a.metadata["kind"] == "CDS"]
+    /// >>> bla = plasmid.get_annotation("bla", kind="gene")
+    /// >>> qualifiers = {q["key"]: q["value"] for q in bla.metadata["qualifiers"]}
     #[getter]
     fn metadata<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
         let Some(ref extra) = self.inner.extra else {
@@ -183,8 +204,8 @@ impl PyAnnotation {
             .sum()
     }
 
-    fn __hash__(&self) -> isize {
-        PyHashId::new(self.inner.id).__hash__()
+    fn __hash__(&self, python: Python<'_>) -> PyResult<isize> {
+        Bound::new(python, PyHashId::new(self.inner.id))?.hash()
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
@@ -223,6 +244,28 @@ impl PyAnnotation {
 }
 
 impl PyAnnotation {
+    /// The properties that tell apart annotations of the same name, for error messages.
+    fn summary(&self) -> String {
+        let kind = self.kind().unwrap_or("no kind");
+        let track = self.track().map_or_else(
+            || "no track".to_string(),
+            |track| format!("track '{track}'"),
+        );
+        format!("({kind}, {track}, {} bp)", self.__len__())
+    }
+
+    /// Whether this annotation passes every filter that is given.
+    pub(crate) fn matches(
+        &self,
+        name: Option<&str>,
+        kind: Option<&str>,
+        track: Option<&str>,
+    ) -> bool {
+        name.is_none_or(|name| self.inner.name == name)
+            && kind.is_none_or(|kind| self.kind() == Some(kind))
+            && track.is_none_or(|track| self.track() == Some(track))
+    }
+
     /// The locus this annotation was built from, or one rebuilt from its segments.
     pub fn graph_locus(&self) -> GraphLocus {
         if let Some(locus) = &self.locus {
@@ -245,4 +288,57 @@ impl PyAnnotation {
                 .collect(),
         }
     }
+}
+
+/// Explain why a lookup by name did not find exactly one annotation.
+///
+/// The message lists what the caller could have asked for, so a script or an agent can correct the
+/// call without listing the annotations first.
+pub(crate) fn annotation_lookup_error(
+    annotations: &[PyAnnotation],
+    graph_name: &str,
+    name: &str,
+    kind: Option<&str>,
+    track: Option<&str>,
+) -> String {
+    let mut filters = String::new();
+    if let Some(kind) = kind {
+        filters.push_str(&format!(" with kind '{kind}'"));
+    }
+    if let Some(track) = track {
+        filters.push_str(&format!(" in track '{track}'"));
+    }
+    let matches: Vec<&PyAnnotation> = annotations
+        .iter()
+        .filter(|annotation| annotation.matches(Some(name), kind, track))
+        .collect();
+    if !matches.is_empty() {
+        return format!(
+            "{} annotations named '{name}'{filters} on '{graph_name}': {}. Narrow the choice with \
+             kind= or track=, or pick one from get_annotations('{name}')",
+            matches.len(),
+            listed(matches.iter().map(|annotation| annotation.summary())),
+        );
+    }
+    let same_name: Vec<&PyAnnotation> = annotations
+        .iter()
+        .filter(|annotation| annotation.inner.name == name)
+        .collect();
+    if !same_name.is_empty() {
+        return format!(
+            "no annotation named '{name}'{filters} on '{graph_name}'; that name has: {}",
+            listed(same_name.iter().map(|annotation| annotation.summary())),
+        );
+    }
+    let names: BTreeSet<&str> = annotations
+        .iter()
+        .map(|annotation| annotation.inner.name.as_str())
+        .collect();
+    if names.is_empty() {
+        return format!("no annotation named '{name}' on '{graph_name}', which has no annotations");
+    }
+    format!(
+        "no annotation named '{name}' on '{graph_name}'; its annotations are: {}",
+        listed(names.iter().map(|name| format!("'{name}'"))),
+    )
 }

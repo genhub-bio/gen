@@ -60,17 +60,17 @@ def _spans(graph, points, destinations):
         for locus in points:
             if not len(locus) or locus.strand != "+":
                 raise ValueError("Expected nonempty top-strand loci")
-            first, last = locus.start().on(graph), locus.end().on(graph)
+            first, last = locus.start.on(graph), locus.end.on(graph)
             graph._check_overlap(first, last, previous_end)
             yield start, last
             start, previous_end = first, last
     elif all(isinstance(point, Position) for point in points):
         for point in points:
-            if point.strand != "+" or point.is_start or point.is_end:
+            if point.strand != "+" or point.is_source or point.is_sink:
                 raise ValueError("Expected interior top-strand positions")
             cut = point.on(graph)
             end = cut - 1
-            if isinstance(end, SuperPosition) or end.is_start:
+            if isinstance(end, SuperPosition) or end.is_source:
                 raise ValueError("A cut needs one preceding base")
             yield start, end
             start = cut
