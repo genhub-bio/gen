@@ -373,8 +373,7 @@ impl CollectionExplorerState {
         &mut self,
         entries: &[crate::views::annotation_files::AnnotationFileEntry],
     ) {
-        let valid_ids: HashSet<HashId> =
-            entries.iter().map(|entry| entry.file_addition.id).collect();
+        let valid_ids: HashSet<HashId> = entries.iter().map(|entry| entry.id).collect();
         self.active_annotation_files
             .retain(|id| valid_ids.contains(id));
     }
@@ -472,7 +471,7 @@ impl CollectionExplorer {
         self.data
             .annotation_files
             .iter()
-            .find(|entry| entry.file_addition.id == *id)
+            .find(|entry| entry.id == *id)
     }
 
     pub fn annotation_group_entry(&self, id: &str) -> Option<&AnnotationGroupEntry> {
@@ -785,10 +784,10 @@ impl CollectionExplorer {
         // Annotation files
         for entry in &self.data.annotation_files {
             items.push(ExplorerItem::AnnotationFile {
-                id: entry.file_addition.id,
+                id: entry.id,
                 display_name: entry.display_name.clone(),
                 file_type: entry.file_addition.file_type,
-                active: state.is_annotation_file_active(&entry.file_addition.id),
+                active: state.is_annotation_file_active(&entry.id),
             });
         }
 
@@ -1052,6 +1051,8 @@ mod tests {
 
     fn annotation_file_entry(name: &str) -> AnnotationFileEntry {
         AnnotationFileEntry {
+            id: HashId::convert_str(&format!("attachment-{name}")),
+            source: None,
             file_addition: AnnotationAssetEntry {
                 id: HashId::convert_str(name),
                 asset_uri: name.to_string(),
@@ -1070,15 +1071,13 @@ mod tests {
         let first = annotation_file_entry("first.gff");
         let second = annotation_file_entry("second.gff");
         let mut state = CollectionExplorerState::new();
-        state.active_annotation_files.insert(first.file_addition.id);
-        state
-            .active_annotation_files
-            .insert(second.file_addition.id);
+        state.active_annotation_files.insert(first.id);
+        state.active_annotation_files.insert(second.id);
 
         state.retain_annotation_files(std::slice::from_ref(&second));
 
-        assert!(!state.is_annotation_file_active(&first.file_addition.id));
-        assert!(state.is_annotation_file_active(&second.file_addition.id));
+        assert!(!state.is_annotation_file_active(&first.id));
+        assert!(state.is_annotation_file_active(&second.id));
     }
 
     #[test]

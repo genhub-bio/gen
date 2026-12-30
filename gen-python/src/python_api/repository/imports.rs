@@ -15,7 +15,8 @@ use gen_core::{
     HashId, NO_CHROMOSOME_INDEX, PATH_END_NODE_ID, PATH_START_NODE_ID, Strand, is_terminal,
 };
 use gen_models::{
-    annotations::{AnnotationFileChecksumOverrides, add_annotation_file},
+    annotation_file_source::AnnotationFileSource,
+    annotations::{AnnotationFileAddOptions, AnnotationFileChecksumOverrides, add_annotation_file},
     block_group::BlockGroup,
     block_group_edge::{BlockGroupEdge, BlockGroupEdgeData},
     db::GraphConnection,
@@ -278,6 +279,8 @@ impl PyRepository {
     ///     Name for the annotation track, used by plots and `Annotation.track`.
     /// message : str, optional
     ///     Message for the recorded operation.
+    /// sample : str or Sample, optional
+    ///     Sample whose paths define the annotation coordinates.
     ///
     /// Returns
     /// -------
@@ -293,7 +296,7 @@ impl PyRepository {
     /// Examples
     /// --------
     /// >>> repo.import_annotations("genes.gff3", name="genes", message="Add gene models")
-    #[pyo3(signature = (filename, format=None, index=None, name=None, message=None))]
+    #[pyo3(signature = (filename, format=None, index=None, name=None, message=None, *, sample=None))]
     fn import_annotations(
         &self,
         filename: &str,
@@ -301,7 +304,19 @@ impl PyRepository {
         index: Option<&str>,
         name: Option<&str>,
         message: Option<&str>,
+        #[gen_stub(override_type(type_repr = "str | Sample | None", imports = ()))] sample: Option<
+            &Bound<'_, PyAny>,
+        >,
     ) -> PyResult<Option<PyHashId>> {
+        let selected_sample = sample.map(sample_reference).transpose()?;
+        let source = AnnotationFileSource::for_addition(
+            &self.context,
+            selected_sample
+                .as_ref()
+                .and_then(|(_, collection)| collection.as_deref()),
+            selected_sample.as_ref().map(|(sample, _)| sample.as_str()),
+        )
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
         let filename = absolute_path_string(filename)?;
         let index = index.map(absolute_path_string).transpose()?;
         let (_, operation_hash) = run_context_savepoint_write(&self.context, || {
@@ -312,7 +327,11 @@ impl PyRepository {
                 index.as_deref(),
                 name,
                 message,
-                AnnotationFileChecksumOverrides::default(),
+                AnnotationFileAddOptions {
+                    source: Some(source),
+                    checksum_overrides: AnnotationFileChecksumOverrides::default(),
+                    progress: None,
+                },
             )
             .map_err(|error| {
                 PyRuntimeError::new_err(format!("Failed to import '{filename}': {error}"))
