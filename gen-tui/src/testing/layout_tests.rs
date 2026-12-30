@@ -726,6 +726,78 @@ fn test_aligned_circular_bubble_keeps_return_edge_straight() {
     insta::assert_snapshot!("centered_circular_bubble", snapshot);
 }
 
+/// Five fully connected layers of 1, 3, 3, 2 and 1 nodes, numbered layer by layer: `0`, `1..=3`,
+/// `4..=6`, `7..=8`, `9`. Every interior node forks and merges, so no branch is a simple chain.
+#[cfg(test)]
+fn fully_connected_layers() -> (MockDomainGraph, Vec<Vec<NodeIndex>>) {
+    let mut domain_graph = MockDomainGraph::new();
+    let layers: Vec<Vec<NodeIndex>> = [1, 3, 3, 2, 1]
+        .into_iter()
+        .map(|width| (0..width).map(|_| domain_graph.add_node(())).collect())
+        .collect();
+    for pair in layers.windows(2) {
+        for &source in &pair[0] {
+            for &target in &pair[1] {
+                domain_graph.add_edge(source, target, ());
+            }
+        }
+    }
+    (domain_graph, layers)
+}
+
+/// Sugiyama puts the aligned nodes `1`, `6` and `7` at different positions in their layers. The
+/// other nodes of every layer should still end up above the aligned path instead of snaking
+/// around it.
+#[test]
+fn test_aligned_path_keeps_fully_connected_layers_above_it() {
+    let (domain_graph, layers) = fully_connected_layers();
+
+    let snapshot = snapshot_engine_with(
+        &mut LayoutEngine::new(domain_graph),
+        80,
+        24,
+        AlignedSizer {
+            aligned_nodes: vec![
+                layers[0][0],
+                layers[1][0],
+                layers[2][2],
+                layers[3][0],
+                layers[4][0],
+            ],
+        },
+        TestRenderers::debug(),
+        FrameOptions::default(),
+    );
+
+    insta::assert_snapshot!("aligned_path_fully_connected_layers", snapshot);
+}
+
+/// The edge that closes the circle runs below the aligned path, not between it and the other nodes.
+#[test]
+fn test_aligned_path_keeps_return_edge_below_it() {
+    let (mut domain_graph, layers) = fully_connected_layers();
+    domain_graph.add_edge(layers[4][0], layers[0][0], ());
+
+    let snapshot = snapshot_engine_with(
+        &mut engine_with_order_hint(domain_graph, index_order),
+        80,
+        24,
+        AlignedSizer {
+            aligned_nodes: vec![
+                layers[0][0],
+                layers[1][0],
+                layers[2][2],
+                layers[3][0],
+                layers[4][0],
+            ],
+        },
+        TestRenderers::debug(),
+        FrameOptions::default(),
+    );
+
+    insta::assert_snapshot!("aligned_path_circular_fully_connected_layers", snapshot);
+}
+
 #[test]
 fn test_window_chain_long_spanning_edge() {
     let _ = env_logger::try_init();

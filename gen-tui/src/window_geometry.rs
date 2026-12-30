@@ -17,7 +17,7 @@ use serde::Serialize;
 use crate::{
     assembly::AssembledLayout,
     cross_coordinates::{
-        align_layers, assign_cross_coordinates, is_aligned_data, orient_aligned_bubbles,
+        align_layers, assign_cross_coordinates, is_aligned_data, move_aligned_nodes_below_data,
     },
     curved_bends::{
         LateralBendNodes, drop_orphaned_routing_nodes, insert_lateral_bend_nodes, tether_self_loops,
@@ -463,17 +463,17 @@ impl WindowGeometry {
         // reacts only to y, so assign real-size-aware cross coordinates before routing. This pass
         // only needs a small structural gap, not the caller's actual zoom target: compaction below
         // is the sole place the six gaps of the `GapPolicy` are enforced.
+        drop_orphaned_routing_nodes(&mut layout_graph);
+        move_aligned_nodes_below_data(&mut layout_graph, aligned_nodes);
         // The ends that need a loop get a routing node beside their node, joined to it by an
         // in-layer edge that records the side of the end. A rectilinear layout has the edge router
         // route it as a lane on that side; a curved one keeps it as it is and draws the loop.
-        drop_orphaned_routing_nodes(&mut layout_graph);
         let lateral_bend_nodes = if layout_mode.is_curved() {
             insert_lateral_bend_nodes(&mut layout_graph, domain_edges)
         } else {
             insert_in_layer_bends(&mut layout_graph, domain_edges);
             LateralBendNodes::default()
         };
-        orient_aligned_bubbles(&mut layout_graph, aligned_nodes);
         assign_cross_coordinates(&mut layout_graph, 1);
         align_layers(&mut layout_graph, aligned_nodes);
         tether_self_loops(&mut layout_graph, &lateral_bend_nodes);
