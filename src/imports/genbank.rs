@@ -8,7 +8,7 @@ use std::{
 use gb_io::reader;
 use gen_annotations::projection::AnnotationSegment;
 use gen_core::{
-    HashId, NO_CHROMOSOME_INDEX, PATH_END_NODE_ID, PATH_START_NODE_ID, PathBlock, Strand,
+    HashId, PATH_END_NODE_ID, PATH_START_NODE_ID, PathBlock, Strand,
     range::{Range, merge_ordered_items},
 };
 use gen_models::{
@@ -32,7 +32,7 @@ use gen_models::{
 use crate::{
     genbank::{
         EditType, GenBankAnnotation, GenBankAnnotationSegment, GenBankEdit, GenBankError,
-        process_sequence,
+        close_circular_block_group, process_sequence,
     },
     progress_bar::{add_saving_operation_bar, get_handler, get_progress_bar},
 };
@@ -562,35 +562,12 @@ where
                     ],
                 );
                 if locus.circular {
-                    let closure = Edge::create(
+                    close_circular_block_group(
                         conn,
-                        wt_node_id,
+                        &block_group.id,
+                        &wt_node_id,
                         sequence.length,
-                        Strand::Forward,
-                        wt_node_id,
-                        0,
-                        Strand::Forward,
                     )?;
-                    // Match the GFA marker the viewer uses to hide sentinel attachments.
-                    let marker = Edge::create(
-                        conn,
-                        PATH_END_NODE_ID,
-                        0,
-                        Strand::Forward,
-                        PATH_START_NODE_ID,
-                        0,
-                        Strand::Forward,
-                    )?;
-                    // Keep the closure from competing with the path exit during pruning.
-                    BlockGroupEdge::bulk_create(
-                        conn,
-                        &[closure.id, marker.id].map(|edge_id| BlockGroupEdgeData {
-                            block_group_id: block_group.id,
-                            edge_id,
-                            chromosome_index: NO_CHROMOSOME_INDEX,
-                            phased: 0,
-                        }),
-                    );
                 }
                 let mut path = Path::create(
                     conn,
