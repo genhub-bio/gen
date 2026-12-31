@@ -48,8 +48,8 @@ use super::{
     allele::PyAllele,
     annotation::{PyAnnotation, annotation_lookup_error},
     editing::{
-        TargetInterval, TargetSite, delete_span, derive_fragment, insert_at_positions, junctions,
-        replace_span, span_between, splice_graph,
+        ConnectionEdit, TargetInterval, TargetSite, delete_span, derive_fragment,
+        insert_at_positions, junctions, replace_span, span_between, splice_graph,
     },
     graph_node::PyGraphNode,
     graph_read::{
@@ -292,8 +292,13 @@ impl PySequenceGraph {
     }
 
     fn boundary(&self, node_id: HashId) -> PyResult<PyPosition> {
-        let graph = current_graph(self.require_context("graph boundary")?, &self.id)?;
-        let block = Self::sentinel(&graph, node_id)?;
+        self.require_context("graph boundary")?;
+        // The sink remains a valid connection target even when no route reaches it.
+        let block = GraphNode {
+            node_id,
+            sequence_start: 0,
+            sequence_end: 0,
+        };
         Ok(
             PyPosition::in_block(block, 0, Strand::Forward)
                 .attached_to(Some(Rc::new(self.clone()))),
@@ -2217,6 +2222,45 @@ impl PySequenceGraph {
             PySuperPosition::attached(positions, Rc::clone(&owner)).into_endpoint(python)
         };
         Ok((endpoint(span.starts)?, endpoint(span.ends)?))
+    }
+
+    /// Connect every ``after`` position directly to every ``before`` position.
+    ///
+    /// Both sides are required and must read on the same strand. Positions need
+    /// not be adjacent. Existing routes and the current path stay intact.
+    ///
+    /// Examples
+    /// --------
+    /// >>> graph.connect(after=graph[1], before=graph[5])
+    #[pyo3(signature = (*, before, after))]
+    fn connect(
+        &self,
+        #[gen_stub(override_type(type_repr = "Position | SuperPosition", imports = ()))]
+        before: &Bound<'_, PyAny>,
+        #[gen_stub(override_type(type_repr = "Position | SuperPosition", imports = ()))]
+        after: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        ConnectionEdit::Connect.apply(self, &positions_of(after)?, &positions_of(before)?)
+    }
+
+    /// Retire the direct connections from ``after`` to ``before`` in reading order.
+    ///
+    /// Both sides are required and must read on the same strand. Only existing
+    /// pairs are removed. The current path stays intact even if it uses a removed
+    /// connection.
+    ///
+    /// Examples
+    /// --------
+    /// >>> graph.disconnect(after=graph[1], before=graph[5])
+    #[pyo3(signature = (*, before, after))]
+    fn disconnect(
+        &self,
+        #[gen_stub(override_type(type_repr = "Position | SuperPosition", imports = ()))]
+        before: &Bound<'_, PyAny>,
+        #[gen_stub(override_type(type_repr = "Position | SuperPosition", imports = ()))]
+        after: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        ConnectionEdit::Disconnect.apply(self, &positions_of(after)?, &positions_of(before)?)
     }
 
     /// Insert a sequence next to a position.

@@ -219,8 +219,8 @@ be compared and used as dictionary keys.
 
 Edits change a `SequenceGraph` in place. Each successful call outside a transaction
 records one operation. Use `with graph.transaction("message"):` to set a custom
-commit message. Edits preserve the reference path and update the current path
-when it crosses the edited site.
+commit message. Edits preserve the reference path. Replacements, deletions and
+insertions update the current path when it crosses the edited site.
 
 ```python
 hit = graph.search("ATG")[0]
@@ -245,6 +245,26 @@ deletion changes the stored connection. To annotate introduced sequence, pass
 For an insertion, supply at least one exclusive boundary. Use
 `graph.span_between(after, before)` to get the inclusive span strictly between
 two exclusive flanks. Adjacent flanks have no such span and raise `ValueError`.
+
+Use `graph.connect(after=left, before=right)` to add a direct connection from
+each position in `left` to each position in `right`. Existing routes stay intact.
+`graph.disconnect(after=left, before=right)` removes only the direct connections
+between those positions. Both keywords are required and accept a `Position` or
+`SuperPosition` on the same strand. Both methods return `None` and leave the
+current path unchanged, even if it uses a disconnected edge. If no pair changes,
+the call raises `ValueError` and records no operation.
+
+```python
+left, right = graph[1], graph[5]
+graph.connect(after=left, before=right)     # Add a route skipping bases 2 through 4.
+graph.disconnect(after=left, before=right)  # Remove just that shortcut.
+```
+
+Use `delete(span)` to remove bases and join the flanks. Use `disconnect()` to
+cut a route without adding a bypass. For example, given `A → B → D` and
+`A → C → D`, deleting B creates `A → D`. Disconnecting A from B leaves only
+`A → C → D`. Use `all_sequences()` to see the remaining routes. The unpruned
+`to_dict()` export still shows retired edges with `chromosome_index = -2`.
 
 Import a library as a graph in the same repository. Use a separate sample to keep
 the donor available for reuse without including it in exports of the target sample.

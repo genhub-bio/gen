@@ -3232,6 +3232,33 @@ class SequenceGraph:
         --------
         >>> graph.delete(graph.span_between(after=graph[1], before=graph[5]))
         """
+    def connect(
+        self, *, before: Position | SuperPosition, after: Position | SuperPosition
+    ) -> None:
+        r"""
+        Connect every ``after`` position directly to every ``before`` position.
+
+        Both sides are required and must read on the same strand. Positions need
+        not be adjacent. Existing routes and the current path stay intact.
+
+        Examples
+        --------
+        >>> graph.connect(after=graph[1], before=graph[5])
+        """
+    def disconnect(
+        self, *, before: Position | SuperPosition, after: Position | SuperPosition
+    ) -> None:
+        r"""
+        Retire the direct connections from ``after`` to ``before`` in reading order.
+
+        Both sides are required and must read on the same strand. Only existing
+        pairs are removed. The current path stays intact even if it uses a removed
+        connection.
+
+        Examples
+        --------
+        >>> graph.disconnect(after=graph[1], before=graph[5])
+        """
     def insert(
         self,
         sequence: builtins.str,

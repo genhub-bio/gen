@@ -2,14 +2,24 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use gen_core::{NO_CHROMOSOME_INDEX, PATH_END_NODE_ID, PATH_START_NODE_ID, is_terminal};
-use gen_models::{db::DbContext, errors::OperationError};
+use gen_core::{
+    INDETERMINATE_CHROMOSOME_INDEX, NO_CHROMOSOME_INDEX, PATH_END_NODE_ID, PATH_START_NODE_ID,
+    PRESERVE_EDIT_SITE_CHROMOSOME_INDEX, RESOLVED_JUNCTION_CHROMOSOME_INDEX, is_terminal,
+};
+use gen_models::{
+    block_group::BlockGroup,
+    block_group_edge::{AugmentedEdge, BlockGroupEdge},
+    db::DbContext,
+    edge::EdgeData,
+    errors::OperationError,
+};
 use pyo3::{PyResult, exceptions::PyValueError, pymethods};
 use pyo3_stub_gen::derive::gen_stub_pymethods;
 
 use super::{
-    Anchor, EditPlan, PySequenceGraph, block_group_err_to_pyerr, blocks_past_routing, edit_error,
-    edit_summary, run_context_operation_write, write_edges,
+    Anchor, EditPlan, Port, Position, PySequenceGraph, TargetSite, block_group_err_to_pyerr,
+    blocks_past_routing, describe_site, edit_error, edit_ports, edit_summary, is_route, junctions,
+    locate_site, run_context_operation_write, write_edges,
 };
 use crate::python_api::graph_read::current_graph_with_edges;
 
@@ -96,5 +106,130 @@ impl PySequenceGraph {
             },
             edit_error,
         )
+    }
+}
+
+pub(crate) enum ConnectionEdit {
+    Connect,
+    Disconnect,
+}
+
+impl ConnectionEdit {
+    pub(crate) fn apply(
+        self,
+        destination: &PySequenceGraph,
+        after: &[Position],
+        before: &[Position],
+    ) -> PyResult<()> {
+        let method = match self {
+            Self::Connect => "connect",
+            Self::Disconnect => "disconnect",
+        };
+        let context = destination.require_context(method)?;
+        run_context_operation_write(
+            context,
+            |context| {
+                let conn = context.graph().conn();
+                let id = &destination.id;
+                let mut existing = BlockGroupEdge::edges_for_block_group(conn, id, None);
+                // Keep detached blocks addressable so a saved position can reconnect them.
+                let live = existing
+                    .iter()
+                    .filter(|row| row.chromosome_index != PRESERVE_EDIT_SITE_CHROMOSOME_INDEX)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let graph = BlockGroup::get_graph_from_edges(conn, context.workspace(), id, &live)
+                    .map_err(block_group_err_to_pyerr)?;
+                let site = locate_site(&graph, &TargetSite::Between { after, before })?;
+                let lefts = site.after.expect("should have both connection endpoints");
+                let rights = site.before.expect("should have both connection endpoints");
+                let ports = edit_ports(&graph, &lefts, &rights)?;
+                if junctions::resolve_ports(conn, id, &graph, &existing, ports, false)? {
+                    existing = BlockGroupEdge::edges_for_block_group(conn, id, None);
+                }
+
+                let (plan, additions) = self.plan(&lefts, &rights, &existing);
+                if !write_edges(conn, id, &plan, None, &existing, additions)? {
+                    return Err(edit_error(OperationError::NoChanges));
+                }
+                let summary = edit_summary(None, || {
+                    format!(
+                        "{}: {method} {} in sample '{}'",
+                        destination.name,
+                        describe_site(&lefts, &rights),
+                        destination.sample_name
+                    )
+                });
+                Ok(((), summary))
+            },
+            edit_error,
+        )
+    }
+
+    fn plan(
+        &self,
+        lefts: &[Anchor],
+        rights: &[Anchor],
+        existing: &[AugmentedEdge],
+    ) -> (EditPlan, Vec<(EdgeData, i64, i64)>) {
+        let mut plan = EditPlan::new(
+            [],
+            [],
+            BTreeSet::new(),
+            HashSet::new(),
+            matches!(self, Self::Connect),
+        );
+        let mut additions = Vec::new();
+        match self {
+            Self::Connect => {
+                let routes = existing
+                    .iter()
+                    .filter(|row| is_route(row))
+                    .map(|row| row.edge.id)
+                    .collect::<HashSet<_>>();
+                for left in lefts {
+                    for right in rights {
+                        let edge = left.port().edge_to(right.port());
+                        if left == right || routes.contains(&edge.id_hash()) {
+                            continue;
+                        }
+                        additions.push((edge, INDETERMINATE_CHROMOSOME_INDEX, 0));
+                        for anchor in [left, right] {
+                            if anchor.coordinate > anchor.block.sequence_start
+                                && anchor.coordinate < anchor.block.sequence_end
+                            {
+                                plan.split_ports.insert(anchor.port());
+                            }
+                        }
+                    }
+                }
+            }
+            Self::Disconnect => {
+                // Consecutive bases inside one block share an anchor and have no stored edge.
+                plan.split_ports.extend(
+                    lefts
+                        .iter()
+                        .filter(|left| rights.binary_search(left).is_ok())
+                        .map(Anchor::port),
+                );
+                // Scan stored routes once, even when most of the selected pairs are absent.
+                let sources = lefts.iter().map(Anchor::port).collect::<HashSet<_>>();
+                let targets = rights.iter().map(Anchor::port).collect::<HashSet<_>>();
+                for row in existing {
+                    if is_route(row)
+                        && sources.contains(&Port::source(&row.edge))
+                        && targets.contains(&Port::target(&row.edge))
+                    {
+                        plan.retired_edges.insert(row.edge.id);
+                    }
+                }
+            }
+        }
+        // A retired (-2) edge alone is excluded from graph construction. Keep the
+        // cut visible, and keep new shortcuts from combining through a junction.
+        for &port in &plan.split_ports {
+            additions.push((port.edge_to(port), RESOLVED_JUNCTION_CHROMOSOME_INDEX, 0));
+        }
+        (plan, additions)
     }
 }

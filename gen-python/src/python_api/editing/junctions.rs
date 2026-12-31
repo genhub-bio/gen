@@ -243,7 +243,12 @@ impl Projection {
         Ok(projection)
     }
 
-    fn write(self, conn: &GraphConnection, block_group_id: &HashId) -> PyResult<()> {
+    fn write(
+        self,
+        conn: &GraphConnection,
+        block_group_id: &HashId,
+        update_path: bool,
+    ) -> PyResult<()> {
         let original_ids = self
             .originals
             .iter()
@@ -274,7 +279,10 @@ impl Projection {
         let plan = EditPlan::new([], [], BTreeSet::new(), retired, false);
         let originals = Vec::from_iter(self.originals);
         write_edges(conn, block_group_id, &plan, None, &originals, additions)?;
-        project_reference(conn, block_group_id, &originals, &ports, &direct_ids)
+        if update_path {
+            project_reference(conn, block_group_id, &originals, &ports, &direct_ids)?;
+        }
+        Ok(())
     }
 }
 
@@ -342,6 +350,7 @@ pub(super) fn resolve_ports(
     graph: &GenGraph,
     stored: &[AugmentedEdge],
     mut ports: BTreeSet<Port>,
+    update_path: bool,
 ) -> PyResult<bool> {
     for row in stored {
         if row.chromosome_index == RESOLVED_JUNCTION_CHROMOSOME_INDEX {
@@ -350,7 +359,14 @@ pub(super) fn resolve_ports(
     }
     let mut crawler = PortCrawler::for_editing(*block_group_id);
     let selected = ports.into_iter().map(Port::junction).collect();
-    Ok(write_direct(conn, block_group_id, &mut crawler, graph, selected)? > 0)
+    Ok(write_direct(
+        conn,
+        block_group_id,
+        &mut crawler,
+        graph,
+        selected,
+        update_path,
+    )? > 0)
 }
 
 fn write_direct(
@@ -359,11 +375,12 @@ fn write_direct(
     crawler: &mut PortCrawler,
     graph: &GenGraph,
     selected: BTreeSet<GraphNode>,
+    update_path: bool,
 ) -> PyResult<usize> {
     let projection = Projection::collect(conn, crawler, graph, selected)?;
     let count = projection.junctions.len();
     if count > 0 {
-        projection.write(conn, block_group_id)?;
+        projection.write(conn, block_group_id, update_path)?;
     }
     Ok(count)
 }
@@ -384,7 +401,7 @@ pub(crate) fn resolve(
             .chain(before.iter().map(|&position| (position, false)));
         let selected = adjacent(conn, &mut crawler, positions)?;
         let current = current_graph(context, &graph.id)?;
-        let count = write_direct(conn, &graph.id, &mut crawler, &current, selected)?;
+        let count = write_direct(conn, &graph.id, &mut crawler, &current, selected, true)?;
         let summary = edit_summary(message, || {
             let noun = if count == 1 { "junction" } else { "junctions" };
             format!(

@@ -566,6 +566,68 @@ class JunctionResolutionTests(EditingTestCase):
         [both] = self.graph.search("TTAA", sequence_kind="exact")
         return both[1], both[2]
 
+    def test_disconnect_one_pair_at_a_shared_junction(self):
+        left, right = self.adjacent_replacements()
+        original = self.routes()
+        count = self.operation_count()
+        self.graph.disconnect(after=left, before=right | self.bases[7])
+        self.assertEqual(self.routes(), original - {"AATTAATT"})
+        self.assertEqual(self.operation_count(), count + 1)
+        self.graph.connect(after=left, before=right)
+        self.assertEqual(self.routes(), original)
+        self.assertEqual(self.operation_count(), count + 2)
+
+    def test_connect_and_disconnect_all_pairs_inside_a_node(self):
+        left = self.bases[0] | self.bases[1]
+        right = self.bases[4] | self.bases[6]
+        self.assertIsNone(self.graph.connect(after=left, before=right))
+        self.assertEqual(self.routes(), {"AACCGGTT", "AGGTT", "AAGGTT", "ATT", "AATT"})
+        self.assertEqual(self.export_sequence(self.graph), "AACCGGTT")
+        self.assertIsNone(self.graph.disconnect(after=left, before=right))
+        self.assertEqual(self.routes(), {"AACCGGTT"})
+
+    def test_disconnect_and_reconnect_consecutive_bases(self):
+        left, right = self.bases[3], self.bases[4]
+        self.graph.disconnect(after=left, before=right)
+        self.assertEqual(self.routes(), set())
+        self.assertEqual(self.export_sequence(self.graph), "AACCGGTT")
+        self.graph.connect(after=left, before=right)
+        self.assertEqual(self.routes(), {"AACCGGTT"})
+
+    def test_reconnect_an_unreachable_sink(self):
+        self.graph.disconnect(after=self.bases[-1], before=self.graph.sink)
+        self.assertEqual(self.routes(), set())
+        self.graph.connect(after=self.bases[-1], before=self.graph.sink)
+        self.assertEqual(self.routes(), {"AACCGGTT"})
+
+    def test_connections_follow_reading_order_and_accept_terminals(self):
+        reverse = self.bases.reverse_complement()
+        self.graph.connect(after=reverse[1], before=reverse[6])
+        self.assertEqual(self.routes(), {"AACCGGTT", "AATT"})
+        self.graph.disconnect(after=self.bases[1], before=self.bases[6])
+        self.graph.connect(after=self.graph.source, before=self.bases[4])
+        self.assertEqual(self.routes(), {"AACCGGTT", "GGTT"})
+        self.graph.disconnect(after=self.graph.source, before=self.bases[4])
+        self.assertEqual(self.routes(), {"AACCGGTT"})
+
+    def test_connection_errors_leave_history_alone(self):
+        count = self.operation_count()
+        for edit in (self.graph.connect, self.graph.disconnect):
+            with self.assertRaises(TypeError):
+                edit(after=self.bases[0])
+            with self.assertRaises(TypeError):
+                edit(self.bases[0], self.bases[2])
+            with self.assertRaises(TypeError):
+                edit(after=0, before=self.bases[2])
+            with self.assertRaisesRegex(ValueError, "mix strands"):
+                edit(after=self.bases[0], before=self.bases.reverse_complement()[0])
+        with self.assertRaisesRegex(ValueError, "made no changes"):
+            self.graph.disconnect(after=self.bases[0], before=self.bases[2])
+        with self.assertRaisesRegex(ValueError, "made no changes"):
+            self.graph.connect(after=self.bases[0], before=self.bases[1])
+        self.assertEqual(self.operation_count(), count)
+        self.assertEqual(self.routes(), {"AACCGGTT"})
+
     def test_isolate_one_connection_and_keep_the_other_three(self):
         left, right = self.adjacent_replacements()
         original = self.routes()
@@ -1066,6 +1128,33 @@ class GfaMotifEditingTests(EditingTestCase):
 
     def test_the_motif_has_every_route(self):
         self.assertEqual(self.sequences(), ["ABCDGHKL", "ABCDIJKL", "ABEFIJKL"])
+
+    def test_disconnect_removes_a_route_without_joining_its_flanks(self):
+        left, right = self.nodes["B"].end, self.nodes["E"].start
+        self.assertTrue(self.graph.has_path(left.node, right.node))
+        self.graph.disconnect(after=left, before=right)
+
+        self.assertEqual(self.sequences(), ["ABCDGHKL", "ABEFIJKL"])
+        self.assertFalse(self.graph.has_path(left.node, right.node))
+        self.assertEqual(left + 1, self.nodes["D"].start)
+        self.assertEqual(right - 1, self.nodes["C"].end)
+        self.assertFalse(self.contains(self.graph, "ABCDIJKL"))
+        self.assertEqual(self.export_sequence(self.graph), "ABCDIJKL")
+
+    def test_connect_fills_only_missing_pairs_and_disconnect_keeps_siblings(self):
+        left = self.nodes["B"].end | self.nodes["C"].end
+        right = self.nodes["D"].start | self.nodes["E"].start
+        self.graph.connect(after=left, before=right)
+        self.assertEqual(
+            self.sequences(), ["ABCDGHKL", "ABCDIJKL", "ABEFGHKL", "ABEFIJKL"]
+        )
+        self.graph.disconnect(after=left, before=self.nodes["E"].start)
+        self.assertEqual(self.sequences(), ["ABCDGHKL", "ABEFGHKL"])
+        self.assertEqual(self.export_sequence(self.graph), "ABCDIJKL")
+        self.graph.connect(after=left, before=self.nodes["E"].start)
+        self.assertEqual(
+            self.sequences(), ["ABCDGHKL", "ABCDIJKL", "ABEFGHKL", "ABEFIJKL"]
+        )
 
     def test_insert_with_one_side_reaches_every_route_there(self):
         self.graph.insert("xx", before=self.nodes["E"].start)

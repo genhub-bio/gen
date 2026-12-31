@@ -9,7 +9,8 @@
 //! donor the same way and use exclusive flanks on the destination.
 //!
 //! A stacked edit keeps the old connections and uses an index exempt from pruning.
-//! Other edits retire the replaced connections and update the current path if it crosses them.
+//! Direct connection edits leave the current path intact even when retiring one of its edges.
+//! Other edits update the current path if it crosses a replaced connection.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -56,6 +57,7 @@ mod connections;
 mod fragment;
 pub(crate) mod junctions;
 mod splice;
+pub(crate) use connections::ConnectionEdit;
 use fragment::Fragment;
 pub(crate) use fragment::derive_fragment;
 pub(crate) use splice::splice_graph;
@@ -663,7 +665,7 @@ fn anchors(graph: &GenGraph, positions: &[Position], left: bool) -> PyResult<Vec
         .map(|(position, block)| {
             if position.points_outside(left) {
                 return Err(PyValueError::new_err(
-                    "cannot insert before the graph start or after the graph end",
+                    "cannot edit before the graph start or after the graph end",
                 ));
             }
             let coordinate = (position.coordinate + i64::from(left)).min(block.sequence_end);
@@ -943,7 +945,7 @@ fn reads_reverse(positions: &[Position]) -> PyResult<bool> {
         .collect::<HashSet<_>>();
     if strands.len() > 1 {
         return Err(PyValueError::new_err(
-            "positions mix strands; insert on each strand separately",
+            "positions mix strands; edit each strand separately",
         ));
     }
     Ok(strands.contains(&true))
@@ -1047,6 +1049,29 @@ fn interval_plan(graph: &GenGraph, span: EditSpan, stack: bool) -> PyResult<Edit
     Ok(plan)
 }
 
+/// Include junctions that could otherwise route a new edge to unselected neighbors.
+fn edit_ports(graph: &GenGraph, after: &[Anchor], before: &[Anchor]) -> PyResult<BTreeSet<Port>> {
+    let mut ports = boundary_ports(graph, after, true)?;
+    ports.extend(boundary_ports(graph, before, false)?);
+    // The junction an insertion returns to also leads back into it. That link is unused
+    // until an edit enters or leaves the insertion partway.
+    for blocks in kosaraju_scc(graph) {
+        if after
+            .iter()
+            .chain(before)
+            .any(|anchor| blocks.contains(&anchor.block))
+        {
+            ports.extend(
+                blocks
+                    .into_iter()
+                    .filter(|&block| is_routing_block(block))
+                    .map(|block| Anchor::start_of(block).port()),
+            );
+        }
+    }
+    Ok(ports)
+}
+
 impl Edit<'_> {
     /// The ports at existing block boundaries that this edit connects to.
     fn ports(&self, graph: &GenGraph) -> PyResult<BTreeSet<Port>> {
@@ -1063,25 +1088,7 @@ impl Edit<'_> {
                 )
             }
         };
-        let mut ports = boundary_ports(graph, &after, true)?;
-        ports.extend(boundary_ports(graph, &before, false)?);
-        // The junction an insertion returns to also leads back into it. That link is unused
-        // until an edit enters or leaves the insertion partway.
-        for blocks in kosaraju_scc(graph) {
-            if after
-                .iter()
-                .chain(&before)
-                .any(|anchor| blocks.contains(&anchor.block))
-            {
-                ports.extend(
-                    blocks
-                        .into_iter()
-                        .filter(|&block| is_routing_block(block))
-                        .map(|block| Anchor::start_of(block).port()),
-                );
-            }
-        }
-        Ok(ports)
+        edit_ports(graph, &after, &before)
     }
 
     fn plan(&self, graph: &GenGraph, stack: bool) -> PyResult<(EditPlan, bool)> {
@@ -1146,7 +1153,7 @@ impl Edit<'_> {
                 let mut graph = current_graph(context, &source.id)?;
                 let mut existing = BlockGroupEdge::edges_for_block_group(conn, &source.id, None);
                 let ports = self.ports(&graph)?;
-                if junctions::resolve_ports(conn, &source.id, &graph, &existing, ports)? {
+                if junctions::resolve_ports(conn, &source.id, &graph, &existing, ports, true)? {
                     graph = current_graph(context, &source.id)?;
                     existing = BlockGroupEdge::edges_for_block_group(conn, &source.id, None);
                 }
@@ -1701,8 +1708,8 @@ mod tests {
     use crate::python_api::{
         block_group::PySequenceGraph,
         editing::{
-            TargetInterval, TargetSite, delete_span, insert_at_positions, replace_span,
-            splice::splice_graph,
+            ConnectionEdit, TargetInterval, TargetSite, delete_span, insert_at_positions,
+            replace_span, splice::splice_graph,
         },
         graph_search::PyGraphLocus,
         position::Position,
@@ -1983,6 +1990,82 @@ mod tests {
             .expect("should load both nodes");
         assert_eq!(nodes.len(), 2);
         assert_eq!(nodes[0].sequence_hash, nodes[1].sequence_hash);
+    }
+
+    #[test]
+    fn test_disconnect_retires_all_chromosome_rows_of_one_edge() {
+        let fixture = fixture(
+            &[
+                (START, "AA", 0),
+                ("AA", "CC", 0),
+                ("AA", "CC", 1),
+                ("AA", "GG", 2),
+                ("CC", END, 0),
+                ("GG", END, 2),
+            ],
+            &["AA", "CC"],
+        );
+        let graph = &fixture.graph;
+        let left = fixture.position("AA", 1);
+        let right = fixture.position("CC", 0);
+        ConnectionEdit::Disconnect
+            .apply(graph, &[left], &[right])
+            .expect("should retire both copies of the connection");
+
+        let rows =
+            BlockGroupEdge::edges_for_block_group(fixture.context.graph().conn(), &graph.id, None);
+        let indexes = rows
+            .iter()
+            .filter(|row| {
+                row.edge.source_node_id == left.node_id && row.edge.target_node_id == right.node_id
+            })
+            .map(|row| row.chromosome_index)
+            .collect::<Vec<_>>();
+        assert_eq!(indexes, [PRESERVE_EDIT_SITE_CHROMOSOME_INDEX]);
+        assert_eq!(fixture.sequences(), strings(&["AAGG"]));
+        assert_eq!(fixture.path_sequence(), "AACC");
+    }
+
+    #[test]
+    fn test_connection_edits_preserve_current_path_through_junction() {
+        let fixture = fixture(&[(START, "AACC", 0), ("AACC", END, 0)], &["AACC"]);
+        fixture.store_deletion("AACC", 0, 2);
+        let conn = fixture.context.graph().conn();
+        let graph = &fixture.graph;
+        let current = || {
+            BlockGroup::get_current_path(conn, &graph.id, None).expect("should have a current path")
+        };
+        let stored = || BlockGroupEdge::edges_for_block_group(conn, &graph.id, None);
+        let jump = stored()
+            .into_iter()
+            .find(|row| row.edge.target_coordinate == 2 && row.edge.source_coordinate == 0)
+            .expect("should find the prefix deletion");
+        let mut path_edges = Path::edge_ids_for_path(conn, &current().id, None);
+        path_edges.insert(1, jump.edge.id);
+        let path = Path::create(conn, "short", &graph.id, &path_edges)
+            .expect("should create a path through the junction");
+        let after = [fixture.position(START, 0)];
+        let before = [fixture.position("AACC", 2)];
+
+        ConnectionEdit::Disconnect
+            .apply(graph, &after, &before)
+            .expect("should retire the shortcut through the junction");
+        let indexes = stored()
+            .into_iter()
+            .filter(|row| {
+                row.edge.source_node_id == PATH_START_NODE_ID && row.edge.target_coordinate == 2
+            })
+            .map(|row| row.chromosome_index)
+            .collect::<Vec<_>>();
+        assert_eq!(indexes, [PRESERVE_EDIT_SITE_CHROMOSOME_INDEX]);
+        assert_eq!(current().id, path.id);
+        assert_eq!(fixture.path_sequence(), "CC");
+
+        ConnectionEdit::Connect
+            .apply(graph, &after, &before)
+            .expect("should restore the shortcut");
+        assert_eq!(current().id, path.id);
+        assert_eq!(Path::edge_ids_for_path(conn, &path.id, None), path_edges);
     }
 
     #[test]
