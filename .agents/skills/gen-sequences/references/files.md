@@ -123,6 +123,16 @@ alignment. `graph.all_sequences()` can include combinations absent from the inpu
 
 ## Annotation files
 
+**Check which sequence the GFF or BED file uses as its reference.** Gen interprets
+feature coordinates on the selected graph's current path when it reads the file.
+Importing the file before editing does not freeze those coordinates. An upstream
+insertion or deletion can silently move a feature onto different bases.
+
+For example, after a two-base insertion before a feature at GFF positions 5–8,
+the original bases are now at positions 7–10. Gen still reads positions 5–8.
+Even if the contig names match, verify that the current path uses the file's
+coordinate system before relying on the annotations.
+
 ```python
 op = repo.import_annotations(filename, format=None, index=None, name=None, message=None)
 graph.annotations        # database and attached-file annotations together

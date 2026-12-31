@@ -126,6 +126,10 @@ are rejected.
 
 A `SequenceGraph` exposes `name`, `id`, `sample`, `collection`, and `annotations`.
 
+- `graph.current_path` is a read-only property. It returns a `Locus` snapshot of the
+  whole path when you read it. Use `graph[:]` as shorthand. After an edit, read the
+  property again to get the updated path. Both forms raise `ValueError` if the graph
+  has no current path. Use `graph.all_sequences()` to read every route.
 - `graph.search(query, sequence_kind="dna")` returns matching `Locus` objects. Kinds include
   `"exact"`, `"dna"`, `"ssdna"`, and `"protein"`. `repo.search(query, sgs=None,
   sequence_kind="dna")` searches selected graphs or all graphs and returns `(graph, loci)` pairs.
@@ -133,8 +137,8 @@ A `SequenceGraph` exposes `name`, `id`, `sample`, `collection`, and `annotations
   indexes one. Search loads an available index automatically. `repo.clear_index(sgs=None)` clears
   all or selected indexes; `graph.clear_index()` clears one.
 - `graph[i]` returns a `Position` on the current path, counting from zero. `graph[-1]` is its
-  last base and `graph[:]` is a `Locus` covering the whole path. Indexing a graph without a
-  current path raises `ValueError`. Use `reference[i].on(edited)` to find the same base in
+  last base. Indexing a graph without a current path raises `ValueError`.
+  Use `reference[i].on(edited)` to find the same base in
   another graph after an edit shifts its coordinates. This requires a shared node containing
   that base and raises `ValueError` if the edited graph no longer reaches it.
 - `graph[100:110]`, `graph.locus(100, 110)` and `graph.region("chr1:100-110")` select the
@@ -308,14 +312,14 @@ Insertion and replacement require a nonempty sequence. To remove an interval, us
 ### Follow selected alleles on the current path
 
 Add alternatives once and pass the returned alleles to `graph.compose(alleles)`
-or `graph.compose_many(combinations)`. Each result follows `graph[:]` outside
+or `graph.compose_many(combinations)`. Each result follows `graph.current_path` outside
 the chosen edits. This is the current path used by graph indexing and the
 viewer. Additive edits preserve it. If a replacement, deletion or insertion
 changes the current path, later compositions use that updated path.
 
 ```python
 graph = repo.import_sequence("AAAACCGGTTAC", name="example")
-reference = graph[:]
+reference = graph.current_path
 first = graph.add_bypass((reference[4], reference[5]))
 second = graph.add_bypass((reference[6], reference[7]))
 variant = graph.add_variant((reference[8], reference[9]), "GA")
@@ -331,6 +335,23 @@ The batch returns one `Locus` per selection in input order. An empty selection
 returns the current path. A complete bypass returns an empty locus. These
 read-only queries load the live graph once per call, resolve each distinct
 allele object once and check the resulting joins without enumerating paths.
+
+Use `graph.set_path(path=locus)` to make a complete forward route the current
+path for indexing, coordinates and FASTA export. This also works on graphs
+without a current path. It leaves all graph edges unchanged. Selecting the
+current route again creates no history entry or transaction undo step.
+
+```python
+graph.set_path(path=both)
+assert str(graph.current_path) == "AAAATTAC"
+graph.set_path(path=reference)
+```
+
+The locus contains the bases between `graph.source` and `graph.sink`. Gen
+checks both sentinel connections and every join against the live graph.
+Partial loci and routes broken by `disconnect()` raise `ValueError`. An empty
+locus is valid only when a route connects the sentinels without reading any
+bases. In that case, `graph.current_path` and `graph[:]` both return an empty `Locus`.
 
 For an introduced allele, composition finds the nearest current-path blocks
 that connect to the start and end of `allele.locus`. It can cross zero-width

@@ -40,7 +40,7 @@ use petgraph::{
 use pyo3::{
     exceptions::{PyRuntimeError, PyTypeError, PyValueError},
     prelude::*,
-    types::{PyDict, PyTuple},
+    types::{PyDict, PySlice, PyTuple},
 };
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
@@ -49,7 +49,7 @@ use super::{
     annotation::{PyAnnotation, annotation_lookup_error},
     editing::{
         ConnectionEdit, TargetInterval, TargetSite, delete_span, derive_fragment,
-        insert_at_positions, junctions, replace_span, span_between, splice_graph,
+        insert_at_positions, junctions, replace_span, set_path, span_between, splice_graph,
     },
     graph_node::PyGraphNode,
     graph_read::{
@@ -134,8 +134,9 @@ where
 /// graph to its end spells one possible sequence, so a single graph can hold a reference together
 /// with its variants, edits and design alternatives. The graph's current path is one such route,
 /// and region strings such as ``"chr1:100-200"`` and integer coordinates count along it.
-/// Use ``graph[i]`` for a single `Position`, ``graph[i:j]`` for a `Locus` or ``graph[:]`` for the
-/// entire current path. Negative indices count from the end.
+/// Read ``graph.current_path`` (shorthand ``graph[:]``) for the entire path as a `Locus`.
+/// Use ``graph[i]`` for one `Position` or ``graph[i:j]`` for a slice. Negative indices count
+/// from the end.
 ///
 /// Get a sequence graph from a `Repository` import, such as `Repository.import_fasta` or
 /// `Repository.import_sequence`, from a `Sample`, or with `Repository.get_sequence_graphs`. Every
@@ -655,13 +656,50 @@ impl PySequenceGraph {
             .collect())
     }
 
+    /// A `Locus` snapshot of the current path at the time of access.
+    ///
+    /// Later edits leave this snapshot unchanged. Read ``graph.current_path`` again
+    /// for the updated path. ``graph[:]`` is shorthand for this read-only property.
+    /// Raises `ValueError` if the graph has no current path. Use ``graph.all_sequences()``
+    /// to read every route, with identical sequences listed once.
+    #[getter]
+    fn current_path(&self) -> PyResult<PyGraphLocus> {
+        self.current_locus()
+    }
+
     /// Read a `Position` or a slice of the graph's current path.
     ///
-    /// Slice bounds are zero-based and half-open. An empty slice or out-of-range index
-    /// raises `IndexError`. A missing current path or a step other than 1 raises `ValueError`.
+    /// Slice bounds are zero-based and half-open. ``graph[:]`` returns the entire path,
+    /// even when it has no bases. Other empty slices and out-of-range indices
+    /// raise `IndexError`. A missing current path or a step other than 1 raises `ValueError`.
     #[gen_stub(override_return_type(type_repr = "Position | Locus", imports = ()))]
     fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        self.current_locus()?.__getitem__(key)
+        let path = self.current_locus()?;
+        // A whole path can be empty, while a slice selecting no bases is invalid.
+        if let Ok(slice) = key.cast::<PySlice>()
+            && slice.getattr("start")?.is_none()
+            && slice.getattr("stop")?.is_none()
+            && slice.getattr("step")?.is_none()
+        {
+            return Py::new(key.py(), path).map(Py::into_any);
+        }
+        path.__getitem__(key)
+    }
+
+    /// Make a complete forward `Locus` the current path without changing any graph edges.
+    ///
+    /// The locus omits the zero-width sentinels. Its first base must follow
+    /// ``graph.source`` and its last base must lead to ``graph.sink``. Every join
+    /// must still exist. A partial or disconnected route raises ``ValueError``.
+    ///
+    /// Examples
+    /// --------
+    /// >>> original = graph.current_path
+    /// >>> variant = graph.add_variant(graph[2], "TT")
+    /// >>> graph.set_path(path=graph.compose([variant]))
+    /// >>> graph.set_path(path=original)
+    fn set_path(&self, path: &PyGraphLocus) -> PyResult<()> {
+        set_path(self, path)
     }
 
     /// The `Locus` between two coordinates of the current path.

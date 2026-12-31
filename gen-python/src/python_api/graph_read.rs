@@ -216,6 +216,16 @@ pub(crate) fn shortest_route(
     start: GraphNode,
     end: GraphNode,
 ) -> Option<Vec<GraphNode>> {
+    shortest_route_through(graph, start, end, |block| !is_terminal(block.node_id))
+}
+
+/// Restrict intermediate blocks when reconstructing a route between known endpoints.
+pub(super) fn shortest_route_through(
+    graph: &GenGraph,
+    start: GraphNode,
+    end: GraphNode,
+    allowed: impl Fn(GraphNode) -> bool,
+) -> Option<Vec<GraphNode>> {
     let mut parents: HashMap<GraphNode, GraphNode> = HashMap::new();
     let mut queue = VecDeque::from([start]);
     let mut seen = HashSet::from([start]);
@@ -229,7 +239,7 @@ pub(crate) fn shortest_route(
             return Some(route);
         }
         for successor in graph.neighbors_directed(block, Outgoing) {
-            if (successor == end || !is_terminal(successor.node_id))
+            if (successor == end || allowed(successor))
                 && forward_edge(graph, block, successor)
                 && seen.insert(successor)
             {

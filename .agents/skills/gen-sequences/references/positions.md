@@ -6,6 +6,17 @@ can share bases with other routes.
 
 ## Loci and positions
 
+Read `graph.current_path` (shorthand `graph[:]`) for the whole path. This read-only
+property returns a `Locus` snapshot, so read it again after edits. A path with zero
+bases gives an empty `Locus`. A graph without a current path raises `ValueError`.
+Use `graph.all_sequences()` for the distinct sequences across all routes.
+
+**Check GFF and BED coordinates before using a feature as an edit target.**
+Gen reads file coordinates along the selected graph's current path. An upstream
+insertion or deletion can silently shift a reference feature onto different bases.
+Verify that the current path matches the file's coordinate system, even if the
+contig names match. See [Annotation files](files.md#annotation-files).
+
 ```python
 # The graph is named vector and has at least eight bases.
 # other_graph is a copy that shares the original nodes.
@@ -56,8 +67,8 @@ Use `subgraph()` to retain alternatives across a fork.
 Indexing a graph follows its current path. On a graph or locus, integer indexing
 returns a `Position` and unit-step slicing returns a `Locus`. Python slicing
 supports omitted/negative/clipped bounds; explicit `locus.slice(start, end)` requires an in-range
-nonempty span. Empty slices raise `IndexError` and steps other than one fail. Reverse
-complement changes strand and reading order; use `reverse_complement()`, not `[::-1]`.
+nonempty span. Empty slices other than `graph[:]` raise `IndexError`. Only a step of one
+is supported. Use `reverse_complement()` to reverse the reading order and change the strand.
 
 A `Node` exposes its bases as `node.sequence` and its length as `len(node)` or `node.length`.
 Indexing and slicing follow the same rules as for loci, on the forward strand. `node[-1]`

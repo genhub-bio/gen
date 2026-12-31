@@ -56,10 +56,12 @@ use super::{
 mod connections;
 mod fragment;
 pub(crate) mod junctions;
+mod path;
 mod splice;
 pub(crate) use connections::ConnectionEdit;
 use fragment::Fragment;
 pub(crate) use fragment::derive_fragment;
+pub(crate) use path::set_path;
 pub(crate) use splice::splice_graph;
 
 /// The chromosome indexes an edge is recorded under. Edits never write phases.

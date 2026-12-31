@@ -25,10 +25,19 @@ with `sed`/Biopython/string slicing and re-import: that loses history, annotatio
 alternatives. You can use Biopython to parse records for `repo.import_sequence()`
 or whole alignments for `repo.import_alignment()`.
 
-A **sequence graph can hold many sequences**. A library import, `add_variant()` call or
-VCF update can introduce many paths. `graph.all_sequences()` returns one `Sequence`
-per distinct spelling. Read its bases with `str(sequence)`. Gen builds the whole list,
-so avoid it on very large libraries. `locus.sequence` is the string for one region. A `Sample`
+A graph can contain many routes. Its **current path defines the graph's linear
+coordinate system**. Integer indexing, regions such as `graph.region("chr1:4-8")`
+and the coordinate scale on plots with `align_path=True` all follow this path.
+
+Read `graph.current_path` (shorthand `graph[:]`) for a `Locus` snapshot. Both forms
+raise `ValueError` if there is no current path. Use `graph.current_path.sequence`
+for its bases. Edits can change the path and shift
+coordinates relative to the original reference. Read the path again after edits
+and [check the coordinate system of annotation files](references/files.md#annotation-files).
+
+Use `graph.all_sequences()` to inspect every route. It returns one `Sequence` per distinct
+spelling. Read its bases with `str(sequence)`. Gen builds the whole list, so avoid it on
+very large libraries. `locus.sequence` is the string for one region. A `Sample`
 is a repository-bound, live view of graphs sharing a sample name and collection. Its list accessors
 query current membership; each iteration uses the graphs present when it starts. A `Repository`
 holds graph data, collections, branches and history.
