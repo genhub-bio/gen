@@ -1319,8 +1319,8 @@ class SerialEditsTests(EditingTestCase):
         # After the first variant nothing reads the reference base before the junction, so
         # only the junction itself leads into the second variant.
         for name, second, expected in [
-            ("replaced", (5, "TG", "AC", "0/1"), ["AACAGACGTTA", "AACAGTGGTTA"]),
-            ("deleted", (4, "CTG", "C", "0/1"), ["AACAGGTTA", "AACAGTGGTTA"]),
+            ("replaced", (5, "TG", "AC", "0/1"), ["AATAGACGTTA", "AATAGTGGTTA"]),
+            ("deleted", (4, "CTG", "C", "0/1"), ["AATAGGTTA", "AATAGTGGTTA"]),
         ]:
             with self.subTest(second=name):
                 first = (3, "CC", "TAG", "1/1")
@@ -1331,7 +1331,7 @@ class SerialEditsTests(EditingTestCase):
                 bases = reference.locus(0, 10)
                 piece = one.subgraph(f"{name}_piece", bases[1], bases[6])
                 both.splice(piece, after=bases[0], before=bases[7])
-                self.assertEqual(self.routes(both), ["AACAGTGGTTA"])
+                self.assertEqual(self.routes(both), ["AATAGTGGTTA"])
 
     def test_repeating_a_stored_edit_records_no_operation(self):
         span = (self.bases[2], self.bases[3])
@@ -1406,10 +1406,10 @@ class SerialEditsTests(EditingTestCase):
         graph = self.import_calls(
             "called", (3, "CC", "TAG", "1/1"), (5, "TG", "AC", "0/1")
         )
-        self.assertEqual(self.routes(graph), ["AACAGACGTTA", "AACAGTGGTTA"])
+        self.assertEqual(self.routes(graph), ["AATAGACGTTA", "AATAGTGGTTA"])
         [variant] = graph.search("ACG", sequence_kind="exact")
         graph.delete(variant.start)
-        self.assertEqual(self.routes(graph), ["AACAGCGTTA", "AACAGTGGTTA"])
+        self.assertEqual(self.routes(graph), ["AATAGCGTTA", "AATAGTGGTTA"])
 
     def test_insertion_at_the_start_follows_a_deleted_prefix(self):
         self.graph.delete((self.bases[0], self.bases[1]))
