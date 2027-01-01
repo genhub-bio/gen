@@ -69,6 +69,11 @@ replacement, :meth:`SequenceGraph.add_insertion` for an insertion,
 same inclusive span as ``replace``. ``add_insertion`` takes the same exclusive
 flanks as ``insert``.
 
+Pass the alleles returned by ``add_variant``, ``add_insertion`` or ``add_bypass``
+to :meth:`SequenceGraph.compose` or try several combinations with
+:meth:`SequenceGraph.compose_many`. Both start from the current path by
+default. Pass ``reference_path=`` to start from another complete route in the graph.
+
 Import a library in its own sample with :meth:`Repository.import_library` or
 :meth:`Repository.import_library_files` (parts FASTA followed by layout CSV).
 Set ``merge_ends=True`` on import to share common ends within the library.

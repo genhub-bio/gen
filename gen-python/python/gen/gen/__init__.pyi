@@ -3435,32 +3435,63 @@ class SequenceGraph:
         anywhere in this graph. In that case it copies the entire selection
         and its stored annotations.
         """
-    def compose(self, alleles: typing.Sequence[Allele]) -> Locus:
+    def compose(
+        self,
+        alleles: typing.Sequence[Allele],
+        *,
+        reference_path: typing.Optional[Locus] = None,
+    ) -> Locus:
         r"""
-        Follow the graph's current path except at the selected alleles.
+        Return a route through this graph with the selected alleles.
 
-        Uses the same current path as ``graph[:]``. It must be nonempty and forward.
-        Introduced bases use the nearest connected flanks on the current path.
-        Deletions use their inclusive span. Repeated blocks, overlapping intervals
-        and disconnected selections raise ``ValueError``.
-        Adjacent deletions may share a bypass. A complete bypass returns an empty locus.
-        """
-    def compose_many(
-        self, combinations: typing.Sequence[typing.Sequence[Allele]]
-    ) -> builtins.list[Locus]:
-        r"""
-        Return one locus per selection, projecting the current path once.
+        Pass alleles returned by ``add_variant``, ``add_insertion`` or ``add_bypass``.
+        For several combinations, use `SequenceGraph.compose_many`, which loads
+        the graph once.
 
-        Each selection follows the rules of ``compose``. An empty selection returns
-        the current path. Supply insertions at the same site in forward graph order.
-        Other edits can be given in any order.
+        By default, composition starts from ``graph.current_path``. Pass a complete,
+        nonempty forward route as ``reference_path`` to use it without changing
+        the current path. This also works on graphs with no current path.
+
+        Composition follows existing connections in the live graph. If ``replace``
+        or ``delete`` removed bases from the route or an allele, it raises
+        ``ValueError``. It cannot replay an earlier edit.
+
+        Introduced bases use the nearest connected flanks on the route. Bypasses
+        use their inclusive span. Adjacent deletions may share a bypass. A complete
+        bypass returns an empty locus. Repeated blocks, overlapping intervals and
+        disconnected selections raise ``ValueError``.
 
         Examples
         --------
-        >>> reference = graph[:]
+        To select a variant inside an insertion, compose the insertion first.
+
+        >>> insertion = graph.add_insertion("GACT", before=graph[4])
+        >>> nested = graph.add_variant(insertion.locus[1], "C")
+        >>> inserted = graph.compose([insertion])
+        >>> changed = graph.compose([nested], reference_path=inserted)
+        """
+    def compose_many(
+        self,
+        combinations: typing.Sequence[typing.Sequence[Allele]],
+        *,
+        reference_path: typing.Optional[Locus] = None,
+    ) -> builtins.list[Locus]:
+        r"""
+        Return one locus per allele combination in input order, loading the graph once.
+
+        Group alleles returned by ``add_variant``, ``add_insertion`` or ``add_bypass``.
+        Each combination follows the rules of `SequenceGraph.compose` and starts
+        from ``reference_path`` or, if omitted, ``graph.current_path``.
+
+        An empty selection returns the starting route. Supply insertions at the
+        same site in forward graph order. Other edits can be given in any order.
+
+        Examples
+        --------
+        >>> reference = graph.current_path
         >>> a = graph.add_bypass(reference[1])
         >>> b = graph.add_bypass(reference[2])
-        >>> current, first, both = graph.compose_many([[], [a], [a, b]])
+        >>> original, first, both = graph.compose_many([[], [a], [a, b]], reference_path=reference)
         """
     def circularize(self) -> None:
         r"""

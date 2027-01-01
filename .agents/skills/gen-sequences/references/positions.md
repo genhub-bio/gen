@@ -160,6 +160,32 @@ For a cut at a position with a single preceding base, use
 For libraries, `merge_ends=True` can expose shared bases at internal column boundaries.
 A mandatory node need not cover a whole annotated part.
 
+## Compose alleles on a route
+
+Call `graph.compose(alleles)` for one selection or `graph.compose_many(combinations)`
+to load the graph once for a batch. Pass the `Allele` objects returned by
+`add_variant()`, `add_insertion()` or `add_bypass()`. Both methods return routes
+without changing the graph. The batch returns one `Locus` per selection in input
+order, and an empty selection returns the starting route.
+
+Both methods default to `graph.current_path`. Pass `reference_path=` with a
+complete, nonempty forward `Locus` from source to sink to use a saved route
+without calling `set_path()`. On a graph with no current path, pass a complete
+route found by `graph.search()`.
+
+```python
+# Use an existing insertion allele and a variant inside its introduced bases.
+inserted = graph.compose([insertion])
+changed = graph.compose([nested], reference_path=inserted)
+routes = graph.compose_many([[], [nested]], reference_path=inserted)
+assert routes == [inserted, changed]
+```
+
+Select the insertion first so the nested allele has flanks on the starting
+route. Composition follows live graph connections. If `replace()` or `delete()`
+removed bases from the saved route or a selected allele, composition raises
+`ValueError`. It cannot replay the earlier edit.
+
 ## Search and reading sequence
 
 ```python

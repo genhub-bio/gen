@@ -309,13 +309,13 @@ Keep both alternatives in a list because a Python set would collapse them.
 Insertion and replacement require a nonempty sequence. To remove an interval, use
 `delete()`. A failed edit leaves the graph and its history unchanged.
 
-### Follow selected alleles on the current path
+### Follow selected alleles on a route
 
-Add alternatives once and pass the returned alleles to `graph.compose(alleles)`
-or `graph.compose_many(combinations)`. Each result follows `graph.current_path` outside
-the chosen edits. This is the current path used by graph indexing and the
-viewer. Additive edits preserve it. If a replacement, deletion or insertion
-changes the current path, later compositions use that updated path.
+Pass alleles returned by `add_variant`, `add_insertion` or `add_bypass` to
+`graph.compose(alleles)`. Use `graph.compose_many(combinations)` to try several
+selections at once. Both methods follow `graph.current_path` outside the chosen
+edits by default. Pass `reference_path=reference` to start from a different complete
+route without changing the current path.
 
 ```python
 graph = repo.import_sequence("AAAACCGGTTAC", name="example")
@@ -327,14 +327,31 @@ insertion = graph.add_insertion("TC", before=reference[10])
 
 both = graph.compose([first, second])
 assert str(both) == "AAAATTAC"
-loci = graph.compose_many([[], [first], [first, second, variant, insertion]])
+selections = [[], [first], [first, second, variant, insertion]]
+loci = graph.compose_many(selections, reference_path=reference)
 assert [str(locus) for locus in loci] == ["AAAACCGGTTAC", "AAAAGGTTAC", "AAAAGATCAC"]
 ```
 
 The batch returns one `Locus` per selection in input order. An empty selection
-returns the current path. A complete bypass returns an empty locus. These
+returns the starting route. A complete bypass returns an empty locus. These
 read-only queries load the live graph once per call, resolve each distinct
 allele object once and check the resulting joins without enumerating paths.
+
+Composition uses the graph as it exists now. A route saved before `set_path()`
+can still be used with `reference_path=`. If `replace()` or `delete()` removes bases from
+the starting route or a selected allele, composition raises `ValueError`.
+On a graph without a current path, pass a complete route found by `graph.search()`.
+
+To select a variant inside an insertion, apply the insertion first. Its bases
+then provide the flanks for the nested variant.
+
+```python
+insert = graph.add_insertion("GACT", before=reference[4])
+nested = graph.add_variant(insert.locus[1], "C")
+inserted = graph.compose([insert])
+changed = graph.compose([nested], reference_path=inserted)
+assert str(changed) == "AAAAGCCTCCGGTTAC"
+```
 
 Use `graph.set_path(path=locus)` to make a complete forward route the current
 path for indexing, coordinates and FASTA export. This also works on graphs
@@ -344,6 +361,8 @@ current route again creates no history entry or transaction undo step.
 ```python
 graph.set_path(path=both)
 assert str(graph.current_path) == "AAAATTAC"
+assert graph.compose([]) == both
+assert graph.compose([], reference_path=reference) == reference
 graph.set_path(path=reference)
 ```
 
@@ -353,18 +372,18 @@ Partial loci and routes broken by `disconnect()` raise `ValueError`. An empty
 locus is valid only when a route connects the sentinels without reading any
 bases. In that case, `graph.current_path` and `graph[:]` both return an empty `Locus`.
 
-For an introduced allele, composition finds the nearest current-path blocks
+For an introduced allele, composition finds the nearest blocks on the chosen route
 that connect to the start and end of `allele.locus`. It can cross zero-width
 junctions but cannot pick up extra bases to reach the path. This keeps
 neighboring bases unless you also select their bypass. When the two flanks
-are consecutive on the current path, the allele acts as an insertion. This
+are consecutive on that route, the allele acts as an insertion. This
 also applies when a deletion brings those flanks together. An alternative to
 an entire variant can itself be selected when both flanks connect to the
-current path.
+chosen route.
 
 A deletion has no introduced bases. Its `allele.span` identifies the bases to
 skip, even when two adjacent deletions share a single edge. Each endpoint must
-match exactly once on the current path, including for superpositions.
+match exactly once on the chosen route, including for superpositions.
 
 Composition requires a nonempty forward path of whole blocks. You can target
 bases on either strand. Results follow the forward path, so use

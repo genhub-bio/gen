@@ -71,6 +71,7 @@ loci so alternatives and annotations survive. Use strings only to inspect the re
 | import sequences or multiple sequence alignments from memory (strings, Biopython records or alignments) | [Choosing an import](references/files.md#choosing-an-import) |
 | import, update or export sequence files (FASTA, GenBank, GFA, VCF, GFF/BED, library CSV), or keep a non-sequence file | [references/files.md](references/files.md) |
 | search or inspect sequence, navigate nodes and routes | [positions.md](references/positions.md) |
+| select existing alleles with `graph.compose()` or `graph.compose_many()`, including on a saved `reference_path` | [Compose alleles on a route](references/positions.md#compose-alleles-on-a-route) |
 | edit, apply variants, translate DNA to protein, annotate or build a combinatorial library | [design.md](references/design.md) and [positions.md](references/positions.md) |
 | reverse translate a protein graph or library, optimize codons, project selected paths onto DNA or use DNA Chisel constraints and objectives | [codon-optimization.md](references/codon-optimization.md) for the `gen[codon]` install check and examples |
 | plan molecular cloning (Golden Gate, Gibson assembly or homologous recombination) | [Plan a library assembly](references/assembly.md#plan-a-library-assembly) in addition to both editing references |
