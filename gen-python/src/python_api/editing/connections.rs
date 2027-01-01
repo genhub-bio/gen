@@ -69,7 +69,8 @@ impl PySequenceGraph {
     ///
     /// Call this after `Repository.stitch` or `splice` to close a linear assembly.
     /// Every last base connects to every first base, including branches outside
-    /// the current path.
+    /// the current path. Use `connect` for individual pairs. Adding a connection
+    /// alone does not mark the graph as circular.
     ///
     /// Stepping forward from the last base can now reach both the first base and
     /// the sink. Indexing and default FASTA export still read the current path
@@ -89,7 +90,7 @@ impl PySequenceGraph {
     /// >>> construct.circularize()
     /// >>> construct[0] in (construct[-1] + 1)
     /// True
-    /// >>> construct[:].sequence
+    /// >>> construct.current_path.sequence
     /// 'AACC'
     fn circularize(&self) -> PyResult<()> {
         run_context_operation_write(

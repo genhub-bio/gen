@@ -844,6 +844,9 @@ construct = repo.stitch([left, right], "assembly", "construct")
 construct.circularize()
 ```
 
+Use `connect()` for selected pairs of ends. Even a connection from the last
+base to the first leaves the graph's circular marker unchanged.
+
 ### Working on a subgraph
 
 To copy two parallel arms and keep each route intact, combine their start and

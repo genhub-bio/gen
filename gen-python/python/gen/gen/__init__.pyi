@@ -3578,6 +3578,7 @@ class SequenceGraph:
         Supply both keywords in reading order on one strand. The positions can be on
         different branches. With superpositions this adds every missing pairing.
         Use separate calls to allow only specific pairs.
+        To close the ends and mark the graph as circular, use `circularize`.
 
         Existing routes and the current path stay intact. To skip a span and get an
         `Allele` for `compose`, use `add_bypass`. If no pair changes, `connect` raises
@@ -3727,7 +3728,8 @@ class SequenceGraph:
         every left flank must reach every right flank. With one `SuperPosition`,
         its members must have identical neighbors on the insertion side.
         Use `add_subgraph` to keep the original routes or `Repository.stitch` to
-        create a new graph without editing either input.
+        create a new graph without editing either input. To close a linear
+        assembly after splicing, call `circularize`.
 
         If the current path crosses the site, it follows the donor's current
         path through the selected span. A missing donor path then raises
@@ -3851,7 +3853,8 @@ class SequenceGraph:
 
         Call this after `Repository.stitch` or `splice` to close a linear assembly.
         Every last base connects to every first base, including branches outside
-        the current path.
+        the current path. Use `connect` for individual pairs. Adding a connection
+        alone does not mark the graph as circular.
 
         Stepping forward from the last base can now reach both the first base and
         the sink. Indexing and default FASTA export still read the current path
@@ -3871,7 +3874,7 @@ class SequenceGraph:
         >>> construct.circularize()
         >>> construct[0] in (construct[-1] + 1)
         True
-        >>> construct[:].sequence
+        >>> construct.current_path.sequence
         'AACC'
         """
 

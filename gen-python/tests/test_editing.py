@@ -634,13 +634,13 @@ class CircularizeTests(EditingTestCase):
         left = self.repository.import_sequence("AACCGG", name="left")
         right = self.repository.import_sequence("TTGGAA", name="right")
         graph = self.repository.stitch([left[2:5], right[1:4]], "assembly", "joined")
-        original = graph[:]
+        original = graph.current_path
         count = self.operation_count()
 
         self.assertIsNone(graph.circularize())
 
         self.assertEqual(self.operation_count(), count + 1)
-        self.assertEqual(graph[:], original)
+        self.assertEqual(graph.current_path, original)
         self.assertEqual(self.export_sequence(graph), "CCGTGG")
         self.assertCountEqual((graph[-1] + 1).positions, [graph[0], graph.sink])
         self.assertEqual(graph.successors(graph.sink.node), [graph.source.node])
@@ -649,6 +649,27 @@ class CircularizeTests(EditingTestCase):
         with self.assertRaisesRegex(ValueError, "made no changes"):
             graph.circularize()
         self.assertEqual(self.operation_count(), count + 1)
+
+    def test_circularize_marks_an_existing_connection_and_rolls_back(self):
+        graph = self.repository.import_sequence("AACCGG", name="linear")
+        graph.connect(after=graph.end, before=graph.start)
+        count = self.operation_count()
+        with self.assertRaisesRegex(ValueError, "cancel"):
+            with self.repository.transaction("trial"):
+                graph.circularize()
+                self.assertEqual(graph.successors(graph.sink.node), [graph.source.node])
+                raise ValueError("cancel")
+        self.assertEqual(graph.successors(graph.sink.node), [])
+        self.assertIn(graph[0], graph[-1] + 1)
+        self.assertEqual(self.operation_count(), count)
+
+    def test_circularize_rejects_disconnected_sink(self):
+        graph = self.repository.import_sequence("AC", name="broken")
+        graph.disconnect(after=graph[-1], before=graph.sink)
+        count = self.operation_count()
+        with self.assertRaisesRegex(ValueError, "nonempty route"):
+            graph.circularize()
+        self.assertEqual(self.operation_count(), count)
 
     def test_circularize_rolls_back_both_links(self):
         graph = self.repository.import_sequence("AACCGG", name="linear")

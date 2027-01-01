@@ -2383,6 +2383,7 @@ impl PySequenceGraph {
     /// Supply both keywords in reading order on one strand. The positions can be on
     /// different branches. With superpositions this adds every missing pairing.
     /// Use separate calls to allow only specific pairs.
+    /// To close the ends and mark the graph as circular, use `circularize`.
     ///
     /// Existing routes and the current path stay intact. To skip a span and get an
     /// `Allele` for `compose`, use `add_bypass`. If no pair changes, `connect` raises
@@ -2547,7 +2548,8 @@ impl PySequenceGraph {
     /// every left flank must reach every right flank. With one `SuperPosition`,
     /// its members must have identical neighbors on the insertion side.
     /// Use `add_subgraph` to keep the original routes or `Repository.stitch` to
-    /// create a new graph without editing either input.
+    /// create a new graph without editing either input. To close a linear
+    /// assembly after splicing, call `circularize`.
     ///
     /// If the current path crosses the site, it follows the donor's current
     /// path through the selected span. A missing donor path then raises
