@@ -1,5 +1,6 @@
 //! Brandes–Köpf cross-coordinate assignment for assembled windows.
 
+use core::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use petgraph::{
@@ -12,83 +13,94 @@ use petgraph::{
 
 use crate::{
     compaction::{Constraint, compact_axis_with_centering},
+    edge_ports::PortedEdge,
     layout::{LayoutEdge, LayoutNode, NodeRole},
     layout_compaction::base_step,
 };
 
-/// Make the aligned node the lowest data node of its layer, so the other data nodes all lie above
-/// the aligned path. [`align_layers`] pins the path to one row without reordering, so a path that
+/// Rotate every layer until its aligned node is at the bottom, so everything else lies above the
+/// aligned path. [`align_layers`] pins the path to one row without reordering, so a path that
 /// changes position between layers would push their other nodes to alternating sides of it. The
-/// other nodes keep their relative order; the edge crossings this adds are accepted.
+/// edge crossings this adds are accepted.
 ///
-/// Routing nodes that layering put below every data node stay below the path. The edge that closes
-/// a cycle usually runs there, and moving the path below it would weave it between the path and the other nodes.
-///
-/// The exception is an edge that only skips the aligned node (see [`is_bypass_of`]), which trades
-/// places with it to run above the path like any other variation.
+/// The routing nodes of loopback edges, which close a cycle, are left out of the rotation and put
+/// below the path in every layer. Layers rotate by different amounts, so a loopback that rotated
+/// along would weave between the other nodes instead of running straight back. The loopback that
+/// spans the most layers goes lowest, so one nested inside another does not cross it, and all
+/// layers stack them in the same order.
 ///
 /// Run it on the ordinal y values from assembly, before bends are seated: seating puts a bend
 /// beside its node, and moving the node afterwards would separate them.
-pub fn move_aligned_nodes_below_data(
+pub fn rotate_aligned_nodes_to_bottom(
     graph: &mut StableGraph<LayoutNode, LayoutEdge, Undirected, u32>,
     aligned_nodes: &HashSet<NodeIndex>,
 ) {
     if aligned_nodes.is_empty() {
         return;
     }
-    for mut layer in ordered_layers(graph) {
-        let Some(lowest_data) = layer
+    let layers = ordered_layers(graph);
+    let loopbacks = loopback_edges(graph, &layers);
+    // An edge has one routing node in every layer it passes.
+    let mut layers_passed: HashMap<PortedEdge<NodeIndex>, usize> = HashMap::new();
+    for &edge in loopbacks.values() {
+        *layers_passed.entry(edge).or_default() += 1;
+    }
+    for layer in layers {
+        let (mut reordered, mut rotating): (Vec<_>, Vec<_>) = layer
+            .into_iter()
+            .partition(|node_index| loopbacks.contains_key(node_index));
+        reordered.sort_by_key(|node_index| {
+            let edge = loopbacks[node_index];
+            (Reverse(layers_passed[&edge]), edge)
+        });
+
+        let aligned = aligned_layer_nodes(graph, &rotating, aligned_nodes);
+        if let Some(path_position) = rotating
             .iter()
-            .position(|&node_index| !matches!(graph[node_index].role, NodeRole::Routing))
-        else {
-            continue;
-        };
-        let aligned = aligned_layer_nodes(graph, &layer, aligned_nodes);
-        layer[lowest_data..].sort_by_key(|node_index| !aligned.contains(node_index));
-        if lowest_data > 0 && is_bypass_of(graph, layer[lowest_data - 1], layer[lowest_data]) {
-            layer.swap(lowest_data - 1, lowest_data);
+            .position(|node_index| aligned.contains(node_index))
+        {
+            rotating.rotate_left(path_position);
         }
-        for (position, node_index) in layer.into_iter().enumerate() {
+        reordered.extend(rotating);
+        for (position, node_index) in reordered.into_iter().enumerate() {
             graph[node_index].pos.y = position as i64;
         }
     }
 }
 
-/// Whether `routing` carries the edge `S -> T` past `node` in the bubble `S -> node -> T`, with no
-/// other branch between `S` and `T`. The two then have the same neighbors, so trading places while
-/// they are adjacent in their layer changes no edge crossing. An edge `T -> S` closes a cycle
-/// around `node` instead of skipping it, and does not count.
-fn is_bypass_of(
+/// The routing nodes of edges that close a cycle, each with its edge. The layout runs such an edge
+/// from its target on the left to its source on the right, so the node to the left of its first
+/// routing node is not its source. The later routing nodes follow the first one.
+fn loopback_edges(
     graph: &StableGraph<LayoutNode, LayoutEdge, Undirected, u32>,
-    routing: NodeIndex<u32>,
-    node: NodeIndex<u32>,
-) -> bool {
-    if !matches!(graph[routing].role, NodeRole::Routing)
-        || !matches!(graph[node].role, NodeRole::Data(_))
-    {
-        return false;
+    layers: &[Vec<NodeIndex<u32>>],
+) -> HashMap<NodeIndex<u32>, PortedEdge<NodeIndex>> {
+    let mut loopbacks = HashMap::new();
+    for &routing in layers.iter().flatten() {
+        if !matches!(graph[routing].role, NodeRole::Routing) {
+            continue;
+        }
+        let loopback = graph.edges(routing).find_map(|edge| {
+            // An undirected edge reports the node it was queried from as its source.
+            let previous = edge.target();
+            if graph[previous].pos.x >= graph[routing].pos.x {
+                return None;
+            }
+            match graph[previous].role {
+                NodeRole::Data(domain_index) | NodeRole::Wormhole(domain_index) => edge
+                    .weight()
+                    .bundle
+                    .iter()
+                    .find(|entry| entry.source != domain_index)
+                    .copied(),
+                _ => loopbacks.get(&previous).copied(),
+            }
+        });
+        if let Some(edge) = loopback {
+            loopbacks.insert(routing, edge);
+        }
     }
-    let mut ends: Vec<_> = graph.neighbors(node).collect();
-    ends.sort_by_key(|&end| graph[end].pos.x);
-    let [source, target] = ends[..] else {
-        return false;
-    };
-    let column = graph[node].pos.x;
-    let branches = |end: NodeIndex<u32>| -> HashSet<NodeIndex<u32>> {
-        graph
-            .neighbors(end)
-            .filter(|&other| graph[other].pos.x == column)
-            .collect()
-    };
-    let bubble = HashSet::from([routing, node]);
-    graph[source].pos.x < column
-        && column < graph[target].pos.x
-        && branches(source) == bubble
-        && branches(target) == bubble
-        && graph
-            .edges(routing)
-            .flat_map(|edge| edge.weight().bundle.iter())
-            .all(|entry| graph[source].role == NodeRole::Data(entry.source))
+    loopbacks
 }
 
 /// The nodes of every layer from low to high y, layers from left to right.
@@ -833,7 +845,7 @@ mod tests {
         crawl::{EagerSource, GraphCursor, WindowOptions, build_window_graph, neighborhood},
         cross_coordinates::{
             CrossGraph, align_layers, assign_cross_coordinates, balance,
-            move_aligned_nodes_below_data,
+            rotate_aligned_nodes_to_bottom,
         },
         edge_ports::{EdgePorts, PortedEdge},
         geometry::LocalPos,
@@ -863,27 +875,35 @@ mod tests {
     }
 
     #[test]
-    fn test_move_aligned_nodes_below_data_keeps_the_order_of_the_rest() {
+    fn test_rotate_aligned_nodes_rotates_the_rest() {
         let mut graph = data_layers(&[1, 3, 4]);
 
-        move_aligned_nodes_below_data(&mut graph, &HashSet::from([0, 3, 6].map(NodeIndex::new)));
+        rotate_aligned_nodes_to_bottom(&mut graph, &HashSet::from([0, 3, 6].map(NodeIndex::new)));
 
-        assert_eq!(rows(&graph), [0, 1, 2, 0, 1, 2, 0, 3]);
+        assert_eq!(rows(&graph), [0, 1, 2, 0, 2, 3, 0, 1]);
     }
 
     #[test]
-    fn test_move_aligned_nodes_below_data_without_aligned_nodes_changes_nothing() {
+    fn test_rotate_aligned_nodes_without_aligned_nodes_changes_nothing() {
         let mut graph = data_layers(&[1, 3]);
 
-        move_aligned_nodes_below_data(&mut graph, &HashSet::new());
+        rotate_aligned_nodes_to_bottom(&mut graph, &HashSet::new());
 
         assert_eq!(rows(&graph), [0, 0, 1, 2]);
     }
 
     /// Rows of the two data nodes and the routing node in the middle layer, after the pass. The
-    /// routing node starts at `routing_row` and carries an edge from node 0 to node 3.
-    fn middle_layer_rows(routing_row: i64, aligned: &[usize]) -> [i64; 3] {
-        let skipping = PortedEdge::new(NodeIndex::new(0), NodeIndex::new(3), EdgePorts::default());
+    /// routing node starts at `routing_row` and carries the edge `skipping` between nodes 0 and 3.
+    fn middle_layer_rows(
+        skipping: (usize, usize),
+        routing_row: i64,
+        aligned: &[usize],
+    ) -> [i64; 3] {
+        let skipping = PortedEdge::new(
+            NodeIndex::new(skipping.0),
+            NodeIndex::new(skipping.1),
+            EdgePorts::default(),
+        );
         let mut graph = data_layers(&[1, 2, 1]);
         let routing = graph.add_node(LayoutNode::routing(
             LocalPos::new_xy(1, routing_row),
@@ -892,29 +912,39 @@ mod tests {
         graph.add_edge(NodeIndex::new(0), routing, LayoutEdge::new(skipping));
         graph.add_edge(routing, NodeIndex::new(3), LayoutEdge::new(skipping));
         let aligned = aligned.iter().map(|&index| NodeIndex::new(index)).collect();
-        move_aligned_nodes_below_data(&mut graph, &aligned);
+        rotate_aligned_nodes_to_bottom(&mut graph, &aligned);
         [1, 2, routing.index()].map(|index| graph[NodeIndex::new(index)].pos.y)
     }
 
     #[test]
-    fn test_move_aligned_nodes_leaves_routing_below_the_data() {
-        assert_eq!(middle_layer_rows(-1, &[0, 2, 3]), [2, 1, 0]);
+    fn test_rotate_aligned_nodes_rotates_routing_with_the_data() {
+        for routing_row in [-1, 2] {
+            assert_eq!(
+                middle_layer_rows((0, 3), routing_row, &[0, 2, 3]),
+                [2, 0, 1]
+            );
+        }
     }
 
     #[test]
-    fn test_move_aligned_nodes_passes_routing_above_the_data() {
-        assert_eq!(middle_layer_rows(2, &[0, 2, 3]), [1, 0, 2]);
+    fn test_rotate_aligned_nodes_puts_loopback_at_the_bottom() {
+        for routing_row in [-1, 2] {
+            assert_eq!(
+                middle_layer_rows((3, 0), routing_row, &[0, 2, 3]),
+                [2, 1, 0]
+            );
+        }
     }
 
     /// An edge between two aligned nodes carries the path through a layer with no aligned data
     /// node, so its routing node takes the place of one.
     #[test]
-    fn test_move_aligned_nodes_moves_routing_without_aligned_data() {
-        assert_eq!(middle_layer_rows(2, &[0, 3]), [1, 2, 0]);
+    fn test_rotate_aligned_nodes_moves_routing_without_aligned_data() {
+        assert_eq!(middle_layer_rows((0, 3), 2, &[0, 3]), [1, 2, 0]);
     }
 
     #[test]
-    fn test_move_aligned_nodes_in_three_layer_bubble() {
+    fn test_rotate_aligned_nodes_in_three_layer_bubble() {
         let mut graph: StableGraph<LayoutNode, LayoutEdge, Undirected, u32> =
             StableGraph::default();
         let left = graph.add_node(LayoutNode::data(
@@ -946,7 +976,7 @@ mod tests {
             graph.add_edge(middle, right, LayoutEdge::empty());
         }
 
-        move_aligned_nodes_below_data(&mut graph, &HashSet::from([NodeIndex::new(2)]));
+        rotate_aligned_nodes_to_bottom(&mut graph, &HashSet::from([NodeIndex::new(2)]));
 
         assert_eq!(graph[reference].pos.y, 0);
         assert_eq!(graph[alternate].pos.y, 1);
@@ -955,7 +985,7 @@ mod tests {
     }
 
     #[test]
-    fn test_move_aligned_nodes_in_every_interior_layer() {
+    fn test_rotate_aligned_nodes_in_every_interior_layer() {
         let mut graph: StableGraph<LayoutNode, LayoutEdge, Undirected, u32> =
             StableGraph::default();
         let mut nodes = Vec::new();
@@ -972,7 +1002,7 @@ mod tests {
             graph.add_edge(nodes[source], nodes[target], LayoutEdge::empty());
         }
 
-        move_aligned_nodes_below_data(
+        rotate_aligned_nodes_to_bottom(
             &mut graph,
             &HashSet::from([NodeIndex::new(2), NodeIndex::new(4)]),
         );
@@ -1022,10 +1052,10 @@ mod tests {
     }
 
     #[test]
-    fn test_move_aligned_nodes_takes_middle_chain_to_first_row() {
+    fn test_rotate_aligned_nodes_takes_middle_chain_to_first_row() {
         let (mut graph, chains) = five_chain_bubble();
 
-        move_aligned_nodes_below_data(
+        rotate_aligned_nodes_to_bottom(
             &mut graph,
             &HashSet::from([NodeIndex::new(12), NodeIndex::new(22)]),
         );
@@ -1034,24 +1064,11 @@ mod tests {
             .iter()
             .map(|chain| (graph[chain[0]].pos.y, graph[chain[1]].pos.y))
             .collect();
-        assert_eq!(rows, [(1, 1), (2, 2), (0, 0), (3, 3), (4, 4)]);
+        assert_eq!(rows, [(3, 3), (4, 4), (0, 0), (1, 1), (2, 2)]);
     }
 
     #[test]
-    fn test_move_aligned_nodes_moves_every_aligned_node_of_a_layer() {
-        let (mut graph, chains) = five_chain_bubble();
-
-        move_aligned_nodes_below_data(
-            &mut graph,
-            &HashSet::from([NodeIndex::new(12), NodeIndex::new(13)]),
-        );
-
-        let rows: Vec<_> = chains.iter().map(|chain| graph[chain[0]].pos.y).collect();
-        assert_eq!(rows, [2, 3, 0, 1, 4]);
-    }
-
-    #[test]
-    fn test_move_aligned_nodes_in_unconnected_layers() {
+    fn test_rotate_aligned_nodes_in_unconnected_layers() {
         let mut graph: StableGraph<LayoutNode, LayoutEdge, Undirected, u32> =
             StableGraph::default();
         let positions = [(0, 0), (1, 0), (1, 1), (2, 0), (2, 1)];
@@ -1064,14 +1081,14 @@ mod tests {
             ));
         }
 
-        move_aligned_nodes_below_data(&mut graph, &HashSet::from([NodeIndex::new(2)]));
+        rotate_aligned_nodes_to_bottom(&mut graph, &HashSet::from([NodeIndex::new(2)]));
 
         assert_eq!(graph[NodeIndex::new(2)].pos.y, 0);
         assert_eq!(graph[NodeIndex::new(1)].pos.y, 1);
     }
 
     #[test]
-    fn test_move_aligned_nodes_beside_dead_end_branch() {
+    fn test_rotate_aligned_nodes_beside_dead_end_branch() {
         let mut graph: StableGraph<LayoutNode, LayoutEdge, Undirected, u32> =
             StableGraph::default();
         let nodes: Vec<_> = [(0, 0), (1, 0), (1, 1), (2, 0)]
@@ -1090,103 +1107,14 @@ mod tests {
             graph.add_edge(nodes[source], nodes[target], LayoutEdge::empty());
         }
 
-        move_aligned_nodes_below_data(&mut graph, &HashSet::from([NodeIndex::new(2)]));
+        rotate_aligned_nodes_to_bottom(&mut graph, &HashSet::from([NodeIndex::new(2)]));
 
         assert_eq!(graph[nodes[2]].pos.y, 0);
         assert_eq!(graph[nodes[1]].pos.y, 1);
     }
 
     #[test]
-    fn test_move_aligned_nodes_stays_above_cycle_bypass() {
-        let mut graph: StableGraph<LayoutNode, LayoutEdge, Undirected, u32> =
-            StableGraph::default();
-        let backward = PortedEdge::new(NodeIndex::new(3), NodeIndex::new(0), EdgePorts::default());
-        let left_end = graph.add_node(LayoutNode::routing(LocalPos::new_xy(0, 0), (1, 1)));
-        let source = graph.add_node(LayoutNode::data(
-            NodeIndex::new(0),
-            LocalPos::new_xy(0, 1),
-            (1, 1),
-            Some(0),
-        ));
-        let bypass = graph.add_node(LayoutNode::routing(LocalPos::new_xy(1, 0), (1, 1)));
-        let alternate = graph.add_node(LayoutNode::data(
-            NodeIndex::new(1),
-            LocalPos::new_xy(1, 1),
-            (1, 1),
-            Some(1),
-        ));
-        let reference = graph.add_node(LayoutNode::data(
-            NodeIndex::new(2),
-            LocalPos::new_xy(1, 2),
-            (1, 1),
-            Some(1),
-        ));
-        let right_end = graph.add_node(LayoutNode::routing(LocalPos::new_xy(2, 0), (1, 1)));
-        let sink = graph.add_node(LayoutNode::data(
-            NodeIndex::new(3),
-            LocalPos::new_xy(2, 1),
-            (1, 1),
-            Some(2),
-        ));
-        for middle in [alternate, reference] {
-            graph.add_edge(source, middle, LayoutEdge::empty());
-            graph.add_edge(middle, sink, LayoutEdge::empty());
-        }
-        for (first, second) in [(left_end, source), (sink, right_end)] {
-            graph.add_edge(first, second, LayoutEdge::new(backward));
-        }
-        for (first, second) in [(left_end, bypass), (bypass, right_end)] {
-            graph.add_edge(first, second, LayoutEdge::new(backward));
-        }
-
-        move_aligned_nodes_below_data(&mut graph, &HashSet::from([NodeIndex::new(2)]));
-
-        assert_eq!(graph[reference].pos.y, 1);
-        assert_eq!(graph[alternate].pos.y, 2);
-        assert_eq!(graph[bypass].pos.y, 0);
-    }
-
-    #[test]
-    fn test_move_aligned_nodes_puts_simple_bypass_above_the_path() {
-        let mut graph: StableGraph<LayoutNode, LayoutEdge, Undirected, u32> =
-            StableGraph::default();
-        let (source_domain, sink_domain) = (NodeIndex::new(0), NodeIndex::new(2));
-        let source = graph.add_node(LayoutNode::data(
-            source_domain,
-            LocalPos::new_xy(0, 0),
-            (1, 1),
-            Some(0),
-        ));
-        let bypass = graph.add_node(LayoutNode::routing(LocalPos::new_xy(1, 0), (1, 1)));
-        let reference = graph.add_node(LayoutNode::data(
-            NodeIndex::new(1),
-            LocalPos::new_xy(1, 1),
-            (1, 1),
-            Some(1),
-        ));
-        let sink = graph.add_node(LayoutNode::data(
-            sink_domain,
-            LocalPos::new_xy(2, 0),
-            (1, 1),
-            Some(2),
-        ));
-        graph.add_edge(source, reference, LayoutEdge::empty());
-        graph.add_edge(reference, sink, LayoutEdge::empty());
-        let skipping = PortedEdge::new(source_domain, sink_domain, EdgePorts::default());
-        graph.add_edge(source, bypass, LayoutEdge::new(skipping));
-        graph.add_edge(bypass, sink, LayoutEdge::new(skipping));
-
-        move_aligned_nodes_below_data(
-            &mut graph,
-            &HashSet::from([source_domain, NodeIndex::new(1), sink_domain]),
-        );
-
-        assert_eq!(graph[reference].pos.y, 0);
-        assert_eq!(graph[bypass].pos.y, 1);
-    }
-
-    #[test]
-    fn test_move_aligned_nodes_after_circular_sugiyama() {
+    fn test_rotate_aligned_nodes_after_circular_sugiyama() {
         let mut domain_graph = MockDomainGraph::new();
         let [source, alternate, reference, sink] = [(); 4].map(|_| domain_graph.add_node(()));
         for (from, to) in [
@@ -1241,7 +1169,7 @@ mod tests {
             "cycle bypass should cross the bubble layer"
         );
 
-        move_aligned_nodes_below_data(&mut assembled.graph, &HashSet::from([aligned_domain]));
+        rotate_aligned_nodes_to_bottom(&mut assembled.graph, &HashSet::from([aligned_domain]));
 
         assert!(assembled.graph[second].pos.y < assembled.graph[first].pos.y);
 
@@ -1272,50 +1200,91 @@ mod tests {
         assert!(bypass_rows.iter().all(|&row| row == bypass_rows[0]));
     }
 
-    /// Rows of the aligned node and of the routing node below it, for the edge `skipping` past the
-    /// middle of `0 -> 1 -> 2`. `has_alternative` adds the branch `0 -> 3 -> 2`.
-    fn rows_beside_bypass(skipping: (usize, usize), has_alternative: bool) -> (i64, i64) {
-        let mut graph = data_layers(&[1, 1, 1]);
-        let [source, middle, target] = [0, 1, 2].map(NodeIndex::new);
+    /// Rows of the path node and the routing node in both middle layers, for the edge `long_edge`
+    /// past the path `0 -> 2 -> 3 -> 4`. Its routing nodes start at `routing_rows`, where -1 is below
+    /// the path and 1 above it. Nodes 1 and 5 lie off the path, in the first and last layer.
+    fn rows_beside_long_edge(long_edge: (usize, usize), routing_rows: [i64; 2]) -> [(i64, i64); 2] {
+        let mut graph = data_layers(&[2, 1, 1, 2]);
         let edge = PortedEdge::new(
-            NodeIndex::new(skipping.0),
-            NodeIndex::new(skipping.1),
+            NodeIndex::new(long_edge.0),
+            NodeIndex::new(long_edge.1),
             EdgePorts::default(),
         );
-        let bypass = graph.add_node(LayoutNode::routing(LocalPos::new_xy(1, -1), (1, 1)));
-        for (first, second) in [(source, bypass), (bypass, target)] {
-            graph.add_edge(first, second, LayoutEdge::new(edge));
+        let [first, second] = [(1, routing_rows[0]), (2, routing_rows[1])].map(|(column, row)| {
+            graph.add_node(LayoutNode::routing(LocalPos::new_xy(column, row), (1, 1)))
+        });
+        let left = NodeIndex::new(long_edge.0.min(long_edge.1));
+        let right = NodeIndex::new(long_edge.0.max(long_edge.1));
+        for (from, to) in [(left, first), (first, second), (second, right)] {
+            graph.add_edge(from, to, LayoutEdge::new(edge));
         }
-        let mut middles = vec![middle];
-        if has_alternative {
-            middles.push(graph.add_node(LayoutNode::data(
-                NodeIndex::new(3),
-                LocalPos::new_xy(1, 1),
-                (1, 1),
-                Some(1),
-            )));
+        for (from, to) in [(0, 2), (2, 3), (3, 4)] {
+            graph.add_edge(
+                NodeIndex::new(from),
+                NodeIndex::new(to),
+                LayoutEdge::empty(),
+            );
         }
-        for other in middles {
-            graph.add_edge(source, other, LayoutEdge::empty());
-            graph.add_edge(other, target, LayoutEdge::empty());
-        }
-        move_aligned_nodes_below_data(&mut graph, &HashSet::from([source, middle, target]));
-        (graph[middle].pos.y, graph[bypass].pos.y)
+        rotate_aligned_nodes_to_bottom(
+            &mut graph,
+            &HashSet::from([0, 2, 3, 4].map(NodeIndex::new)),
+        );
+        [(2, first), (3, second)]
+            .map(|(path, routing)| (graph[NodeIndex::new(path)].pos.y, graph[routing].pos.y))
     }
 
     #[test]
-    fn test_move_aligned_nodes_flips_only_simple_forward_bypasses() {
-        assert_eq!(rows_beside_bypass((0, 2), false), (0, 1));
-        assert_eq!(
-            rows_beside_bypass((2, 0), false),
-            (1, 0),
-            "an edge closing a cycle should stay below the path"
-        );
-        assert_eq!(
-            rows_beside_bypass((0, 2), true),
-            (1, 0),
-            "a bubble with another branch should keep its bypass where it was"
-        );
+    fn test_rotate_aligned_nodes_raises_long_forward_edges() {
+        for long_edge in [(0, 4), (0, 5), (1, 4), (1, 5)] {
+            assert_eq!(
+                rows_beside_long_edge(long_edge, [-1, -1]),
+                [(0, 1); 2],
+                "{long_edge:?} should run above the path in every layer"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rotate_aligned_nodes_keeps_long_loopbacks_at_the_bottom() {
+        for long_edge in [(4, 0), (5, 1), (5, 0), (4, 1)] {
+            assert_eq!(
+                rows_beside_long_edge(long_edge, [-1, 1]),
+                [(1, 0); 2],
+                "{long_edge:?} should run below the path in every layer"
+            );
+        }
+    }
+
+    /// The loopback `3 -> 1` is nested inside `4 -> 0` but starts out below it.
+    #[test]
+    fn test_rotate_aligned_nodes_puts_longest_loopback_lowest() {
+        let mut graph = data_layers(&[1, 1, 1, 1, 1]);
+        let mut add_loopback = |source: usize, target: usize, row: i64| -> Vec<NodeIndex<u32>> {
+            let edge = PortedEdge::new(
+                NodeIndex::new(source),
+                NodeIndex::new(target),
+                EdgePorts::default(),
+            );
+            let mut previous = NodeIndex::new(target);
+            let mut routing_nodes = Vec::new();
+            for column in target + 1..source {
+                let position = LocalPos::new_xy(column as i64, row);
+                let routing = graph.add_node(LayoutNode::routing(position, (1, 1)));
+                graph.add_edge(previous, routing, LayoutEdge::new(edge));
+                routing_nodes.push(routing);
+                previous = routing;
+            }
+            graph.add_edge(previous, NodeIndex::new(source), LayoutEdge::new(edge));
+            routing_nodes
+        };
+        let outer = add_loopback(4, 0, -1);
+        let inner = add_loopback(3, 1, -2);
+
+        rotate_aligned_nodes_to_bottom(&mut graph, &(0..5).map(NodeIndex::new).collect());
+
+        assert_eq!(graph[outer[1]].pos.y, 0);
+        assert_eq!(graph[inner[0]].pos.y, 1);
+        assert_eq!(graph[NodeIndex::new(2)].pos.y, 2);
     }
 
     #[test]
