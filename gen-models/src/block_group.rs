@@ -510,6 +510,44 @@ impl BlockGroup {
         Ok(graph)
     }
 
+    /// Open a circular graph at its path boundary for linear traversal or slicing.
+    ///
+    /// The end-to-start marker identifies a circle. Its last-to-first sequence
+    /// link can be a self-loop or span distinct blocks after a variant splits
+    /// the sequence. Remove both links before computing reachability so a cut
+    /// cannot pull in the rest of the circle. Stored edges are unchanged.
+    pub fn open_circular_graph(graph: &mut GenGraph) {
+        let terminal = |node_id| GraphNode {
+            node_id,
+            sequence_start: 0,
+            sequence_end: 0,
+        };
+        let start = terminal(PATH_START_NODE_ID);
+        let end = terminal(PATH_END_NODE_ID);
+        if graph.remove_edge(end, start).is_none() {
+            return;
+        }
+
+        // A variant can also connect two blocks with terminal links. Only
+        // unassigned links between the two frontiers close the circle.
+        let closures = graph
+            .all_edges()
+            .filter(|(source, target, edges)| {
+                !is_terminal(source.node_id)
+                    && !is_terminal(target.node_id)
+                    && graph.contains_edge(*source, end)
+                    && graph.contains_edge(start, *target)
+                    && edges
+                        .iter()
+                        .any(|edge| edge.chromosome_index == NO_CHROMOSOME_INDEX)
+            })
+            .map(|(source, target, _)| (source, target))
+            .collect::<Vec<_>>();
+        for (source, target) in closures {
+            graph.remove_edge(source, target);
+        }
+    }
+
     pub fn prune_graph(graph: &mut GenGraph) {
         // Prunes a graph by removing edges on the same chromosome_index. This means if 2 edges are
         // both "chromosome index 0", we keep the newer one.
@@ -1219,7 +1257,9 @@ impl BlockGroup {
         target_block_group_id: &HashId,
         create_terminal_edges: bool,
     ) -> Result<(), BlockGroupError> {
-        let current_graph = BlockGroup::get_graph(conn, workspace, source_block_group_id, None)?;
+        let mut current_graph =
+            BlockGroup::get_graph(conn, workspace, source_block_group_id, None)?;
+        Self::open_circular_graph(&mut current_graph);
         let start_node = current_graph
             .nodes()
             .find(|node| {

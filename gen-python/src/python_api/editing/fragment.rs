@@ -10,6 +10,7 @@ use gen_core::{
 };
 use gen_graph::{GenGraph, GraphNode};
 use gen_models::{
+    block_group::BlockGroup,
     block_group_edge::{AugmentedEdge, BlockGroupEdge, BlockGroupEdgeData},
     db::{DbContext, GraphConnection},
     edge::{Edge, EdgeData},
@@ -104,8 +105,9 @@ impl<'a> Fragment<'a> {
         interval: Option<&TargetInterval>,
         kind: SpanKind,
     ) -> PyResult<Self> {
-        let graph = current_graph(context, &source.id)?;
+        let mut graph = current_graph(context, &source.id)?;
         let (selection, blocks) = if let Some(interval) = interval {
+            BlockGroup::open_circular_graph(&mut graph);
             let (selection, blocks) = Selection::new(&graph, interval, kind)?;
             (Some(selection), blocks)
         } else {

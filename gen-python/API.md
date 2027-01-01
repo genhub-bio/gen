@@ -507,6 +507,10 @@ on translation. For GFF and BED features, use `feature.locus.start` just as for 
 annotations. This selects the first base in locus reading order. Translation does not splice
 segments or infer a reading frame from feature metadata.
 
+On a circular graph, translation stops at the stored path boundary if it reaches
+that boundary before a stop codon. It does not wrap across the origin. Any other
+cycle in the selected routes raises an error before translation writes a protein.
+
 `frame` is the number of bases already read in the initial codon. Values 0, 1 and 2 skip
 0, 2 and 1 leading bases respectively. `codon_table` selects an NCBI genetic code.
 
@@ -812,6 +816,11 @@ graph.splice(piece, before=graph.sink)
 ```
 
 ### Split a graph into named pieces
+
+For circular graphs, `subgraph()`, `chunks()` and loci passed directly to
+`repo.stitch()` use the linear path from the first base to the last. The pieces
+omit the closing links, so stitching nonoverlapping chunks in order yields a
+linear copy. The source stays circular.
 
 Supply one kind of breakpoint in traversal order. Integer offsets count from zero
 on the current path. A forward `Position` starts the next piece. A nonempty forward

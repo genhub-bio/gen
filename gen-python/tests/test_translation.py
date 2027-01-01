@@ -2,7 +2,7 @@
 
 import gen
 
-from test_api import RepositoryTestCase
+from test_api import FIXTURES, RepositoryTestCase
 
 
 class TranslationTests(RepositoryTestCase):
@@ -11,6 +11,22 @@ class TranslationTests(RepositoryTestCase):
 
     def assert_proteins(self, graph, *sequences):
         self.assertEqual(set(map(str, graph.all_sequences())), set(sequences))
+
+    def test_circular_genbank_reverse_gene(self):
+        plasmid = FIXTURES.parent / "gen-python" / "examples" / "puc19.gbk"
+        graph = self.repository.import_genbank(str(plasmid), sample="wt")[0]
+        gene = graph.get_annotation("bla", kind="gene")
+        protein = graph.translate(start=gene.locus.start)
+        [sequence] = map(str, protein.all_sequences())
+        self.assertEqual(len(sequence), 287)
+        self.assertTrue(sequence.startswith("MSIQHFRVAL"))
+        self.assertTrue(sequence.endswith("EIGASLIKHW*"))
+
+    def test_circular_graph_without_stop_ends_at_boundary(self):
+        graph = self.repository.import_sequence("ATGAAACC", name="ring", circular=True)
+        self.assert_proteins(graph.translate(), "MK")
+        self.assert_proteins(graph.translate(start=graph[3], name="suffix"), "K")
+        self.assert_proteins(graph.translate(strand="reverse", name="reverse"), "GF")
 
     def test_whole_graph_and_single_start_select_different_routes(self):
         graph = self.graph("ATGAAATAA")
