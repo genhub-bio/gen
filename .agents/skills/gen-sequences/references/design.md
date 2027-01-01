@@ -73,6 +73,7 @@ Which method for which intent:
 | tag every outgoing connection | `graph.insert("AC", after=left)` |
 | replace a named feature | `graph.replace((annotation.locus.start, annotation.locus.end), "AC")` |
 | keep the original and add an option | `add_variant`, `add_insertion` or `add_bypass` |
+| close every end to every start and mark the graph as circular | [`graph.circularize()`](assembly.md#does-an-existing-graph-own-the-result) |
 | replace a span or insert a library | [import into a separate sample, then splice](assembly.md#replace-a-span-or-insert-a-library) |
 | apply many changes from a file | `update_with_*` in `files.md` |
 

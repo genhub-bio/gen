@@ -15,6 +15,9 @@ class TranslationTests(RepositoryTestCase):
     def test_circular_genbank_reverse_gene(self):
         plasmid = FIXTURES.parent / "gen-python" / "examples" / "puc19.gbk"
         graph = self.repository.import_genbank(str(plasmid), sample="wt")[0]
+        self.assertIn(graph[0], (graph[-1] + 1).positions)
+        with self.assertRaisesRegex(ValueError, "made no changes"):
+            graph.circularize()
         gene = graph.get_annotation("bla", kind="gene")
         protein = graph.translate(start=gene.locus.start)
         [sequence] = map(str, protein.all_sequences())

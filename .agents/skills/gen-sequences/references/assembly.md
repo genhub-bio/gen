@@ -291,3 +291,14 @@ with repo.transaction("Stitch three components into a construct"):
         new_sample="assembly", new_region="construct",
     )
 ```
+
+For a circular assembly, close the result after stitching or splicing. To record
+the entire assembly as one operation, put both calls in the same transaction.
+
+```python
+construct = repo.stitch([left, right], "assembly", "ring")
+construct.circularize()
+```
+
+This joins every last base to every first base, marks the graph as circular and
+keeps the current path's original coordinates.

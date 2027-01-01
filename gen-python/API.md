@@ -90,7 +90,8 @@ Common import methods are:
   the original rows from other combinations in the graph.
 - `repo.import_gfa(filename, sample=None, collection=None)` imports a graph while preserving its
   nodes and edges. `repo.import_genbank(filename, sample=None, collection=None)` imports sequence
-  and features.
+  and features. Records marked circular on the LOCUS line keep their circular topology.
+  The first base in the file stays at index zero.
 - `repo.import_library(library_name, parts_list, sample=None, collection=None, *, merge_ends=False, annotate_parts=True)` builds a
   combinatorial graph. `parts_list` is a list of columns, each a list of named `gen.Sequence`
   alternatives. `repo.import_library_files(...)` reads the same design from a parts FASTA and a
@@ -772,6 +773,16 @@ fails. Avoid concurrent draws from that global generator during the call.
   one collection, forward strand, and non-overlapping; graph parts need a current path.
   Each part's stored annotations are copied, clipped to the sequence it contributes; a
   feature spanning two parts becomes one piece per part.
+- `graph.circularize()` closes a linear assembly in place after stitching or
+  splicing. It joins every last base to every first base and marks the graph
+  as circular in one operation. The current path keeps its original start,
+  sequence and coordinates. Calling it again on a fully closed graph raises
+  `ValueError` without adding another operation.
+
+```python
+construct = repo.stitch([left, right], "assembly", "construct")
+construct.circularize()
+```
 
 ### Working on a subgraph
 

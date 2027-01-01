@@ -65,7 +65,7 @@ loci so alternatives and annotations survive. Use strings only to inspect the re
 | edit, apply variants, translate DNA to protein, annotate or build a combinatorial library | [design.md](references/design.md) and [positions.md](references/positions.md) |
 | reverse translate a protein graph or library, optimize codons, project selected paths onto DNA or use DNA Chisel constraints and objectives | [codon-optimization.md](references/codon-optimization.md) for the `gen[codon]` install check and examples |
 | plan molecular cloning (Golden Gate, Gibson assembly or homologous recombination) | [Plan a library assembly](references/assembly.md#plan-a-library-assembly) in addition to both editing references |
-| extract, chunk, stitch or splice graphs | [assembly.md](references/assembly.md) in addition to both editing references |
+| extract, chunk, stitch, splice or circularize graphs | [assembly.md](references/assembly.md) in addition to both editing references |
 | branch, merge, undo, inspect history, clone, push or pull | [references/version-control.md](references/version-control.md) |
 | show or inspect a graph, or give the user a picture of one | [references/visualize.md](references/visualize.md) |
 | run `gen` shell commands, or do something only the CLI offers | [references/cli.md](references/cli.md) |
@@ -96,6 +96,8 @@ transaction. The copy, edit and check belong together. Export only after commit.
 For [assembly](references/assembly.md), keep one design’s name across separate samples
 when splitting for buildability. Name independent components separately. Use `splice()`
 when a destination keeps its identity and `stitch()` when peers form a new graph.
+For a circular assembly, call `graph.circularize()` after joining the parts.
+It connects every end to every start and keeps the current path's coordinates.
 
 ## Rules that prevent mistakes
 

@@ -11,19 +11,12 @@ use r#gen::{
         sequences::{import_sequences, import_sequences_with_type},
     },
 };
-use gen_core::{
-    HashId, NO_CHROMOSOME_INDEX, PATH_END_NODE_ID, PATH_START_NODE_ID, Strand, is_terminal,
-};
+use gen_core::{Strand, is_terminal};
 use gen_models::{
     annotations::{AnnotationFileChecksumOverrides, add_annotation_file},
-    block_group::BlockGroup,
-    block_group_edge::{BlockGroupEdge, BlockGroupEdgeData},
-    db::GraphConnection,
-    edge::Edge,
     errors::OperationError,
     node::Node,
     operations::{OperationInfo, OperationSummary},
-    path::Path,
     sample::{NewSample, Sample},
 };
 use pyo3::{
@@ -125,47 +118,6 @@ fn sequence_import_error(error: FastaError) -> PyErr {
     }
 }
 
-/// Close a newly imported path while retaining its linear path for sequence extraction.
-fn circularize(conn: &GraphConnection, block_group_id: &HashId) -> PyResult<()> {
-    let path = BlockGroup::get_current_path(conn, block_group_id, None)
-        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-    let edges = Path::edges_for_path(conn, &path.id, None);
-    let first_edge = edges
-        .first()
-        .ok_or_else(|| PyRuntimeError::new_err("Cannot circularize an empty path"))?;
-    let last_edge = edges
-        .last()
-        .ok_or_else(|| PyRuntimeError::new_err("Cannot circularize an empty path"))?;
-    let cycle_edge = Edge::create(
-        conn,
-        last_edge.source_node_id,
-        last_edge.source_coordinate,
-        last_edge.source_strand,
-        first_edge.target_node_id,
-        first_edge.target_coordinate,
-        first_edge.target_strand,
-    )
-    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-    let sentinel_edge = Edge::create(
-        conn,
-        PATH_END_NODE_ID,
-        0,
-        Strand::Forward,
-        PATH_START_NODE_ID,
-        0,
-        Strand::Forward,
-    )
-    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
-    let closing_edges = [cycle_edge.id, sentinel_edge.id].map(|edge_id| BlockGroupEdgeData {
-        block_group_id: *block_group_id,
-        edge_id,
-        chromosome_index: NO_CHROMOSOME_INDEX,
-        phased: 0,
-    });
-    BlockGroupEdge::bulk_create(conn, &closing_edges);
-    Ok(())
-}
-
 impl PyRepository {
     /// Importing a name already present in the sample would silently keep the old graph, so
     /// callers get an error instead. With `exist_ok`, a graph holding exactly the requested
@@ -246,7 +198,7 @@ impl PyRepository {
                 .map_err(sequence_import_error)?;
                 let graph = self.get_block_group(collection, sample, &entry.0)?;
                 if circular {
-                    circularize(ctx.graph().conn(), &graph.id)?;
+                    graph.close_circle(ctx)?;
                 }
                 Ok((graph, operation_summary))
             },
@@ -672,7 +624,7 @@ impl PyRepository {
                         .map_err(sequence_import_error)?;
                 let graph = self.get_block_group(&collection, &reference, &entry.0)?;
                 if circular {
-                    circularize(ctx.graph().conn(), &graph.id)?;
+                    graph.close_circle(ctx)?;
                 }
                 Ok((graph, operation_summary))
             },
@@ -736,6 +688,8 @@ impl PyRepository {
 
     /// Import a GenBank file, with its features as annotations.
     ///
+    /// Records marked circular in the LOCUS line keep their circular topology.
+    /// Indexing still begins at the first base in the file.
     /// The features can be read from `SequenceGraph.annotations` and are drawn by plots.
     ///
     /// Parameters

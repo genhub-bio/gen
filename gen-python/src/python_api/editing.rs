@@ -52,6 +52,7 @@ use super::{
     utils::block_group_err_to_pyerr,
 };
 
+mod connections;
 mod fragment;
 pub(crate) mod junctions;
 mod splice;

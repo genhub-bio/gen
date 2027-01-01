@@ -681,6 +681,9 @@ impl BlockGroup {
 
         let (mut graph, _) = Edge::build_graph(&edges, &blocks);
         BlockGroup::prune_graph(&mut graph);
+        // With several starts and ends, a simple path can cross the origin
+        // and read another branch without ever revisiting a block.
+        Self::open_circular_graph(&mut graph);
 
         let mut start_nodes = vec![];
         let mut end_nodes = vec![];

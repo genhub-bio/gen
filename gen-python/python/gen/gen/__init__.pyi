@@ -797,7 +797,8 @@ class Repository:
         current path, and a whole `SequenceGraph` contributes all of its routes. The new graph's
         current path reads the parts' own current paths one after another. Each part's stored
         annotations are copied, clipped to the sequence the part contributes; a feature that spans
-        two parts is copied as one piece per part.
+        two parts is copied as one piece per part. To close the assembly, call
+        `SequenceGraph.circularize` on the result.
 
         Parameters
         ----------
@@ -1334,6 +1335,8 @@ class Repository:
         r"""
         Import a GenBank file, with its features as annotations.
 
+        Records marked circular in the LOCUS line keep their circular topology.
+        Indexing still begins at the first base in the file.
         The features can be read from `SequenceGraph.annotations` and are drawn by plots.
 
         Parameters
@@ -2572,7 +2575,8 @@ class SequenceGraph:
         r"""
         Every distinct sequence that a route through the graph spells.
 
-        Routes that spell the same bases are listed once. The whole list is built at once, so a
+        Routes that spell the same bases are listed once. On a circular graph,
+        each route stops at the origin before another pass. The whole list is built at once, so a
         graph with a very large number of routes, such as a big combinatorial library, takes time
         and memory.
 
@@ -3398,6 +3402,35 @@ class SequenceGraph:
         >>> a = graph.add_bypass(reference[1])
         >>> b = graph.add_bypass(reference[2])
         >>> current, first, both = graph.compose_many([[], [a], [a, b]])
+        """
+    def circularize(self) -> None:
+        r"""
+        Make this graph circular in place, keeping the current path and its coordinates.
+
+        Call this after `Repository.stitch` or `splice` to close a linear assembly.
+        Every last base connects to every first base, including branches outside
+        the current path.
+
+        Stepping forward from the last base can now reach both the first base and
+        the sink. Indexing and default FASTA export still read the current path
+        once, starting at its original first base. Returns ``None``.
+
+        Raises
+        ------
+        ValueError
+            If the graph is already fully closed, has no nonempty route or has
+            a reverse-strand boundary. No operation is recorded in these cases.
+
+        Examples
+        --------
+        >>> left = repo.import_sequence("AA", name="left")
+        >>> right = repo.import_sequence("CC", name="right")
+        >>> construct = repo.stitch([left, right], "assembly", "construct")
+        >>> construct.circularize()
+        >>> construct[0] in (construct[-1] + 1)
+        True
+        >>> construct[:].sequence
+        'AACC'
         """
 
 @typing.final

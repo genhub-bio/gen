@@ -59,6 +59,16 @@ A later update replaces an existing value for the same sample and key. Only samp
 updated by the operation receive metadata; a fixed sample receives fields only from a
 matching header ID.
 
+# GenBank import
+
+`gen import genbank records.gb` reads the topology of each record from its
+`LOCUS` line. For circular records, the graph connects the last base to the
+first. The saved path still reads the sequence once in file order, so feature
+coordinates keep their original meaning.
+
+`gen update genbank records.gb --create-missing` uses the same rule for new
+graphs. It leaves the topology of existing graphs unchanged.
+
 # Library import
 
 Each column of the headerless layout CSV lists alternative names from the parts FASTA.

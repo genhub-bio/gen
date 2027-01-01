@@ -768,7 +768,8 @@ impl PySequenceGraph {
 
     /// Every distinct sequence that a route through the graph spells.
     ///
-    /// Routes that spell the same bases are listed once. The whole list is built at once, so a
+    /// Routes that spell the same bases are listed once. On a circular graph,
+    /// each route stops at the origin before another pass. The whole list is built at once, so a
     /// graph with a very large number of routes, such as a big combinatorial library, takes time
     /// and memory.
     ///

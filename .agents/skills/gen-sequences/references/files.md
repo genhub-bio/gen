@@ -45,6 +45,9 @@ repo.import_library_files(library_name, parts, library, sample=None, collection=
 `fai` supplies a FASTA index, including for a local plain FASTA. `gzi` requires BGZF
 compression. Supply both for indexed access to remote BGZF files. FASTA imports have
 no `shallow=` argument. GenBank imports load features into `graph.annotations`.
+Records marked circular on the LOCUS line are already closed. Their first base
+stays at index zero.
+
 Repeating the same FASTA import into the same sample can fail with "contents already
 exist". Reuse the sample or choose a fresh name. With `exist_ok=True`, the sequence
 imports reuse a graph only if it spells exactly one distinct sequence matching the
@@ -157,6 +160,7 @@ path unchanged. Check `graph.all_sequences()` on small results to see retained r
 For a literal replacement, copy the sample and call `graph.replace(span, sequence)`
 on its graph in the same transaction (see [design.md](design.md)).
 GenBank updates the specified sample. Use `create_missing=True` to allow new graphs.
+Only newly created graphs take their topology from the record.
 
 For VCF, give `reference` as an existing parent sample name or list of names.
 With genotype columns Gen processes **all columns**. Passing `sample=` alone does
