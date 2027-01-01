@@ -131,6 +131,11 @@ It connects every end to every start and keeps the current path's coordinates.
   One insertion joins every selected source to every selected destination through one
   node. Replacement and deletion can also join previously separate flanks. Use separate
   calls to preserve independent pairings. See [positions.md](references/positions.md).
+- Prefer sequence edits when they express the intended change. To control which existing
+  positions can directly follow one another, use [`connect()` and `disconnect()`](references/design.md#edit-direct-connections).
+  Both leave the current path unchanged, even if you cut a connection it uses.
+- To [keep distant parts paired](references/design.md#keep-distant-parts-paired),
+  give each allowed pair its own copy of the intervening subgraph.
 - Use `add_variant`, `add_insertion`, `add_bypass` or `add_subgraph` to retain original routes.
 - To [attach a library](references/assembly.md#replace-a-span-or-insert-a-library),
   import it in a separate sample with `repo.import_library()` or `repo.import_library_files()`.

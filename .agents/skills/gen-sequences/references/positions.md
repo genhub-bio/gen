@@ -140,6 +140,20 @@ Use `graph.insert("AC", after=left, before=right)` to tag one adjacent pair.
 Selecting several sources and destinations in one call can create new pairings
 through the shared insertion.
 
+To [edit a direct connection](design.md#edit-direct-connections) between existing
+positions, use `graph.connect(after=left, before=right)` or
+`graph.disconnect(after=left, before=right)`. Both keywords are required.
+Each accepts a `Position` or `SuperPosition` on the same strand, in reading order.
+For a single pair of bases, `right in (left + 1)` tests direct adjacency.
+`graph.has_path()` also counts indirect routes.
+
+With superpositions, `connect()` adds every missing left-to-right pair and
+`disconnect()` removes every existing pair between the two sets. Use separate
+calls for specific pairings. Every route using a removed connection loses that
+step, even if the positions belong to shared ends of several library parts.
+Both methods return `None` on success. If no pair changes, they raise `ValueError`
+and record no operation.
+
 ### Finding shared boundaries
 
 Use `graph.mandatory_nodes()` to find nodes every active route visits in traversal order,
