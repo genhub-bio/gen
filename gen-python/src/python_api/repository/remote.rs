@@ -13,6 +13,10 @@ use super::{PyRepository, history::branch_name};
 ///
 /// Add one with `Repository.add_remote` and list them with `Repository.remotes`. Methods that take
 /// a remote accept either a `Remote` or its name. ``str(remote)`` is its name.
+///
+/// An explicit remote takes precedence over branch tracking, then the default remote.
+/// Configure remotes outside graph transactions. Rolling back edits leaves remote
+/// configuration changes in place.
 #[gen_stub_pyclass]
 #[pyclass(name = "Remote", from_py_object)]
 #[derive(Clone, Debug)]
@@ -103,7 +107,11 @@ impl PyRepository {
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))
     }
 
-    /// Add a remote.
+    /// Register a remote for an existing repository.
+    ///
+    /// This saves the address locally. Use `fetch` to download a remote-tracking
+    /// branch, `pull` to merge changes or `push` to send commits. For a fresh
+    /// workspace, `clone` registers the remote and downloads the repository.
     ///
     /// Parameters
     /// ----------
@@ -204,6 +212,9 @@ impl PyRepository {
 
     /// Send a branch's new operations to a remote.
     ///
+    /// Finish any open transaction before syncing. Like `pull` and `fetch`, this refreshes
+    /// the repository connection. Look up samples and graphs again after syncing.
+    ///
     /// Remotes that need authentication, such as GenHub, use the ``GENHUB_API_KEY`` environment
     /// variable when it is set, and otherwise the login of the ``gen`` command-line client.
     ///
@@ -250,6 +261,10 @@ impl PyRepository {
 
     /// Fetch a branch from a remote and merge it into the local branch.
     ///
+    /// Check out the intended local branch first and finish any open transaction.
+    /// Pull also transfers assets. Look up samples and graphs again to see the merged
+    /// state. Use `fetch` to update only the remote-tracking branch.
+    ///
     /// Remotes that need authentication, such as GenHub, use the ``GENHUB_API_KEY`` environment
     /// variable when it is set, and otherwise the login of the ``gen`` command-line client.
     ///
@@ -289,7 +304,9 @@ impl PyRepository {
         self.finish_remote_operation("pull", result)
     }
 
-    /// Download a branch from a remote without changing the local branch.
+    /// Update the remote-tracking branch without changing the local checkout.
+    ///
+    /// Finish any open transaction first. Use `pull` to merge the remote changes.
     ///
     /// Remotes that need authentication, such as GenHub, use the ``GENHUB_API_KEY`` environment
     /// variable when it is set, and otherwise the login of the ``gen`` command-line client.

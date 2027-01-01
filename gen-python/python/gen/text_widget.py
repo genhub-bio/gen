@@ -13,15 +13,15 @@ from .png_image import PngImage
 class TextGraphWidget:
     """A drawing of a sequence graph as text, returned by ``plot(renderer="text")``.
 
-    It works anywhere, such as in a terminal, a script or an AI agent's Python session. Printing
-    it, or ending a notebook cell with it, shows the current view. Its methods change the view and return the widget, so calls can be chained,
-    and `save_png` writes the view as an image. The interactive Jupyter widget has the same
-    methods.
+    Print the widget or end a notebook cell with it to see the current view.
+    Navigation methods return the widget so you can chain them. Use `save_png`
+    last to write the view to disk. The interactive Jupyter widget supports
+    the same controls.
 
     Examples
     --------
     >>> widget = graph.plot(renderer="text")
-    >>> print(widget.go_to(graph.search("GAATTC")[0]).zoom_in())
+    >>> print(widget.go_to(graph[0], center=False).zoom_in())
     """
 
     def __init__(
@@ -101,7 +101,8 @@ class TextGraphWidget:
     def show_labels(self) -> Self:
         """Show annotation names in the normal view.
 
-        Plots open with names shown, and the view of every base always shows them.
+        Normal zoom shows names by default. Compact zoom hides them to save
+        space. The full sequence view always shows them.
         """
         self._controller.set_labels_shown(True)
         self._render()
@@ -140,7 +141,8 @@ class TextGraphWidget:
     def go_to(self, target, *, center: bool = True) -> Self:
         """Move the view to a position, locus or annotation.
 
-        The cursor is drawn on the target; call `hide_cursor` to leave it out of saved images.
+        The cursor moves to the target. Use `hide_cursor` to leave it out of
+        saved images or `show_cursor` to restore it after highlighting.
 
         Parameters
         ----------
@@ -183,12 +185,16 @@ class TextGraphWidget:
     def show(self, target, color: str | None = None, *, center: bool = True) -> Self:
         """Move the view to a target and highlight it.
 
+        This hides the cursor and adds a temporary highlight. Use
+        `clear_highlights` to remove it and `show_cursor` to restore the
+        cursor. To store a feature, use `SequenceGraph.add_annotation`.
+
         Parameters
         ----------
         target : Position or SuperPosition or Locus or Annotation
-            A `Position`, a `SuperPosition` (its first position is used), a `Locus` such as a
-            search hit, or an `Annotation`. For positions, each base is highlighted and the view
-            moves to the leftmost one.
+            Highlight a base, a stretch of sequence or an annotation. For a
+            `SuperPosition`, highlight all selected bases and move to the
+            leftmost one. `go_to` moves to the first member instead.
         color : str, optional
             Highlight color, as a name such as ``"yellow"`` or ``"cyan"``, or a CSS hex string such
             as ``"#ff8800"``. Defaults to the theme's highlight color.
@@ -252,9 +258,10 @@ class TextGraphWidget:
     ) -> None:
         """Write the current view to a PNG file.
 
-        Keeps what was navigated to and highlighted, cropped to its content. To write a larger part
-        of the graph, plot it again with ``plot(renderer="image")``, which lays out as much as fits.
-        Needs no Jupyter packages.
+        This saves the current page with its zoom, highlights and visible tracks.
+        Blank margins are trimmed to one cell. To capture more of the graph,
+        use ``plot(renderer="image")`` with a larger canvas. This method returns
+        ``None`` and needs no Jupyter packages.
 
         Parameters
         ----------
@@ -273,7 +280,11 @@ class TextGraphWidget:
             handle.write(self._render_png(cols=cols, rows=rows).data)
 
     def refresh(self) -> Self:
-        """Draw the view again, for example after the graph was edited."""
+        """Redraw the loaded view with its current settings.
+
+        After editing a sequence, call `SequenceGraph.plot` or `Sample.plot`
+        again to load the changed graph.
+        """
         self._render()
         return self
 
@@ -284,7 +295,7 @@ class TextGraphWidget:
         return hit
 
     def clear_highlights(self) -> Self:
-        """Remove the highlights added by `show`."""
+        """Remove highlights added by `show`, keeping tracks and the path highlight."""
         self._controller.clear_highlights()
         self._render()
         return self

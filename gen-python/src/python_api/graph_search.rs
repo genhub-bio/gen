@@ -32,6 +32,11 @@ use super::{
 /// elsewhere in the graph, compare equal when they cover the same bases in the same direction, and
 /// work as dict keys.
 ///
+/// A saved locus describes one route as you read it. An edit using its endpoints
+/// affects the graph **now**, including any new routes between those bases. Read the
+/// region again after edits if you need its current contents. An empty locus has
+/// no endpoints and accessing `start` or `end` raises `ValueError`.
+///
 /// Examples
 /// --------
 /// >>> graph = repo.import_sequence("AAAACCCCGGGGTTTT", name="demo")
@@ -281,8 +286,10 @@ impl PyGraphLocus {
             .attached_to(self.sequence_graph.clone())
     }
 
-    /// The part of the locus from ``start`` to ``end``, counted in reading order like a Python
-    /// slice.
+    /// Return a nonempty interval in reading order, excluding ``end``.
+    ///
+    /// Both bounds must lie within the locus. Use ``locus[start:end]`` for Python's
+    /// negative indices and clipping, or `reverse_complement` to switch strands.
     ///
     /// Parameters
     /// ----------

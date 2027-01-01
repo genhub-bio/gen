@@ -11,7 +11,9 @@ _PNG_HEADER_SIZE = 24
 class PngImage:
     """A graph drawn as a PNG image, returned by ``plot(renderer="image")``.
 
-    A notebook cell that ends with it shows the image, and `save_png` writes it to a file.
+    End a notebook cell with the image to display it, or use `save_png` to
+    write it to disk. For navigation or highlighting before saving, use
+    ``renderer="text"`` or ``renderer="widget"`` with `SequenceGraph.plot`.
 
     ``scale`` is how many image pixels draw one logical pixel. A notebook shows a scaled image
     at its logical size, so it stays sharp on high-density screens instead of growing.
@@ -29,7 +31,11 @@ class PngImage:
         return self.data, {"width": width // self.scale, "height": height // self.scale}
 
     def save_png(self, path: str | os.PathLike) -> None:
-        """Write the image to a PNG file."""
+        """Write the rendered PNG to a file, replacing its contents if it exists.
+
+        Set the canvas dimensions when calling `SequenceGraph.plot` or
+        `Sample.plot`. This method writes the existing image and returns ``None``.
+        """
         with open(path, "wb") as handle:
             handle.write(self.data)
 

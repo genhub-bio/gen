@@ -212,10 +212,18 @@ impl PyRepository {
 impl PyRepository {
     /// Record a GFF3, BED or GenBank annotation file in the repository.
     ///
-    /// The file is stored as part of the repository's history. Its features then appear in
-    /// `SequenceGraph.annotations` and in plots of every sequence graph whose name matches a
-    /// sequence name in the file; use `add_reference_alias` when the names differ. Large files can
-    /// be compressed with bgzip and indexed with tabix, and plots then read only the part in view.
+    /// Attach the file as a track to existing graphs. Use `import_genbank` to import
+    /// sequences and store their features together. For large files, bgzip compression
+    /// and a tabix index let plots read just the visible region.
+    ///
+    /// Check `SequenceGraph.annotations` for the expected features after import. A file can
+    /// be recorded successfully even if no sequence names match. Use the graph's exact
+    /// name in the file. A VCF alias may not match an attached track.
+    ///
+    /// File coordinates are interpreted on the current path **when the track is read**.
+    /// For example, after inserting two bases upstream of a feature at GFF positions 5–8,
+    /// Gen still reads positions 5–8 even though the original bases moved to 7–10.
+    /// Verify the path before using a feature as an edit target.
     ///
     /// Parameters
     /// ----------
@@ -276,19 +284,23 @@ impl PyRepository {
 
     /// Import every record of a FASTA file, each as a sequence graph.
     ///
+    /// Pass a sample name as a string. Look up a record on the returned `Sample` by
+    /// name or index. To reopen an existing import, use `get_sample`. For aligned rows
+    /// that should share one graph, use `import_alignment`.
+    ///
     /// Parameters
     /// ----------
     /// filename : str
-    ///     Path or URL of the FASTA file, optionally bgzip-compressed. Relative paths are resolved
-    ///     against the current working directory.
+    ///     Local path of the FASTA file, optionally bgzip-compressed. Relative paths
+    ///     are resolved against the current working directory.
     /// sample : str, optional
     ///     Sample to import into. Defaults to the default sample, ``"reference"``.
     /// collection : str, optional
     ///     Collection to import into. Defaults to the repository's default collection.
     /// fai : str, optional
-    ///     The ``.fai`` index of a remote, indexed, bgzip-compressed FASTA.
+    ///     FASTA index (``.fai``). This also works for a local uncompressed FASTA.
     /// gzi : str, optional
-    ///     The ``.gzi`` index of a remote, indexed, bgzip-compressed FASTA.
+    ///     Compression index (``.gzi``) for BGZF files only.
     ///
     /// Returns
     /// -------
@@ -356,16 +368,16 @@ impl PyRepository {
     /// Parameters
     /// ----------
     /// filename : str
-    ///     Path or URL of the FASTA file, optionally bgzip-compressed. Relative paths are resolved
-    ///     against the current working directory.
+    ///     Local path of the FASTA file, optionally bgzip-compressed. Relative paths
+    ///     are resolved against the current working directory.
     /// reference : str
     ///     Name of the reference sample.
     /// collection : str, optional
     ///     Collection to import into. Defaults to the repository's default collection.
     /// fai : str, optional
-    ///     The ``.fai`` index of a remote, indexed, bgzip-compressed FASTA.
+    ///     FASTA index (``.fai``). This also works for a local uncompressed FASTA.
     /// gzi : str, optional
-    ///     The ``.gzi`` index of a remote, indexed, bgzip-compressed FASTA.
+    ///     Compression index (``.gzi``) for BGZF files only.
     ///
     /// Returns
     /// -------
@@ -428,14 +440,30 @@ impl PyRepository {
     /// Pass a Biopython ``Bio.Align.Alignment`` from ``Align.read()``, a
     /// ``Bio.Align.MultipleSeqAlignment`` from ``AlignIO.read()``, or an iterable
     /// of equal-width strings or ``SeqRecord`` objects. Use ``-`` for gaps.
-    /// Every row must contain at least one residue.
+    /// Every row must contain at least one residue. Pass the alignment itself to keep
+    /// gap positions. The ``.sequences`` attribute of a Biopython ``Alignment`` omits gaps.
+    ///
+    /// Choose a new graph ``name`` in the destination sample. As for `import_sequence`,
+    /// ``sample`` can be a name or a `Sample` object. An explicit ``collection`` overrides
+    /// the object's collection.
     ///
     /// The sequence type defaults to ``"DNA"``. Pass ``"AA"`` for proteins, ``"RNA"`` for RNA,
     /// or any nonblank type label. Gen stores this label for the whole alignment.
     ///
-    /// The returned loci preserve row order and duplicates. Only the first row
-    /// is stored as the reference path and supplies graph coordinates.
-    /// Row labels stay with the alignment.
+    /// The first ungapped row defines the graph's coordinates. Keep the returned
+    /// loci to recover the exact input routes, in row order, including duplicates.
+    /// `SequenceGraph.all_sequences` can include new combinations where rows meet
+    /// and diverge again. Row labels stay with the alignment. Pair the loci with
+    /// ``alignment.sequences`` for ``Alignment`` or with the records themselves for
+    /// ``MultipleSeqAlignment``.
+    ///
+    /// Examples
+    /// --------
+    /// >>> graph, rows = repo.import_alignment("aligned", ["MAK", "FAC"], sequence_type="AA")
+    /// >>> [row.sequence for row in rows]
+    /// ['MAK', 'FAC']
+    /// >>> len(graph.all_sequences())
+    /// 4
     #[pyo3(signature = (name, alignment, *, sequence_type=None, sample=None, collection=None))]
     fn import_alignment(
         &self,
@@ -485,9 +513,10 @@ impl PyRepository {
 
     /// Add one sequence, given in Python, as a new sequence graph.
     ///
-    /// Use it for sequences you have in hand rather than in a file. Call it repeatedly with the
-    /// same ``sample`` to build up a sample from several sequences. For many sequences,
-    /// `import_fasta` is faster.
+    /// Use a different graph name for each sequence in a sample. Pass the same sample
+    /// name on each call, or obtain a live `Sample` with `new_sample` before the first
+    /// import. For a file of independent records, use `import_fasta`. A ``SeqRecord``
+    /// contributes only its sequence and name. To keep GenBank features, use `import_genbank`.
     ///
     /// Parameters
     /// ----------
@@ -495,16 +524,17 @@ impl PyRepository {
     ///     The sequence. A Biopython ``SeqRecord`` supplies its id as the name unless ``name`` is
     ///     given.
     /// name : str, optional
-    ///     Name of the new sequence graph, used in region strings such as ``"name:0-100"``.
+    ///     Graph name used in regions such as ``"name:0-100"``. Required for strings and ``Seq``.
     /// sample : str or Sample, optional
     ///     Sample to add it to. Defaults to the default sample, ``"reference"``.
     /// circular : bool, default False
     ///     Store the sequence as a circular molecule, such as a plasmid.
     /// collection : str, optional
-    ///     Collection to add it to. Defaults to the repository's default collection.
+    ///     Defaults to the supplied `Sample` object's collection, otherwise the repository default.
     /// exist_ok : bool, default False
-    ///     If the sample already holds a graph of this name with exactly this sequence, return it
-    ///     instead of raising. An explicitly supplied sequence type must also match.
+    ///     Reuse a graph of this name only if it spells exactly one distinct sequence
+    ///     matching the input. Matching just the current path is insufficient. An explicit
+    ///     ``sequence_type`` must also match.
     /// sequence_type : str, optional
     ///     Molecule type to store with the sequence. Defaults to ``"DNA"``.
     ///     Use ``"AA"`` for a protein.
@@ -512,13 +542,14 @@ impl PyRepository {
     /// Returns
     /// -------
     /// SequenceGraph
-    ///     The new sequence graph.
+    ///     The new graph, or the matching graph reused with ``exist_ok=True``.
     ///
     /// Raises
     /// ------
+    /// ValueError
+    ///     If the sequence or name is empty, the required name is missing or the type is blank.
     /// RuntimeError
-    ///     If the sample already holds a sequence graph of this name, unless ``exist_ok`` is set
-    ///     and its sequence is the same.
+    ///     If the name is taken and the graph cannot be reused.
     ///
     /// Examples
     /// --------
@@ -564,7 +595,9 @@ impl PyRepository {
 
     /// Add one sequence, given in Python, to a reference sample.
     ///
-    /// Like `import_sequence`, but into a reference sample, which other samples are derived from.
+    /// Use the reference sample's name with `update_with_vcf`. As with `import_sequence`,
+    /// strings and Biopython ``Seq`` values require ``name``. A ``SeqRecord`` supplies its
+    /// id by default and its features are ignored.
     ///
     /// Parameters
     /// ----------
@@ -577,14 +610,14 @@ impl PyRepository {
     /// circular : bool, default False
     ///     Store the sequence as a circular molecule.
     /// collection : str, optional
-    ///     Collection to add it to. Defaults to the repository's default collection.
+    ///     Defaults to the supplied `Sample` object's collection, otherwise the repository default.
     /// exist_ok : bool, default False
-    ///     Return an existing graph of this name with exactly this sequence instead of raising.
+    ///     Reuse a graph of this name only if its sole distinct sequence matches the input.
     ///
     /// Returns
     /// -------
     /// SequenceGraph
-    ///     The new sequence graph.
+    ///     The new or reused reference graph.
     #[pyo3(signature = (sequence, reference, name=None, circular=false, collection=None, *, exist_ok=false))]
     pub fn import_reference_sequence(
         &self,
@@ -767,7 +800,9 @@ impl PyRepository {
     ///
     /// The library is a list of columns, or slots, each holding alternative parts. Every route
     /// through the graph picks one part per column, so the graph holds every combination without
-    /// listing them. Read the designs with `SequenceGraph.all_sequences`.
+    /// listing them. Use `SequenceGraph.all_sequences` only for small libraries. It
+    /// materializes every distinct sequence and can grow exponentially. Use
+    /// `SequenceGraph.mandatory_nodes` to find shared stretches without enumerating routes.
     ///
     /// To attach the library to a target, import it in a separate sample so the donor
     /// stays out of target exports. Use `SequenceGraph.add_subgraph` to keep the target's
@@ -883,7 +918,9 @@ impl PyRepository {
 
     /// Build a combinatorial library from a parts FASTA file and a layout CSV file.
     ///
-    /// The same as `import_library`, with the parts and columns read from files.
+    /// Each column specifies alternatives for one slot. For example, two rows
+    /// ``p1,g1`` and ``p2,g2`` allow four combinations, including ``p1`` with ``g2``.
+    /// Use the FASTA record names in the CSV. See `import_library` for the in-memory form.
     /// Pass the returned graph to `SequenceGraph.add_subgraph` or `SequenceGraph.splice`
     /// in the same repository.
     ///

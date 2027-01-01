@@ -51,13 +51,14 @@ Sequences and annotations
    Sequence
    Annotation
 
-Notebooks
----------
+Notebooks and tools
+-------------------
 
 .. autosummary::
    :nosignatures:
 
    freeze_all_widgets
+   install_skill
 
 .. toctree::
    :hidden:

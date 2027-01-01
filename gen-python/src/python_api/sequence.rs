@@ -16,7 +16,9 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 /// combinatorial libraries are built from named ones with `Repository.import_library`. A `Sequence`
 /// behaves like the string of its bases: ``str(sequence)`` gives them, and it compares, sorts,
 /// hashes, slices and has a length like that string. Comparisons and hashes use only the bases.
-/// Slices keep the strand and drop the name.
+/// Slices keep the strand and drop the name. Pass ``None`` for an unnamed sequence,
+/// as in ``gen.Sequence(None, "ACGT")``. Use `Repository.import_sequence` with a
+/// string to create a graph you can edit.
 ///
 /// Parameters
 /// ----------
@@ -148,6 +150,7 @@ impl PySequence {
         }
     }
 
+    /// Number of bases or amino acids in the sequence.
     fn __len__(&self) -> usize {
         self.sequence.len()
     }
@@ -175,6 +178,7 @@ impl PySequence {
         Ok(operator.matches(self.sequence.cmp(&other_bases)))
     }
 
+    /// Whether the sequence contains the literal string, matching case.
     fn __contains__(&self, needle: &str) -> bool {
         self.sequence.contains(needle)
     }

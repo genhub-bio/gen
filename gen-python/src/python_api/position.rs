@@ -235,14 +235,19 @@ pub(crate) fn canonical(mut positions: Vec<Position>) -> Vec<Position> {
 ///
 /// Use a position with `SequenceGraph.insert` or a widget's ``go_to()``. For
 /// `SequenceGraph.replace` and `SequenceGraph.delete`, pass an inclusive pair
-/// such as ``(locus[0], locus[2])``. Use ``(pos, pos)`` to edit just one base.
+/// such as ``(locus[0], locus[2])``. To change one base, pass the position directly,
+/// as in ``graph.replace(pos, "A")``.
 ///
 /// A position keeps naming the same base after edits elsewhere split its node, and two positions
 /// are equal when they name the same base on the same strand.
 ///
 /// On an attached position, ``position + n`` and ``position - n`` walk the graph
 /// along its strand. One distinct endpoint gives a `Position` and several give
-/// a `SuperPosition`. Use ``a | b`` to combine positions explicitly.
+/// a `SuperPosition`. Walking follows every route, even when the starting position
+/// came from a single search hit. Use ``hit[i]`` to stay on that hit's route.
+///
+/// Use ``a | b`` to combine positions on the same graph as one boundary. To use
+/// a position on a sample copy, first attach it with `on`.
 ///
 /// Examples
 /// --------
@@ -417,6 +422,8 @@ impl PyPosition {
     ///
     /// Use ``reference[i].on(edited)`` to locate the same base after edits have shifted
     /// its linear coordinate. Both graphs must share the base in the same underlying node.
+    /// Equal sequence text alone is insufficient, for example after copying a subgraph
+    /// with ``relabel_nodes=True``.
     ///
     /// Parameters
     /// ----------
@@ -788,6 +795,7 @@ impl PySuperPosition {
         self.stepped(-delta)
     }
 
+    /// Number of distinct positions held together at this step.
     fn __len__(&self) -> usize {
         self.positions.len()
     }

@@ -6,18 +6,24 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 use super::graph_search::PyGraphLocus;
 
-/// The result of editing a sequence graph.
+/// The result of a sequence insertion, replacement, deletion or alternative edit.
 ///
 /// Insertions and replacements have a ``locus`` covering the introduced bases.
 /// Deletions and bypasses have a ``span`` holding the requested inclusive endpoints,
 /// even when adjacent deletions share a single stored edge. The other property
-/// is ``None``. Alleles compare and hash by their locus or requested span.
+/// is ``None``. A single deleted position ``p`` gives ``(p, p)``. Alleles compare
+/// and hash by their locus or requested span.
+///
+/// Pass ``allele.locus`` to `SequenceGraph.add_annotation` for newly introduced bases.
+/// A deletion or bypass has no new bases to annotate. Keep alleles from
+/// `SequenceGraph.add_variant`, `SequenceGraph.add_insertion` and `SequenceGraph.add_bypass`
+/// to select a route with `SequenceGraph.compose`.
 ///
 /// Examples
 /// --------
 /// >>> variant = graph.add_variant(graph[1], "T")
-/// >>> graph.add_annotation(variant.locus, "alternative")
-/// >>> graph.delete(variant.locus.start).span
+/// >>> label = graph.add_annotation(variant.locus, "alternative")
+/// >>> selected = graph.compose([variant])
 #[gen_stub_pyclass]
 #[pyclass(name = "Allele", unsendable, frozen, skip_from_py_object)]
 pub struct PyAllele {

@@ -23,6 +23,11 @@ use super::{
 /// indices count from the end, as for Python lists. ``node.start`` and ``node.end`` are its first
 /// and last positions.
 ///
+/// Offsets are local to this node. An edit can split it into smaller nodes. Keep a
+/// `Position` on a base you need and read `Position.node` again after the edit.
+/// Use `Locus.sequence` for the bases covered by a feature that spans several nodes
+/// or only part of one.
+///
 /// Examples
 /// --------
 /// >>> node = graph.mandatory_nodes()[0]

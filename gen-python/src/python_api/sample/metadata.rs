@@ -60,19 +60,24 @@ impl PySample {
 impl PySample {
     /// Add or update metadata of this sample, such as its strain, organism or growth temperature.
     ///
-    /// Keys already present are updated and others are kept. The change is recorded as an
-    /// operation, so it follows branches, checkout and reset like any other change.
+    /// Update the supplied keys and keep the others. The entire dictionary is
+    /// validated before writing. Repeating an update with identical values creates
+    /// no history entry. Like sequence edits, changes follow branches and resets.
     ///
     /// Parameters
     /// ----------
     /// metadata : dict
-    ///     Keys are strings. Values are strings, integers that fit in 64 bits, finite floats or
-    ///     booleans.
+    ///     Keys are strings. Values are strings, signed 64-bit integers, finite
+    ///     floats or booleans.
     ///
     /// Raises
     /// ------
+    /// TypeError
+    ///     If a key or value has an unsupported type.
     /// ValueError
-    ///     If a key or value has another type, or a float is not finite. Nothing is written then.
+    ///     If the sample does not exist yet or a float is infinite or NaN.
+    /// OverflowError
+    ///     If an integer falls outside the signed 64-bit range.
     ///
     /// Examples
     /// --------
@@ -120,8 +125,10 @@ impl PySample {
 
     /// The metadata of this sample, as a new dict.
     ///
-    /// Values keep their types: string, integer, float or boolean. A sample without metadata gives
-    /// an empty dict. Changing the dict does not change the sample; use `add_metadata`.
+    /// Metadata belongs to the sample name across collections. Graph membership
+    /// is specific to a collection. An existing sample without metadata gives an
+    /// empty dict. Values keep their original types. Use `add_metadata` to persist
+    /// changes made to the returned dict.
     ///
     /// Raises
     /// ------

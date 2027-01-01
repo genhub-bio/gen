@@ -42,10 +42,21 @@ use crate::python_api::{
     sequence::PySequence,
 };
 
-/// Install the bundled gen-sequences skill and return its absolute path.
+/// Install the gen-sequences skill bundled with this version of Gen.
 ///
-/// The default skills directory is `.agents/skills` in the current directory.
-/// Reinstalling overwrites bundled files, including local edits.
+/// The skill gives coding agents examples and guidance for using the Python API.
+/// Reinstalling replaces the bundled files, including any local edits to them.
+///
+/// Parameters
+/// ----------
+/// skills_directory : str or os.PathLike, optional
+///     Parent directory for the skill. Defaults to ``.agents/skills`` under the current
+///     working directory. Gen creates the directory if needed.
+///
+/// Returns
+/// -------
+/// pathlib.Path
+///     Absolute path to the installed ``gen-sequences`` directory containing ``SKILL.md``.
 #[gen_stub_pyfunction]
 #[pyfunction]
 #[pyo3(signature = (skills_directory=None))]

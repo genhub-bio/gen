@@ -235,9 +235,12 @@ impl Reference {
 impl PySequenceGraph {
     /// Return a route through this graph with the selected alleles.
     ///
-    /// Pass alleles returned by ``add_variant``, ``add_insertion`` or ``add_bypass``.
-    /// For several combinations, use `SequenceGraph.compose_many`, which loads
-    /// the graph once.
+    /// Pass a list of alleles returned by `SequenceGraph.add_variant`,
+    /// `SequenceGraph.add_insertion` or `SequenceGraph.add_bypass`. An empty list
+    /// returns the starting route. Read the result with ``locus.sequence``.
+    /// Composition leaves the graph and its current path unchanged. Use
+    /// `SequenceGraph.set_path` to select the result for indexing and export,
+    /// or `SequenceGraph.compose_many` to try several combinations in one call.
     ///
     /// By default, composition starts from ``graph.current_path``. Pass a complete,
     /// nonempty forward route as ``reference_path`` to use it without changing

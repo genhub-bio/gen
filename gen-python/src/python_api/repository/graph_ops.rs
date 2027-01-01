@@ -23,12 +23,12 @@ use crate::python_api::{
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyRepository {
-    /// Declare other names for a reference sequence, so files that use them still match it.
+    /// Declare alternative names for a reference sequence used by `update_with_vcf`.
     ///
-    /// VCF and annotation files often name a chromosome differently from the FASTA it came from,
-    /// for example ``chr7``, ``7`` and ``NC_000007.14``. After declaring the aliases, a file that
-    /// uses any of them resolves to the sequence graph. One of the identifiers must equal the name
-    /// of the sequence graph in the repository.
+    /// Supply the graph name and the VCF contig name as identifiers. The first
+    /// argument labels the group. Gen already knows some common aliases, and adding
+    /// a duplicate identifier can fail. For tracks attached with `import_annotations`,
+    /// use the exact graph name and check that the features appear.
     ///
     /// Matching is forgiving where the naming schemes are: ``refseq_accession_id`` and
     /// ``genbank_id`` also match without their version suffix, and ``ensembl_id``, ``custom_id``
@@ -59,11 +59,10 @@ impl PyRepository {
     ///
     /// Examples
     /// --------
-    /// >>> repo.import_fasta("GRCh38_chr7.fa")  # one graph named "NC_000007.14"
-    /// >>> repo.add_reference_alias(
-    /// ...     "chromosome 7", refseq_accession_id="NC_000007.14", ucsc_id="chr7", chromosome=7
-    /// ... )
-    /// >>> repo.update_with_vcf("variants.vcf", reference="reference")  # VCF uses "chr7"
+    /// >>> ref = repo.import_reference_fasta("vector.fa", "ref")  # record named vector
+    /// >>> with repo.transaction("Match VCF contigs and import calls"):
+    /// ...     repo.add_reference_alias("vector aliases", custom_id="vector", ucsc_id="chrVectorA")
+    /// ...     samples = repo.update_with_vcf("variants.vcf", reference=ref.name)
     #[pyo3(signature = (
         reference_name,
         *,
@@ -187,13 +186,16 @@ impl PyRepository {
 
     /// Join sequence graphs, or parts of them, end to end into a new sequence graph.
     ///
-    /// The end of each part is connected to the start of the next, so a construct can be assembled
-    /// from pieces of several graphs. Every variant inside a part is kept: a `Locus` contributes
-    /// every route between its first and last base, not only the sequence it reads along the
-    /// current path, and a whole `SequenceGraph` contributes all of its routes. The new graph's
-    /// current path reads the parts' own current paths one after another. Each part's stored
-    /// annotations are copied, clipped to the sequence the part contributes; a feature that spans
-    /// two parts is copied as one piece per part. To close the assembly, call
+    /// This leaves the inputs intact. Use `SequenceGraph.splice` when an existing
+    /// graph should receive the insert. A whole graph contributes all its routes.
+    /// A `Locus` contributes every route between its endpoints, including variants
+    /// outside the selected route. For a locus from a circular graph, stitching
+    /// omits the closing links and leaves the source circular.
+    ///
+    /// The new current path concatenates each whole graph's current path and each
+    /// locus's selected route. Stored annotations are clipped to each part. A feature
+    /// that spans two parts remains split in the result. If you split a graph with
+    /// overlaps, include each overlap only once. To close the assembly, call
     /// `SequenceGraph.circularize` on the result.
     ///
     /// Parameters
@@ -215,8 +217,10 @@ impl PyRepository {
     /// Raises
     /// ------
     /// ValueError
-    ///     If parts come from different collections, a locus is on the reverse strand, or parts
-    ///     overlap.
+    ///     If there are no parts, they come from different collections or a locus is reversed.
+    /// RuntimeError
+    ///     If a whole graph has no current path, appears twice or shares internal edges
+    ///     with another whole graph.
     ///
     /// Examples
     /// --------
