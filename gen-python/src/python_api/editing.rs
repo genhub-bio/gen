@@ -610,7 +610,9 @@ fn boundary_plan(
     let mut split_ports = BTreeSet::new();
     let mut retired_edges = HashSet::new();
     let mut cut = |left: &Anchor, right: &Anchor| {
-        if left.block == right.block {
+        // The ends of one block can also be joined to each other, closing a circular sequence.
+        // Only equal ports are a cut inside the block.
+        if left == right {
             if !is_terminal(left.block.node_id) {
                 split_ports.insert(left.port());
             }
@@ -1015,9 +1017,32 @@ fn boundary_ports(
 
 /// Connect whatever leads into the span to whatever follows it.
 fn interval_plan(graph: &GenGraph, span: EditSpan, stack: bool) -> PyResult<EditPlan> {
-    let entry = incident_pairs(graph, &span.starts, false)?;
-    let exit = incident_pairs(graph, &span.ends, true)?;
+    let mut entry = incident_pairs(graph, &span.starts, false)?;
+    let mut exit = incident_pairs(graph, &span.ends, true)?;
+    // A block that closes on itself is its own neighbor. When the span removes the whole block,
+    // that connection goes with it, since attaching the edit there would keep the block in use.
+    let mut closing_edges = HashSet::new();
+    if !stack {
+        for pairs in [&mut entry, &mut exit] {
+            pairs.retain(|(left, right)| {
+                let closes = left.block == right.block
+                    && span.ends.contains(left)
+                    && span.starts.contains(right);
+                if closes {
+                    closing_edges.extend(
+                        graph
+                            .edge_weight(left.block, right.block)
+                            .into_iter()
+                            .flatten()
+                            .map(|edge| edge.edge_id),
+                    );
+                }
+                !closes
+            });
+        }
+    }
     let mut plan = boundary_plan(graph, &entry, Some(&exit), stack);
+    plan.retired_edges.extend(closing_edges);
     plan.span = Some(span);
     Ok(plan)
 }

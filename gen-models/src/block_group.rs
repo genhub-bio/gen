@@ -515,8 +515,10 @@ impl BlockGroup {
     /// The end-to-start marker identifies a circle. Its last-to-first sequence
     /// link can be a self-loop or span distinct blocks after a variant splits
     /// the sequence. Remove both links before computing reachability so a cut
-    /// cannot pull in the rest of the circle. Stored edges are unchanged.
-    pub fn open_circular_graph(graph: &mut GenGraph) {
+    /// cannot pull in the rest of the circle. Return the removed sequence
+    /// links so a splice can retain those fully enclosed by the donor span.
+    /// Stored edges are unchanged.
+    pub fn open_circular_graph(graph: &mut GenGraph) -> Vec<(GraphNode, GraphNode, HashId)> {
         let terminal = |node_id| GraphNode {
             node_id,
             sequence_start: 0,
@@ -525,27 +527,40 @@ impl BlockGroup {
         let start = terminal(PATH_START_NODE_ID);
         let end = terminal(PATH_END_NODE_ID);
         if graph.remove_edge(end, start).is_none() {
-            return;
+            return Vec::new();
+        }
+
+        // An origin edit leaves the old closure and terminal links in storage
+        // for earlier paths. Only live links define the new first and last bases.
+        if graph.all_edges().any(|(_, _, edges)| {
+            edges
+                .iter()
+                .any(|edge| edge.chromosome_index == PRESERVE_EDIT_SITE_CHROMOSOME_INDEX)
+        }) {
+            Self::prune_graph(graph);
         }
 
         // A variant can also connect two blocks with terminal links. Only
         // unassigned links between the two frontiers close the circle.
         let closures = graph
             .all_edges()
-            .filter(|(source, target, edges)| {
+            .filter(|(source, target, _)| {
                 !is_terminal(source.node_id)
                     && !is_terminal(target.node_id)
                     && graph.contains_edge(*source, end)
                     && graph.contains_edge(start, *target)
-                    && edges
-                        .iter()
-                        .any(|edge| edge.chromosome_index == NO_CHROMOSOME_INDEX)
             })
-            .map(|(source, target, _)| (source, target))
+            .flat_map(|(source, target, edges)| {
+                edges
+                    .iter()
+                    .filter(|edge| edge.chromosome_index == NO_CHROMOSOME_INDEX)
+                    .map(move |edge| (source, target, edge.edge_id))
+            })
             .collect::<Vec<_>>();
-        for (source, target) in closures {
+        for &(source, target, _) in &closures {
             graph.remove_edge(source, target);
         }
+        closures
     }
 
     pub fn prune_graph(graph: &mut GenGraph) {
