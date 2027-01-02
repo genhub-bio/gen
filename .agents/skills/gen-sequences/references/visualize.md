@@ -37,7 +37,7 @@ images, where they are the canvas before blank space is cropped (default 400 by 
 for an image only when a large graph is cut off at the right. `font_size` has no effect on either.
 
 `align_path` (default `True`) lays the current path
-out as one straight row with variation branching above and below; the current path is the one
+out as one straight row with variants above it and loopback edges below it. The current path is the one
 the viewer follows and need not be the reference. `align_path=False` restores the centered
 layout. `show_history` (default `False`) adds retired/pruned alternates dimmed and dashed edges;
 without it they are not drawn. It is not an operation diff. `detail` accepts `"full"` (complete sequence in each node), `"normal"` (truncated, with

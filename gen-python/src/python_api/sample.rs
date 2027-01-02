@@ -202,7 +202,7 @@ impl PySample {
     /// show_history : bool, default False
     ///     Also draw the connections that edits retired, dimmed.
     /// align_path : bool, default True
-    ///     Draw the current path as one straight row, with variants branching above and below it.
+    ///     Draw the current path as one straight row, with variants branching above it.
     /// renderer : {"widget", "text", "image"}, optional
     ///     What to return, as in `SequenceGraph.plot`. Defaults to ``GEN_PLOT_RENDERER``
     ///     when set, otherwise the widget in Jupyter and text elsewhere.

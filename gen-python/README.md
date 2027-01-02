@@ -419,8 +419,8 @@ move together when packed into rows. Nodes reserve transparent horizontal paddin
 labels overhang. Nodes attach edges on their top sequence row, with annotations growing
 downward and no blank padding above, whether or not a path is aligned. By default,
 `align_path=True` lays the current path out as one straight row with variation branching
-above and below it. The current path is the one the viewer follows, not necessarily the
-reference path. An aligned path also gets a position scale: a line of ticks and labels (0-based
+above it. Loopback edges run below the path. The viewer follows the current path,
+which can differ from the original reference. An aligned path also gets a position scale (0-based
 bases along the path) on the last rows of the view, or two rows under the lowest node in a PNG.
 The scale is not linear, since nodes take more or fewer columns than they have bases.
 `plot(align_path=False)` leaves the path unpinned and draws no scale.

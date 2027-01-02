@@ -2230,7 +2230,7 @@ class Sample:
         show_history : bool, default False
             Also draw the connections that edits retired, dimmed.
         align_path : bool, default True
-            Draw the current path as one straight row, with variants branching above and below it.
+            Draw the current path as one straight row, with variants branching above it.
         renderer : {"widget", "text", "image"}, optional
             What to return, as in `SequenceGraph.plot`. Defaults to ``GEN_PLOT_RENDERER``
             when set, otherwise the widget in Jupyter and text elsewhere.
@@ -2634,8 +2634,8 @@ class SequenceGraph:
             Include dimmed alternatives and dashed connections retired by edits.
             This shows previous routes. Use `Repository.get_operations` for the edit history.
         align_path : bool, default True
-            Draw the current path as one straight row, with variants branching above and below it
-            and annotations below the sequence. The scale follows the current path,
+            Draw the current path as one straight row, with variants above it and
+            annotations below the sequence. The scale follows the current path,
             which edits can change. Set to ``False`` for a centered layout.
             Without a current path, no row is aligned.
         renderer : {"widget", "text", "image"}, optional
