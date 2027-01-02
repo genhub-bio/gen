@@ -1,9 +1,11 @@
 use std::{
-    collections::{HashMap, HashSet},
+    cmp::Reverse,
+    collections::{BTreeMap, HashMap, HashSet},
     hash::Hash,
     sync::Arc,
 };
 
+use chrono::Utc;
 use gen_core::{
     HashId, INDETERMINATE_CHROMOSOME_INDEX, NO_CHROMOSOME_INDEX, NodeIntervalBlock,
     PATH_END_NODE_ID, PATH_START_NODE_ID, PRESERVE_EDIT_SITE_CHROMOSOME_INDEX, PathBlock, Strand,
@@ -174,6 +176,42 @@ pub struct NewBlockGroup<'a> {
     pub is_default: bool,
 }
 
+/// Where an edge leads from the block it leaves. Pruning orders edges tied for the newest
+/// `created_on` by this, because the edges of one import, such as an insertion and a substitution of
+/// the base after it, apply together:
+///
+/// ```text
+/// [upstream] --> [insertion] --> junction --> [substitution] --> ...
+/// ```
+///
+/// Both edits leave the coordinate between the two reference blocks, so the graph offers each of
+/// them from the upstream block and from the zero-width junction the insertion returns to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Departure {
+    /// Into other sequence that returns to the coordinate it left.
+    Insertion,
+    /// Into sequence that replaces or skips what follows.
+    Variant,
+    /// On along the same coordinate of the backing sequence.
+    Reference,
+}
+
+impl Departure {
+    /// Orders the records of one chromosome copy at one block; every record with the greatest value
+    /// survives. The newest `created_on` always wins, since a later edit may replace an earlier one.
+    /// Among tied records a sequence block takes the insertion, which comes before any change to the
+    /// following bases. The junction after that block is where the insertion returns, so there a
+    /// variant wins, while the insertion stays beside the reference for routes that skip into it.
+    pub(crate) fn precedence(self, created_on: i64, from_junction: bool) -> (i64, Reverse<u8>) {
+        let rank = match (self, from_junction) {
+            (Departure::Insertion, false) | (Departure::Variant, true) => 0,
+            (Departure::Variant, false) | (Departure::Insertion | Departure::Reference, true) => 1,
+            (Departure::Reference, false) => 2,
+        };
+        (created_on, Reverse(rank))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BlockGroupChange {
     pub region: ResolvedGenRegion,
@@ -181,7 +219,9 @@ pub struct BlockGroupChange {
     pub block: PathBlock,
     pub chromosome_index: i64,
     pub phased: i64,
-    pub preserve_edge: bool,
+    /// Chromosome index that keeps the reference allele across the edit site. `None` marks the
+    /// site with `PRESERVE_EDIT_SITE_CHROMOSOME_INDEX` so no copy claims the reference.
+    pub preserve_chromosome_index: Option<i64>,
 }
 
 pub type IntervalTreeCache =
@@ -455,17 +495,23 @@ impl BlockGroup {
         conn: &GraphConnection,
         source_block_group: &BlockGroup,
     ) -> Result<(), BlockGroupError> {
-        let new_block_group_edges =
-            BlockGroupEdge::edges_for_block_group(conn, &source_block_group.id, None)
-                .into_iter()
-                .map(|edge| BlockGroupEdgeData {
+        // Pruning orders edges by `created_on`, so each copy keeps its source's value. A fresh
+        // one would tie edits with the later edits that replaced them.
+        let mut new_block_group_edges = BTreeMap::<i64, Vec<BlockGroupEdgeData>>::new();
+        for edge in BlockGroupEdge::edges_for_block_group(conn, &source_block_group.id, None) {
+            new_block_group_edges
+                .entry(edge.created_on)
+                .or_default()
+                .push(BlockGroupEdgeData {
                     block_group_id: self.id,
                     edge_id: edge.edge.id,
                     chromosome_index: edge.chromosome_index,
                     phased: edge.phased,
-                })
-                .collect::<Vec<_>>();
-        BlockGroupEdge::bulk_create(conn, &new_block_group_edges);
+                });
+        }
+        for (created_on, block_group_edges) in new_block_group_edges {
+            BlockGroupEdge::bulk_create_at(conn, &block_group_edges, created_on);
+        }
         source_block_group.copy_paths_and_accessions_into(conn, &self.id)?;
         Ok(())
     }
@@ -578,9 +624,24 @@ impl BlockGroup {
         // Both projections share the same stored edge ID and `created_on`. At each source,
         // `created_on` selects the newest stored edge origin per chromatid; its `edge_id` keeps
         // every projection of that origin.
+        // Adjacent variants from one update leave the same source with the same `created_on`,
+        // such as an insertion and an SNP right after it. `Departure::precedence` decides which of
+        // them each block takes, and every edge left tied by it is kept.
         // Walk node indices directly and defer graph-link removal; reuse `outgoing_targets` so
         // the chromatid records on each connection can be filtered after outgoing-edge iteration
         // without snapshotting all nodes.
+        // A junction after sequence is a zero-width block at the end of a block that has bases.
+        let sequence_ends = graph
+            .nodes()
+            .filter(|node| node.sequence_start < node.sequence_end)
+            .map(|node| (node.node_id, node.sequence_end))
+            .collect::<HashSet<_>>();
+        // The coordinates each node leads to on other nodes, which identify returning insertions.
+        let returns = graph
+            .all_edges()
+            .filter(|(source, target, _)| source.node_id != target.node_id)
+            .map(|(source, target, _)| (source.node_id, target.node_id, target.sequence_start))
+            .collect::<HashSet<_>>();
         let mut root_nodes = HashSet::new();
         let mut edges_to_remove = Vec::new();
         let mut outgoing_targets = Vec::new();
@@ -590,9 +651,27 @@ impl BlockGroup {
                 root_nodes.insert(source_node);
             }
             outgoing_targets.clear();
-            let mut latest_edges_by_chromosome_index = HashMap::<i64, (i64, HashId)>::new();
+            let from_junction = source_node.sequence_start == source_node.sequence_end
+                && sequence_ends.contains(&(source_node.node_id, source_node.sequence_end));
+            let mut surviving_edges_by_chromosome_index =
+                HashMap::<i64, ((i64, Reverse<u8>), Vec<HashId>)>::new();
             for (_, target_node, edge_weights) in graph.edges(source_node) {
                 outgoing_targets.push(target_node);
+                let departure = if target_node.node_id == source_node.node_id
+                    && target_node.sequence_start == source_node.sequence_end
+                {
+                    Departure::Reference
+                } else if target_node.node_id != source_node.node_id
+                    && returns.contains(&(
+                        target_node.node_id,
+                        source_node.node_id,
+                        source_node.sequence_end,
+                    ))
+                {
+                    Departure::Insertion
+                } else {
+                    Departure::Variant
+                };
                 // Reserved `chromosome_index` annotations do not compete for the newest ordinary
                 // edge per chromatid.
                 for edge_weight in edge_weights {
@@ -605,15 +684,17 @@ impl BlockGroup {
                     if edge_weight.chromosome_index == PRESERVE_EDIT_SITE_CHROMOSOME_INDEX {
                         continue;
                     }
-                    latest_edges_by_chromosome_index
+                    let precedence = departure.precedence(edge_weight.created_on, from_junction);
+                    let (best, edge_ids) = surviving_edges_by_chromosome_index
                         .entry(edge_weight.chromosome_index)
-                        .and_modify(|(created_on, edge_id)| {
-                            if edge_weight.created_on > *created_on {
-                                *created_on = edge_weight.created_on;
-                                *edge_id = edge_weight.edge_id;
-                            }
-                        })
-                        .or_insert((edge_weight.created_on, edge_weight.edge_id));
+                        .or_insert_with(|| (precedence, Vec::new()));
+                    if precedence > *best {
+                        *best = precedence;
+                        edge_ids.clear();
+                    }
+                    if precedence == *best && !edge_ids.contains(&edge_weight.edge_id) {
+                        edge_ids.push(edge_weight.edge_id);
+                    }
                 }
             }
             // A graph connection can carry `GraphEdge` annotations for multiple chromatids.
@@ -652,9 +733,11 @@ impl BlockGroup {
                             } else if chromosome_index == PRESERVE_EDIT_SITE_CHROMOSOME_INDEX {
                                 false
                             } else {
-                                latest_edges_by_chromosome_index
+                                surviving_edges_by_chromosome_index
                                     .get(&chromosome_index)
-                                    .is_some_and(|(_, edge_id)| edge_weight.edge_id == *edge_id)
+                                    .is_some_and(|(_, edge_ids)| {
+                                        edge_ids.contains(&edge_weight.edge_id)
+                                    })
                             }
                         });
                         edge_weights.is_empty()
@@ -802,6 +885,7 @@ impl BlockGroup {
         workspace: &Workspace,
         changes: &[BlockGroupChange],
         tree_map: Option<&mut IntervalTreeCache>,
+        created_on: i64,
     ) -> Result<Vec<Vec<AugmentedEdgeData>>, BlockGroupError> {
         let mut new_augmented_edges_by_block_group =
             HashMap::<HashId, Vec<AugmentedEdgeData>>::new();
@@ -848,6 +932,7 @@ impl BlockGroup {
             conn,
             new_augmented_edges_by_block_group,
             new_accession_edges,
+            created_on,
         )?;
         Ok(planned_edges)
     }
@@ -858,8 +943,16 @@ impl BlockGroup {
         workspace: &Workspace,
         change: &BlockGroupChange,
     ) -> Result<Vec<AugmentedEdgeData>, BlockGroupError> {
-        let mut planned_edges =
-            Self::insert_changes(conn, workspace, core::slice::from_ref(change), None)?;
+        let created_on = Utc::now()
+            .timestamp_nanos_opt()
+            .expect("should represent the current time in nanoseconds");
+        let mut planned_edges = Self::insert_changes(
+            conn,
+            workspace,
+            core::slice::from_ref(change),
+            None,
+            created_on,
+        )?;
         Ok(planned_edges
             .pop()
             .expect("should have edges for the one input change"))
@@ -873,6 +966,7 @@ impl BlockGroup {
         conn: &GraphConnection,
         new_augmented_edges_by_block_group: HashMap<HashId, Vec<AugmentedEdgeData>>,
         new_accession_edges: HashMap<(HashId, String), Vec<AugmentedEdgeData>>,
+        created_on: i64,
     ) -> Result<(), BlockGroupError> {
         for (block_group_id, new_augmented_edges) in new_augmented_edges_by_block_group {
             let mut unique_new_edges = new_augmented_edges
@@ -901,7 +995,7 @@ impl BlockGroup {
                 .into_iter()
                 .collect::<Vec<_>>();
             new_block_group_edges.sort_unstable();
-            BlockGroupEdge::bulk_create(conn, &new_block_group_edges);
+            BlockGroupEdge::bulk_create_at(conn, &new_block_group_edges, created_on);
         }
 
         for ((block_group_id, accession_name), path_edges) in new_accession_edges {
@@ -944,7 +1038,7 @@ impl BlockGroup {
             .map(|x| &x.value)
             .collect();
         assert_eq!(previous_start_blocks.len(), 1);
-        // For an optional deletion (`preserve_edge = true`) of the first `T` at path range `2..3`
+        // For an optional deletion (`preserve_chromosome_index = Some(0)`) of the first `T` at path range `2..3`
         // in `[AC] -> [TAAT]`, with the alternative incoming route `[AC] -> [GG] -> [TAAT]`,
         // `start_blocks[0] = [TAAT]` (path start `2`, local start `0`) and
         // `previous_start_blocks[0] = [AC]`. Using `[TAAT]` makes a same-node deletion `0 -> 1`;
@@ -998,6 +1092,9 @@ impl BlockGroup {
         }
 
         let mut new_edges = vec![];
+        let marker_chromosome_index = change
+            .preserve_chromosome_index
+            .unwrap_or(PRESERVE_EDIT_SITE_CHROMOSOME_INDEX);
 
         if change.block.sequence_start == change.block.sequence_end {
             // Deletion
@@ -1073,11 +1170,7 @@ impl BlockGroup {
                             target_coordinate,
                             target_strand: Strand::Forward,
                         },
-                        chromosome_index: if change.preserve_edge {
-                            0
-                        } else {
-                            PRESERVE_EDIT_SITE_CHROMOSOME_INDEX
-                        },
+                        chromosome_index: marker_chromosome_index,
                         phased: 0,
                     });
                 }
@@ -1092,11 +1185,7 @@ impl BlockGroup {
                             target_coordinate: source_coordinate,
                             target_strand: Strand::Forward,
                         },
-                        chromosome_index: if change.preserve_edge {
-                            0
-                        } else {
-                            PRESERVE_EDIT_SITE_CHROMOSOME_INDEX
-                        },
+                        chromosome_index: marker_chromosome_index,
                         phased: 0,
                     });
                 };
@@ -1110,11 +1199,7 @@ impl BlockGroup {
                             target_coordinate,
                             target_strand: Strand::Forward,
                         },
-                        chromosome_index: if change.preserve_edge {
-                            0
-                        } else {
-                            PRESERVE_EDIT_SITE_CHROMOSOME_INDEX
-                        },
+                        chromosome_index: marker_chromosome_index,
                         phased: 0,
                     });
                 }
@@ -1184,11 +1269,7 @@ impl BlockGroup {
                         target_coordinate: insertion_start_coordinate,
                         target_strand: Strand::Forward,
                     },
-                    chromosome_index: if change.preserve_edge {
-                        0
-                    } else {
-                        PRESERVE_EDIT_SITE_CHROMOSOME_INDEX
-                    },
+                    chromosome_index: marker_chromosome_index,
                     phased: 0,
                 });
             }
@@ -1202,11 +1283,7 @@ impl BlockGroup {
                         target_coordinate: insertion_end_coordinate,
                         target_strand: Strand::Forward,
                     },
-                    chromosome_index: if change.preserve_edge {
-                        0
-                    } else {
-                        PRESERVE_EDIT_SITE_CHROMOSOME_INDEX
-                    },
+                    chromosome_index: marker_chromosome_index,
                     phased: 0,
                 });
             }
@@ -1468,7 +1545,7 @@ mod tests {
                 block,
                 chromosome_index: NO_CHROMOSOME_INDEX,
                 phased: 0,
-                preserve_edge: true,
+                preserve_chromosome_index: Some(0),
             };
             BlockGroup::insert_change(conn, test_workspace(), &change).unwrap();
         }
@@ -2476,7 +2553,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
 
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
@@ -2526,7 +2603,7 @@ mod tests {
             block: deletion,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
 
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
@@ -2568,7 +2645,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
 
@@ -2606,7 +2683,7 @@ mod tests {
             block: deletion,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
         let all_sequences =
@@ -2649,7 +2726,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
 
@@ -2691,7 +2768,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
 
@@ -2733,7 +2810,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
 
@@ -2775,7 +2852,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
 
@@ -2817,7 +2894,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
 
@@ -2859,7 +2936,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
 
@@ -2901,7 +2978,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
 
@@ -2943,7 +3020,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
 
@@ -2986,7 +3063,7 @@ mod tests {
             block: deletion,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
 
         // take out an entire block
@@ -3029,7 +3106,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
 
@@ -3082,7 +3159,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
 
@@ -3124,7 +3201,7 @@ mod tests {
             block: insert,
             chromosome_index: 0,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
 
@@ -3166,7 +3243,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
 
@@ -3208,7 +3285,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
 
@@ -3250,7 +3327,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
 
@@ -3292,7 +3369,7 @@ mod tests {
             block: deletion,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
 
@@ -3334,7 +3411,7 @@ mod tests {
             block: deletion,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
 
@@ -3376,7 +3453,7 @@ mod tests {
             block: deletion.clone(),
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         let before_start_region = ResolvedGenRegion::from_path(&conn, &path, -300, 400).unwrap();
         let before_start_change = BlockGroupChange {
@@ -3385,7 +3462,7 @@ mod tests {
             block: deletion,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         let res = BlockGroup::insert_change(&conn, test_workspace(), &after_end_change);
         assert!(matches!(res, Err(BlockGroupError::ChangeOutOfBounds(_))));
@@ -3420,7 +3497,7 @@ mod tests {
             block: deletion,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
 
@@ -3462,7 +3539,7 @@ mod tests {
             block: deletion,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(&conn, test_workspace(), &change).unwrap();
 
@@ -3536,7 +3613,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(conn, test_workspace(), &change).unwrap();
 
@@ -3709,7 +3786,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: false,
+            preserve_chromosome_index: None,
         };
 
         // note we are making our change against the new blockgroup, and not the parent blockgroup
@@ -3773,7 +3850,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: false,
+            preserve_chromosome_index: None,
         };
         BlockGroup::insert_change(conn, test_workspace(), &change).unwrap();
         let all_sequences =
@@ -3841,7 +3918,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(conn, test_workspace(), &change).unwrap();
         let all_sequences =
@@ -3918,7 +3995,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(conn, test_workspace(), &change).unwrap();
         let all_sequences =
@@ -3993,7 +4070,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
 
         // note we are making our change against the new blockgroup, and not the parent blockgroup
@@ -4068,7 +4145,7 @@ mod tests {
             block: insert,
             chromosome_index: 1,
             phased: 0,
-            preserve_edge: true,
+            preserve_chromosome_index: Some(0),
         };
         BlockGroup::insert_change(conn, test_workspace(), &change).unwrap();
     }
@@ -4856,7 +4933,7 @@ mod tests {
             block,
             chromosome_index: NO_CHROMOSOME_INDEX,
             phased: 0,
-            preserve_edge,
+            preserve_chromosome_index: preserve_edge.then_some(0),
         }
     }
 
@@ -5322,6 +5399,119 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// An insertion at a coordinate next to a substitution of the following base, as the eager
+    /// builder draws it: both edges leave the sequence block and the junction after it.
+    fn insertion_beside_substitution(
+        insertion_created_on: i64,
+        substitution_created_on: i64,
+    ) -> (GenGraph, [GraphNode; 4]) {
+        let graph_node = |name, sequence_start, sequence_end| GraphNode {
+            node_id: HashId::convert_str(name),
+            sequence_start,
+            sequence_end,
+        };
+        let upstream = graph_node("prune-order-reference", 0, 4);
+        let junction = graph_node("prune-order-reference", 4, 4);
+        let insertion = graph_node("prune-order-insertion", 0, 1);
+        let substitution = graph_node("prune-order-substitution", 0, 1);
+        let graph_edge = |name, created_on| {
+            vec![GraphEdge {
+                edge_id: HashId::convert_str(name),
+                source_strand: Strand::Forward,
+                target_strand: Strand::Forward,
+                chromosome_index: 0,
+                phased: 0,
+                created_on,
+            }]
+        };
+        let mut graph = GenGraph::new();
+        for source in [upstream, junction] {
+            graph.add_edge(
+                source,
+                insertion,
+                graph_edge("prune-order-entry", insertion_created_on),
+            );
+            graph.add_edge(
+                source,
+                substitution,
+                graph_edge("prune-order-variant", substitution_created_on),
+            );
+        }
+        graph.add_edge(
+            insertion,
+            junction,
+            graph_edge("prune-order-return", insertion_created_on),
+        );
+        (graph, [upstream, junction, insertion, substitution])
+    }
+
+    #[test]
+    fn test_prune_graph_orders_a_tied_insertion_before_the_substitution_after_it() {
+        let (mut graph, [upstream, junction, insertion, substitution]) =
+            insertion_beside_substitution(5, 5);
+        // Make the upstream block the only root, so pruning can drop what it no longer reaches.
+        let start = GraphNode {
+            node_id: PATH_START_NODE_ID,
+            sequence_start: 0,
+            sequence_end: 0,
+        };
+        graph.add_edge(start, upstream, vec![]);
+
+        BlockGroup::prune_graph(&mut graph);
+
+        assert!(graph.contains_edge(upstream, insertion));
+        assert!(!graph.contains_edge(upstream, substitution));
+        assert!(graph.contains_edge(junction, substitution));
+        assert!(!graph.contains_edge(junction, insertion));
+    }
+
+    #[test]
+    fn test_prune_graph_prefers_the_newer_edge_over_the_order_of_tied_edges() {
+        // A later edit at the same coordinate may replace the insertion, so age decides first.
+        let (mut graph, [upstream, junction, insertion, substitution]) =
+            insertion_beside_substitution(5, 6);
+        let start = GraphNode {
+            node_id: PATH_START_NODE_ID,
+            sequence_start: 0,
+            sequence_end: 0,
+        };
+        graph.add_edge(start, upstream, vec![]);
+
+        BlockGroup::prune_graph(&mut graph);
+
+        assert!(graph.contains_edge(upstream, substitution));
+        assert!(!graph.contains_node(insertion));
+        assert!(!graph.contains_node(junction));
+    }
+
+    #[test]
+    fn test_prune_graph_keeps_variants_tied_for_newest_at_one_block() {
+        let graph_node = |node_id, sequence_start, sequence_end| GraphNode {
+            node_id,
+            sequence_start,
+            sequence_end,
+        };
+        let start = graph_node(PATH_START_NODE_ID, 0, 0);
+        let first = graph_node(HashId::convert_str("prune-tie-first"), 0, 1);
+        let second = graph_node(HashId::convert_str("prune-tie-second"), 0, 1);
+        let graph_edge = |name| GraphEdge {
+            edge_id: HashId::convert_str(name),
+            source_strand: Strand::Forward,
+            target_strand: Strand::Forward,
+            chromosome_index: 0,
+            phased: 0,
+            created_on: 5,
+        };
+        let mut graph = GenGraph::new();
+        graph.add_edge(start, first, vec![graph_edge("prune-tie-first-edge")]);
+        graph.add_edge(start, second, vec![graph_edge("prune-tie-second-edge")]);
+
+        BlockGroup::prune_graph(&mut graph);
+
+        assert!(graph.contains_edge(start, first));
+        assert!(graph.contains_edge(start, second));
     }
 
     #[test]

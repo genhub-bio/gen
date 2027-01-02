@@ -4227,7 +4227,6 @@ mod tests {
         }
 
         #[test]
-        #[ignore = "snapshot depends on https://github.com/genhub-bio/gen/pull/354; re-enable once it merges"]
         fn test_annotation_hbb_vcf() {
             insta::assert_snapshot!(
                 "annotation_hbb_vcf",
