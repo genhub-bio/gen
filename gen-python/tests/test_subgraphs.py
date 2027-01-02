@@ -5,6 +5,41 @@ from gen import SuperPosition
 from test_api import RepositoryTestCase
 
 
+class CircularFragmentTests(RepositoryTestCase):
+    def setUp(self):
+        super().setUp()
+        self.graph = self.repository.import_sequence(
+            "AAAACCCCGGGG", name="ring", circular=True
+        )
+
+    def test_chunks_stitch_back_in_path_order(self):
+        pieces = self.graph.chunks([4, 8], new_sample=["left", "middle", "right"])
+        self.assertEqual(
+            [piece[:].sequence for piece in pieces], ["AAAA", "CCCC", "GGGG"]
+        )
+        for piece in pieces:
+            self.assertTrue((piece[-1] + 1).is_sink)
+        self.assertIn(self.graph[0], (self.graph[-1] + 1).positions)
+        joined = self.repository.stitch(pieces, "rebuilt", "whole")
+        self.assertEqual(list(map(str, joined.all_sequences())), ["AAAACCCCGGGG"])
+
+    def test_stitch_subgraph_and_locus_from_circle(self):
+        piece = self.graph.subgraph("piece", 2, 6)
+        joined = self.repository.stitch([piece, self.graph[8:11]], "joined", "parts")
+        self.assertEqual(list(map(str, joined.all_sequences())), ["AACCGGG"])
+
+    def test_chunks_preserve_variants_across_multiple_blocks(self):
+        self.graph.add_variant((self.graph[4], self.graph[7]), "TT")
+        pieces = self.graph.chunks([2, 10], new_name=["left", "middle", "right"])
+        self.assertCountEqual(
+            map(str, pieces[1].all_sequences()), ["AACCCCGG", "AATTGG"]
+        )
+        joined = self.repository.stitch(pieces, "rebuilt", "whole")
+        self.assertCountEqual(
+            map(str, joined.all_sequences()), ["AAAACCCCGGGG", "AAAATTGGGG"]
+        )
+
+
 class SubgraphTests(RepositoryTestCase):
     def setUp(self):
         super().setUp()

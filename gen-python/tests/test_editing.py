@@ -503,6 +503,49 @@ class SimpleGraphEditingTests(EditingTestCase):
         self.assertTrue(self.is_editable(self.graph, original))
 
 
+class CircularizeTests(EditingTestCase):
+    def test_circularize_stitched_loci_preserves_path_and_inputs(self):
+        left = self.repository.import_sequence("AACCGG", name="left")
+        right = self.repository.import_sequence("TTGGAA", name="right")
+        graph = self.repository.stitch([left[2:5], right[1:4]], "assembly", "joined")
+        original = graph[:]
+        count = self.operation_count()
+
+        self.assertIsNone(graph.circularize())
+
+        self.assertEqual(self.operation_count(), count + 1)
+        self.assertEqual(graph[:], original)
+        self.assertEqual(self.export_sequence(graph), "CCGTGG")
+        self.assertCountEqual((graph[-1] + 1).positions, [graph[0], graph.sink])
+        self.assertEqual(graph.successors(graph.sink.node), [graph.source.node])
+        self.assertTrue((left[-1] + 1).is_sink)
+        self.assertTrue((right[-1] + 1).is_sink)
+        with self.assertRaisesRegex(ValueError, "made no changes"):
+            graph.circularize()
+        self.assertEqual(self.operation_count(), count + 1)
+
+    def test_circularize_rolls_back_both_links(self):
+        graph = self.repository.import_sequence("AACCGG", name="linear")
+        count = self.operation_count()
+        with self.assertRaisesRegex(ValueError, "cancel"):
+            with self.repository.transaction("trial"):
+                graph.circularize()
+                self.assertEqual(graph.successors(graph.sink.node), [graph.source.node])
+                self.assertIn(graph[0], (graph[-1] + 1).positions)
+                raise ValueError("cancel")
+        self.assertEqual(graph.successors(graph.sink.node), [])
+        self.assertTrue((graph[-1] + 1).is_sink)
+        self.assertEqual(self.operation_count(), count)
+
+    def test_circularize_requires_a_live_nonempty_route(self):
+        graph = self.repository.import_sequence("AC", name="broken")
+        graph.delete((graph[0], graph[-1]))
+        count = self.operation_count()
+        with self.assertRaisesRegex(ValueError, "nonempty route"):
+            graph.circularize()
+        self.assertEqual(self.operation_count(), count)
+
+
 class JunctionResolutionTests(EditingTestCase):
     """Junctions that imports leave behind, which edits resolve as they reach them."""
 
@@ -673,6 +716,18 @@ class InsertionSelectionTests(EditingTestCase):
             ],
         )
         self.parts = {a.name: a.locus for a in self.graph.annotations}
+
+    def test_circularize_joins_every_exit_to_every_entry(self):
+        graph = self.graph
+        starts = [self.parts[name].start for name in self.rows]
+        ends = [self.parts[name].end for name in self.columns]
+        sequences = list(map(str, graph.all_sequences()))
+        graph.circularize()
+        self.assertEqual(list(map(str, graph.all_sequences())), sequences)
+        for end in ends:
+            self.assertCountEqual((end + 1).positions, [*starts, graph.sink])
+        for start in starts:
+            self.assertCountEqual((start - 1).positions, [*ends, graph.source])
 
     def test_insert_inside_a_three_by_three_grid(self):
         left = self.parts["AA"].end | self.parts["GG"].end
@@ -1319,8 +1374,8 @@ class SerialEditsTests(EditingTestCase):
         # After the first variant nothing reads the reference base before the junction, so
         # only the junction itself leads into the second variant.
         for name, second, expected in [
-            ("replaced", (5, "TG", "AC", "0/1"), ["AACAGACGTTA", "AACAGTGGTTA"]),
-            ("deleted", (4, "CTG", "C", "0/1"), ["AACAGGTTA", "AACAGTGGTTA"]),
+            ("replaced", (5, "TG", "AC", "0/1"), ["AATAGACGTTA", "AATAGTGGTTA"]),
+            ("deleted", (4, "CTG", "C", "0/1"), ["AATAGGTTA", "AATAGTGGTTA"]),
         ]:
             with self.subTest(second=name):
                 first = (3, "CC", "TAG", "1/1")
@@ -1331,7 +1386,7 @@ class SerialEditsTests(EditingTestCase):
                 bases = reference.locus(0, 10)
                 piece = one.subgraph(f"{name}_piece", bases[1], bases[6])
                 both.splice(piece, after=bases[0], before=bases[7])
-                self.assertEqual(self.routes(both), ["AACAGTGGTTA"])
+                self.assertEqual(self.routes(both), ["AATAGTGGTTA"])
 
     def test_repeating_a_stored_edit_records_no_operation(self):
         span = (self.bases[2], self.bases[3])
@@ -1406,10 +1461,10 @@ class SerialEditsTests(EditingTestCase):
         graph = self.import_calls(
             "called", (3, "CC", "TAG", "1/1"), (5, "TG", "AC", "0/1")
         )
-        self.assertEqual(self.routes(graph), ["AACAGACGTTA", "AACAGTGGTTA"])
+        self.assertEqual(self.routes(graph), ["AATAGACGTTA", "AATAGTGGTTA"])
         [variant] = graph.search("ACG", sequence_kind="exact")
         graph.delete(variant.start)
-        self.assertEqual(self.routes(graph), ["AACAGCGTTA", "AACAGTGGTTA"])
+        self.assertEqual(self.routes(graph), ["AATAGCGTTA", "AATAGTGGTTA"])
 
     def test_insertion_at_the_start_follows_a_deleted_prefix(self):
         self.graph.delete((self.bases[0], self.bases[1]))

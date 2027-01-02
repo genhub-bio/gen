@@ -10,6 +10,7 @@ use gen_core::{
 };
 use gen_graph::{GenGraph, GraphNode};
 use gen_models::{
+    block_group::BlockGroup,
     block_group_edge::{AugmentedEdge, BlockGroupEdge, BlockGroupEdgeData},
     db::{DbContext, GraphConnection},
     edge::{Edge, EdgeData},
@@ -104,9 +105,21 @@ impl<'a> Fragment<'a> {
         interval: Option<&TargetInterval>,
         kind: SpanKind,
     ) -> PyResult<Self> {
-        let graph = current_graph(context, &source.id)?;
+        let mut graph = current_graph(context, &source.id)?;
         let (selection, blocks) = if let Some(interval) = interval {
-            let (selection, blocks) = Selection::new(&graph, interval, kind)?;
+            let closures = BlockGroup::open_circular_graph(&mut graph);
+            let (mut selection, blocks) = Selection::new(&graph, interval, kind)?;
+            // Splicing a complete circle keeps its internal return route.
+            // A clipped span or a standalone subgraph stays open at the cut.
+            if kind == SpanKind::Enclosed {
+                for (end, start, edge_id) in closures {
+                    if selection.span.ends.contains(&Anchor::end_of(end))
+                        && selection.span.starts.contains(&Anchor::start_of(start))
+                    {
+                        selection.edge_ids.insert(edge_id);
+                    }
+                }
+            }
             (Some(selection), blocks)
         } else {
             (None, graph.nodes().collect())

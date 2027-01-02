@@ -306,8 +306,9 @@ fn add_locus_chunk(
             "a locus to stitch must cover at least one base".to_string(),
         )));
     };
-    let graph = BlockGroup::get_graph(conn, context.workspace(), block_group_id, None)
+    let mut graph = BlockGroup::get_graph(conn, context.workspace(), block_group_id, None)
         .map_err(stitch_error)?;
+    BlockGroup::open_circular_graph(&mut graph);
     // At a split, both blocks touch the cut. Look up the bases inside the locus.
     let holding = |node_id: &HashId, coordinate: i64| {
         graph.nodes().find(|node| {

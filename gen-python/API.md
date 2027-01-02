@@ -90,7 +90,8 @@ Common import methods are:
   the original rows from other combinations in the graph.
 - `repo.import_gfa(filename, sample=None, collection=None)` imports a graph while preserving its
   nodes and edges. `repo.import_genbank(filename, sample=None, collection=None)` imports sequence
-  and features.
+  and features. Records marked circular on the LOCUS line keep their circular topology.
+  The first base in the file stays at index zero.
 - `repo.import_library(library_name, parts_list, sample=None, collection=None, *, merge_ends=False, annotate_parts=True)` builds a
   combinatorial graph. `parts_list` is a list of columns, each a list of named `gen.Sequence`
   alternatives. `repo.import_library_files(...)` reads the same design from a parts FASTA and a
@@ -507,6 +508,10 @@ on translation. For GFF and BED features, use `feature.locus.start` just as for 
 annotations. This selects the first base in locus reading order. Translation does not splice
 segments or infer a reading frame from feature metadata.
 
+On a circular graph, translation stops at the stored path boundary if it reaches
+that boundary before a stop codon. It does not wrap across the origin. Any other
+cycle in the selected routes raises an error before translation writes a protein.
+
 `frame` is the number of bases already read in the initial codon. Values 0, 1 and 2 skip
 0, 2 and 1 leading bases respectively. `codon_table` selects an NCBI genetic code.
 
@@ -768,6 +773,16 @@ fails. Avoid concurrent draws from that global generator during the call.
   one collection, forward strand, and non-overlapping; graph parts need a current path.
   Each part's stored annotations are copied, clipped to the sequence it contributes; a
   feature spanning two parts becomes one piece per part.
+- `graph.circularize()` closes a linear assembly in place after stitching or
+  splicing. It joins every last base to every first base and marks the graph
+  as circular in one operation. The current path keeps its original start,
+  sequence and coordinates. Calling it again on a fully closed graph raises
+  `ValueError` without adding another operation.
+
+```python
+construct = repo.stitch([left, right], "assembly", "construct")
+construct.circularize()
+```
 
 ### Working on a subgraph
 
@@ -812,6 +827,11 @@ graph.splice(piece, before=graph.sink)
 ```
 
 ### Split a graph into named pieces
+
+For circular graphs, `subgraph()`, `chunks()` and loci passed directly to
+`repo.stitch()` use the linear path from the first base to the last. The pieces
+omit the closing links, so stitching nonoverlapping chunks in order yields a
+linear copy. The source stays circular.
 
 Supply one kind of breakpoint in traversal order. Integer offsets count from zero
 on the current path. A forward `Position` starts the next piece. A nonempty forward

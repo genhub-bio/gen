@@ -80,12 +80,19 @@ pub(crate) fn is_adjacent(graph: &PySequenceGraph, position: Position) -> PyResu
 /// Directed links incident on routing blocks, including the strands at each end.
 type JunctionExits = BTreeMap<GraphNode, BTreeSet<(GraphNode, Strand, Strand)>>;
 
+/// Whether `right` picks up the sequence of a node where `left` stops.
+fn continues_into(left: GraphNode, right: GraphNode) -> bool {
+    left.node_id == right.node_id && left.sequence_end == right.sequence_start
+}
+
 /// Navigation and edits must agree on which pairs a junction connects. Only edits
 /// need to turn those pairs into stored edges.
 ///
 /// An insertion inside a node leaves from the port it returns to, so its junction also leads
 /// back into it. That link is no route: the insertion's start already reaches its end without
-/// passing a junction.
+/// passing a junction. A block joined to itself without crossing a junction is a real route, as
+/// where a circular sequence closes. So is a link that leaves or enters the node cut at the
+/// junction, even if a loop elsewhere leads back.
 fn visit_direct_links(
     graph: &GenGraph,
     exits: &JunctionExits,
@@ -113,20 +120,26 @@ fn visit_direct_links(
         if is_routing_block(source) {
             continue;
         }
-        let mut pending = Vec::from_iter(links.iter().map(|&link| (link, false)));
+        let mut pending = Vec::from_iter(links.iter().map(|&link| {
+            let may_return = is_routing_block(link.0) && !continues_into(source, link.0);
+            (link, may_return)
+        }));
         let mut seen = HashSet::new();
-        while let Some((link, crossed)) = pending.pop() {
-            if !seen.insert((link, crossed)) {
+        while let Some((link, may_return)) = pending.pop() {
+            if !seen.insert((link, may_return)) {
                 continue;
             }
             let (target, source_strand, target_strand) = link;
             if is_routing_block(target) {
                 for &(next, start, end) in exits.get(&target).into_iter().flatten() {
                     if Strand::is_compatible(target_strand, start) {
-                        pending.push(((next, source_strand, end), true));
+                        pending.push((
+                            (next, source_strand, end),
+                            may_return && !continues_into(target, next),
+                        ));
                     }
                 }
-            } else if target != source && !(crossed && returns_to(target, source)) {
+            } else if !(may_return && returns_to(target, source)) {
                 visit(source, target, source_strand, target_strand);
             }
         }
