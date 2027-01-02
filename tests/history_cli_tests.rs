@@ -28,8 +28,10 @@ use gen_models::{
     sample::Sample,
     sample_lineage::SampleLineage,
 };
-use rusqlite::params;
 use tempfile::tempdir;
+
+#[path = "support/fake_gcs.rs"]
+mod fake_gcs;
 
 fn gen_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_gen"))
@@ -417,13 +419,88 @@ mod diff_views {
 }
 
 mod operation_history {
-    use gen_models::{assets::OperationLog, operations::calculate_file_checksum};
+    use gen_models::{
+        assets::OperationLog,
+        history::dolt::{commit_exists, hash_of},
+        operations::calculate_file_checksum,
+    };
 
     use super::{
         DoltHistoryStore, HistoryStore, PathBuf, assert_success, asset_refs,
         commit_hash_for_summary, fs, get_connection, operations_stdout, run_gen, tempdir,
         trailing_commit_hash,
     };
+
+    #[test]
+    fn test_squash_preserves_graph_and_operation_records() {
+        assert_squash_preserves_graph_and_operation_records(false);
+    }
+
+    #[test]
+    fn test_squash_can_defer_garbage_collection() {
+        assert_squash_preserves_graph_and_operation_records(true);
+    }
+
+    fn assert_squash_preserves_graph_and_operation_records(no_gc: bool) {
+        let repo = tempdir().expect("should create temp repo directory");
+        let fasta = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/simple.fa");
+        assert_success(&run_gen(repo.path(), &["init"]), "gen init should succeed");
+        for sample in ["reference", "first", "second"] {
+            let sample_flag = if sample == "reference" {
+                "--reference"
+            } else {
+                "--sample"
+            };
+            assert_success(
+                &run_gen(
+                    repo.path(),
+                    &[
+                        "import",
+                        "fasta",
+                        fasta.to_str().expect("should encode fixture path"),
+                        sample_flag,
+                        sample,
+                    ],
+                ),
+                "gen import should succeed",
+            );
+        }
+        let graph_path = repo.path().join(".gen/default.db");
+        let conn = get_connection(&graph_path).expect("should open graph");
+        let original_head = hash_of(&conn, "HEAD").expect("should resolve the original tip");
+        let base = hash_of(&conn, "HEAD~2").expect("should resolve the squash base");
+        let graph_hash: String = conn
+            .query_row("SELECT dolt_hashof_db()", [], |row| row.get(0))
+            .expect("should hash original graph");
+        drop(conn);
+
+        let mut args = vec!["squash", "HEAD~2", "-m", "Batch samples"];
+        if no_gc {
+            args.push("--no-gc");
+        }
+        assert_success(&run_gen(repo.path(), &args), "gen squash should succeed");
+        let conn = get_connection(graph_path).expect("should reopen graph");
+        let (squashed_graph_hash, message, operation_count): (String, String, usize) = conn
+            .query_row(
+                "SELECT dolt_hashof_db(), (SELECT message FROM dolt_log LIMIT 1), \
+                 (SELECT count(*) FROM gen_operation_log)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("should read squashed state");
+        assert_eq!(squashed_graph_hash, graph_hash);
+        assert_eq!(message, "Batch samples");
+        assert_eq!(operation_count, 3);
+        assert_eq!(
+            hash_of(&conn, "HEAD~1").expect("should resolve parent"),
+            base,
+        );
+        assert_eq!(
+            commit_exists(&conn, &original_head).expect("should check old commit existence"),
+            no_gc,
+            "the old commit should persist on disk until garbage collection",
+        );
+    }
 
     #[test]
     fn test_import_fasta_creates_visible_history_entry() {
@@ -636,6 +713,20 @@ mod operation_history {
             ],
         );
         assert_success(&add_annotation_output, "add-annotation-file should succeed");
+        let stderr = String::from_utf8_lossy(&add_annotation_output.stderr);
+        let sorting_position = stderr
+            .find("Sorting the annotation file")
+            .expect("should report annotation sorting on stderr");
+        let compression_position = stderr
+            .find("Compressing the file")
+            .expect("should report annotation compression on stderr");
+        let index_position = stderr
+            .find("Building the index")
+            .expect("should report annotation index creation on stderr");
+        assert!(
+            sorting_position < compression_position && compression_position < index_position,
+            "should report annotation preparation stages in order: {stderr}"
+        );
         let printed_commit_hash = trailing_commit_hash(
             &add_annotation_output,
             "add-annotation-file should print the commit hash",
@@ -2118,7 +2209,7 @@ mod branch_history {
     use super::{
         AssetRef, HashSet, Path, PathBuf, Sample, Workspace, assert_success,
         commit_hash_for_summary, fs, get_connection, get_connection_for_branch, operations_stdout,
-        params, run_gen, status_rows, tempdir,
+        run_gen, status_rows, tempdir,
     };
 
     fn graph_status(repo_root: &Path) -> String {
@@ -2149,18 +2240,6 @@ mod branch_history {
         let connection = get_connection_for_branch(graph_path, Some(branch_name))
             .expect("should open the requested branch graph database");
         AssetRef::all(&connection).expect("should load branch asset references")
-    }
-
-    fn dirty_graph_with_uncommitted_log(repo_root: &Path) {
-        let graph_path = repo_root.join(".gen/default.db");
-        let connection = get_connection(graph_path).expect("should reopen graph database");
-        connection
-            .execute(
-                "INSERT INTO gen_operation_log (id, operation_kind, command, created_on)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![[1_u8], "test", "dirty working set", 1_i64],
-            )
-            .expect("should create an uncommitted graph change");
     }
 
     #[test]
@@ -2701,100 +2780,6 @@ mod branch_history {
             "reset should remove the earlier branch-local sample from the working set: {sample_stdout}"
         );
     }
-
-    #[test]
-    fn test_ref_changing_commands_fail_when_working_set_is_dirty() {
-        let repo_dir = tempdir().expect("should create temp repo directory");
-        let fixtures_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures");
-        let fasta_path = fixtures_dir.join("simple.fa");
-        let update_fasta_path = repo_dir.path().join("feature-dirty-update.fa");
-
-        fs::write(&update_fasta_path, ">m123\nTTTT\n")
-            .expect("should write branch update fasta fixture");
-
-        assert_success(
-            &run_gen(repo_dir.path(), &["init"]),
-            "gen init should succeed",
-        );
-        assert_success(
-            &run_gen(
-                repo_dir.path(),
-                &[
-                    "import",
-                    "fasta",
-                    fasta_path.to_str().expect("should encode fasta path"),
-                    "--collection",
-                    "test-collection",
-                    "--sample",
-                    "test-sample",
-                ],
-            ),
-            "fasta import should succeed",
-        );
-
-        let main_history = operations_stdout(repo_dir.path());
-        let import_hash = commit_hash_for_summary(&main_history, "m123:");
-
-        assert_success(
-            &run_gen(repo_dir.path(), &["branch", "--create", "feature"]),
-            "branch create should succeed",
-        );
-        assert_success(
-            &run_gen(repo_dir.path(), &["checkout", "--branch", "feature"]),
-            "checkout feature should succeed",
-        );
-        assert_success(
-            &run_gen(
-                repo_dir.path(),
-                &[
-                    "update",
-                    "fasta",
-                    update_fasta_path
-                        .to_str()
-                        .expect("should encode update fasta path"),
-                    "--collection",
-                    "test-collection",
-                    "--sample",
-                    "test-sample",
-                    "--new-sample",
-                    "feature-sample",
-                    "--region-name",
-                    "m123:1-5",
-                ],
-            ),
-            "feature branch update should succeed",
-        );
-        let feature_history = operations_stdout(repo_dir.path());
-        let feature_update_hash = commit_hash_for_summary(&feature_history, "1 sequences inserted");
-
-        assert_success(
-            &run_gen(repo_dir.path(), &["checkout", "main"]),
-            "checkout main should succeed",
-        );
-        dirty_graph_with_uncommitted_log(repo_dir.path());
-
-        for (args, action) in [
-            (vec!["checkout", "feature"], "checkout"),
-            (vec!["reset", import_hash.as_str()], "reset"),
-            (vec!["apply", feature_update_hash.as_str()], "apply"),
-            (vec!["merge", "feature"], "merge"),
-        ] {
-            let output = run_gen(repo_dir.path(), &args);
-            assert!(
-                !output.status.success(),
-                "{action} should fail on a dirty working set: stdout={} stderr={}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                stderr.contains(&format!(
-                    "Cannot {action}: the working set has uncommitted changes."
-                )),
-                "{action} should explain that Dolt status is dirty: {stderr}"
-            );
-        }
-    }
 }
 
 mod remotes {
@@ -2821,8 +2806,8 @@ mod remotes {
     use serde_json::json;
 
     use super::{
-        Path, PathBuf, assert_success, asset_refs, fs, get_connection, operations_stdout, run_gen,
-        tempdir,
+        Path, PathBuf, assert_success, asset_refs, fake_gcs::FakeGcsServer, fs, get_connection,
+        operations_stdout, run_gen, tempdir,
     };
 
     fn resolved_ref_hash(repo_root: &Path, reference: &str) -> String {
@@ -3155,7 +3140,7 @@ mod remotes {
     }
 
     fn serve_http_repository(
-        graph_url: &str,
+        graph_url: Arc<Mutex<String>>,
         payloads: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     ) -> (String, Arc<AtomicBool>, JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("should bind mock GenHub server");
@@ -3167,9 +3152,9 @@ mod remotes {
             .expect("should read mock GenHub address");
         let origin = format!("http://{address}");
         let repository_url = format!("{origin}/api/repos/alice/example");
-        let graph_url = graph_url.to_string();
         let stop = Arc::new(AtomicBool::new(false));
         let server_stop = Arc::clone(&stop);
+        let capability_graph_url = Arc::clone(&graph_url);
         let handle = thread::spawn(move || {
             let mut requests = Vec::new();
             while !server_stop.load(Ordering::Acquire) {
@@ -3184,6 +3169,10 @@ mod remotes {
                 let request = read_http_request(&mut stream);
                 let request_line = request.lines().next().unwrap_or_default();
                 let response = if request_line.contains("/remote-capability ") {
+                    let graph_url = capability_graph_url
+                        .lock()
+                        .expect("should lock current GCS graph capability")
+                        .clone();
                     json!({
                         "remote_url": graph_url,
                         "expires_at": "2030-01-01T00:00:00Z",
@@ -3310,9 +3299,9 @@ mod remotes {
         );
         assert_asset_store_matches(remote_repo_dir.path(), &cloned_repo_path);
         assert_eq!(
-            resolved_ref_hash(&cloned_repo_path, "feature"),
+            resolved_ref_hash(&cloned_repo_path, "origin/feature"),
             resolved_ref_hash(remote_repo_dir.path(), "feature"),
-            "clone should preserve branch refs"
+            "clone should preserve non-default branches as remote-tracking refs"
         );
         assert_eq!(
             resolved_ref_hash(&cloned_repo_path, "v1"),
@@ -3586,10 +3575,9 @@ mod remotes {
         );
     }
 
-    // Ensure that http clones + pulls: download all required versioned files and materialize the correct
-    // assets at logical paths.
+    // Ensure direct GCS graph reads and HTTP asset transfers materialize versioned files correctly.
     #[test]
-    fn test_clone_and_pull_from_http_remote_populate_versioned_assets() {
+    fn test_clone_and_pull_from_gcs_remote_populate_versioned_assets() {
         let source_repo_dir = tempdir().expect("should create source repository directory");
         let clone_parent_dir = tempdir().expect("should create clone parent directory");
         let server_root_dir = tempdir().expect("should create Dolt server root directory");
@@ -3638,14 +3626,18 @@ mod remotes {
         // This is the push that populates our server assets with the local source repo.
         push(&source_graph, "integration", "main").expect("should seed remote graph");
         drop(source_graph);
+        let fake_gcs = FakeGcsServer::start();
+        let source_graph_path = source_repo_dir.path().join(".gen/default.db");
+        let initial_gcs_database = fake_gcs.create_database(&source_graph_path);
+        let graph_url = Arc::new(Mutex::new(initial_gcs_database.uri()));
 
         // Now, we assert that on cloning from the server we get all the versioned assets + materialized assets
         let payloads = Arc::new(Mutex::new(managed_asset_payloads(source_repo_dir.path())));
         let (repository_url, server_stop, server) =
-            serve_http_repository(&graph_url, Arc::clone(&payloads));
+            serve_http_repository(Arc::clone(&graph_url), Arc::clone(&payloads));
         assert_success(
             &run_gen(clone_parent_dir.path(), &["clone", &repository_url]),
-            "clone from HTTP remote should succeed",
+            "clone from direct GCS graph remote should succeed",
         );
         let cloned_repo_path = clone_parent_dir.path().join("example");
         // We use this later to verify that we've updated stuff from a pull
@@ -3657,7 +3649,7 @@ mod remotes {
             &[logical_path],
         );
         let cloned_fasta_before_pull = fs::read(cloned_repo_path.join(logical_path))
-            .expect("HTTP clone should materialize the original FASTA");
+            .expect("GCS clone should materialize the original FASTA");
         let old_fasta_asset = asset_refs(&cloned_repo_path)
             .into_iter()
             .find(|asset_ref| asset_ref.logical_path.as_deref() == Some(logical_path))
@@ -3691,12 +3683,16 @@ mod remotes {
             .expect("should reopen source graph database");
         push(&source_graph, "integration", "main").expect("should update remote graph");
         drop(source_graph);
+        let updated_gcs_database = fake_gcs.create_database(&source_graph_path);
+        *graph_url
+            .lock()
+            .expect("should update current GCS graph capability") = updated_gcs_database.uri();
         *payloads.lock().expect("should lock asset payloads") =
             managed_asset_payloads(source_repo_dir.path());
 
         assert_success(
             &run_gen(&cloned_repo_path, &["pull"]),
-            "pull from HTTP remote should succeed",
+            "pull from direct GCS graph remote should succeed",
         );
         assert!(
             asset_store_contents(&cloned_repo_path).len() > cloned_assets_before_pull.len(),

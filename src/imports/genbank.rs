@@ -20,6 +20,7 @@ use gen_models::{
     db::DbContext,
     edge::Edge,
     errors::CollectionError,
+    interval_tree::IntervalTreeSource as _,
     node::Node,
     operations::{OperationInfo, OperationSummary},
     path::Path,
@@ -31,7 +32,7 @@ use gen_models::{
 use crate::{
     genbank::{
         EditType, GenBankAnnotation, GenBankAnnotationSegment, GenBankEdit, GenBankError,
-        process_sequence,
+        close_circular_block_group, process_sequence,
     },
     progress_bar::{add_saving_operation_bar, get_handler, get_progress_bar},
 };
@@ -560,7 +561,15 @@ where
                         },
                     ],
                 );
-                let path = Path::create(
+                if locus.circular {
+                    close_circular_block_group(
+                        conn,
+                        &block_group.id,
+                        &wt_node_id,
+                        sequence.length,
+                    )?;
+                }
+                let mut path = Path::create(
                     conn,
                     &locus.name,
                     &block_group.id,
@@ -568,12 +577,16 @@ where
                 )?;
 
                 let wt_changes = locus.changes_to_wt();
+                if !wt_changes.is_empty() {
+                    // Regions clone the Path, so attach its tree once before resolving the edits.
+                    let interval_tree = path.intervaltree(conn)?;
+                    path.set_cached_interval_tree(Some(interval_tree));
+                }
                 let mut applied_changes = Vec::with_capacity(wt_changes.len());
                 for edit in wt_changes {
                     let start = edit.start;
                     let end = edit.end;
-                    let region =
-                        ResolvedGenRegion::from_path(conn, block_group.id, &path, start, end)?;
+                    let region = ResolvedGenRegion::from_path(conn, &path, start, end)?;
                     let (change, change_node_id) = match edit.edit_type {
                         EditType::Insertion | EditType::Replacement => {
                             let change_seq = Sequence::new()
@@ -1069,6 +1082,52 @@ mod tests {
             Sample::get_by_name(conn, "new-sample").unwrap().name,
             "new-sample"
         );
+    }
+
+    #[test]
+    fn test_only_circular_genbank_records_close_the_sequence_node() {
+        let context = setup_gen();
+        for topology in ["linear", "circular"] {
+            let record = format!(
+                "LOCUS       example                    4 bp    DNA     {topology:<8} SYN 15-DEC-2025\nORIGIN\n        1 acgt\n//\n"
+            );
+            import_genbank(
+                &context,
+                record.as_bytes(),
+                Some("fixtures"),
+                topology,
+                OperationInfo {
+                    files: vec![],
+                    description: "test".to_string(),
+                },
+                GenBankImportOptions::default(),
+            )
+            .expect("should import GenBank record");
+            let id = BlockGroup::get_id("fixtures", topology, "example", None);
+            let edges = BlockGroupEdge::edges_for_block_group(context.graph().conn(), &id, None);
+            assert_eq!(edges.len(), if topology == "circular" { 4 } else { 2 });
+            assert_eq!(
+                edges.iter().any(|entry| {
+                    let edge = &entry.edge;
+                    edge.source_node_id == PATH_END_NODE_ID
+                        && edge.source_coordinate == 0
+                        && edge.target_node_id == PATH_START_NODE_ID
+                        && edge.target_coordinate == 0
+                }),
+                topology == "circular"
+            );
+            assert_eq!(
+                edges.iter().any(|entry| {
+                    let edge = &entry.edge;
+                    edge.source_node_id == edge.target_node_id
+                        && edge.source_coordinate == 4
+                        && edge.target_coordinate == 0
+                        && edge.source_strand == Strand::Forward
+                        && edge.target_strand == Strand::Forward
+                }),
+                topology == "circular"
+            );
+        }
     }
 
     #[test]

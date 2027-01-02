@@ -1,0 +1,18 @@
+# Read the Docs configuration for the gen Python API documentation in gen-python/docs.
+# The API pages are generated from the committed type stub (gen-python/python/gen/gen/__init__.pyi)
+# rather than an import of the compiled extension, so the build needs no Rust, capnp or maturin.
+# gen-python/docs/README.md explains why.
+version: 2
+
+build:
+  os: ubuntu-24.04
+  tools:
+    python: "3.12"
+
+sphinx:
+  configuration: gen-python/docs/conf.py
+  fail_on_warning: true
+
+python:
+  install:
+    - requirements: gen-python/docs/requirements.txt

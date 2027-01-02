@@ -21,7 +21,7 @@ use gen_models::{
     operations::OperationFileInfo,
     patch::{
         DoltPatchStatement, apply_dolt_patch, load_dolt_patch, operation_asset_files_for_logs,
-        operation_logs_added_between, operation_logs_at_ref,
+        operation_logs_added_between,
     },
 };
 use rusqlite::Error as SQLError;
@@ -455,7 +455,8 @@ fn patch_log_ids_and_kind(
             .unwrap_or_else(|| parent_commit_hash.to_string());
         operation_logs_added_between(context.graph().conn(), &parent_ref, commit_ref)?
     } else {
-        operation_logs_at_ref(context.graph().conn(), commit_ref)?
+        // Dolt's parentless seed has an empty catalog, before Gen's operation log table exists.
+        Vec::new()
     };
 
     let mut log_ids = Vec::with_capacity(log_rows.len());
@@ -666,6 +667,7 @@ where
     apply_patch_archive_inner(context, reader, true)
 }
 
+#[cfg(all(feature = "cli", not(target_os = "emscripten")))]
 pub(crate) fn apply_patch_archive_to_isolated_context<R>(
     context: &mut DbContext,
     reader: R,
@@ -706,13 +708,17 @@ mod tests {
         let fasta_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/simple.fa");
         let gff_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/simple.gff");
 
-        let add_file_commit_hash = add_files_operation(
+        let add_file_summary = add_files_operation(
             context,
             &[OperationFile::new(fasta_path.to_string_lossy())],
             Some("track fasta fixture"),
         )
-        .expect("should commit add-file fixture");
-        add_annotation_file(
+        .expect("should record add-file fixture");
+        let add_file_commit_hash =
+            DoltHistoryStore::new_with_config(context.graph().conn(), context.config().conn())
+                .commit_all(&add_file_summary.summary)
+                .expect("should commit add-file fixture");
+        let annotation_summary = add_annotation_file(
             context,
             gff_path
                 .to_str()
@@ -723,7 +729,10 @@ mod tests {
             Some("track annotation fixture"),
             AnnotationFileChecksumOverrides::default(),
         )
-        .expect("should commit annotation fixture");
+        .expect("should record annotation fixture");
+        DoltHistoryStore::new_with_config(context.graph().conn(), context.config().conn())
+            .commit_all(&annotation_summary.summary)
+            .expect("should commit annotation fixture");
         let annotation_operation = current_history_operation_hash(context);
         (add_file_commit_hash, annotation_operation)
     }
@@ -958,6 +967,89 @@ mod tests {
     }
 
     #[test]
+    fn test_create_patch_spans_schema_less_root_and_migration_commit() {
+        let context = setup_gen_on_disk();
+        let history_store = DoltHistoryStore::new(context.graph().conn());
+        let initial_history = history_store
+            .log(None)
+            .expect("should read initial Gen history");
+        let seed_commit = initial_history
+            .iter()
+            .find(|entry| entry.parent_hash.is_none())
+            .expect("should have Dolt's parentless seed commit");
+        let migration_commit = initial_history
+            .iter()
+            .find(|entry| entry.message == "Apply Gen schema migrations")
+            .expect("should have the Gen schema migration commit");
+        assert_eq!(
+            migration_commit.parent_hash,
+            Some(seed_commit.commit_hash),
+            "the schema migration should follow Dolt's schema-less seed"
+        );
+
+        let fasta_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/simple.fa");
+        let operation_summary = add_files_operation(
+            &context,
+            &[OperationFile::new(fasta_path.to_string_lossy())],
+            Some("track fasta fixture"),
+        )
+        .expect("should record FASTA asset operation");
+        let operation_commit =
+            DoltHistoryStore::new_with_config(context.graph().conn(), context.config().conn())
+                .commit_all(&operation_summary.summary)
+                .expect("should commit FASTA asset operation");
+        let mut write_stream = Cursor::new(Vec::new());
+        create_patch(
+            &context,
+            &[
+                seed_commit.commit_hash,
+                migration_commit.commit_hash,
+                operation_commit,
+            ],
+            &mut write_stream,
+        )
+        .expect("should create patches across the schema-less Dolt root");
+        write_stream.set_position(0);
+        let patches = load_patches(&mut write_stream);
+
+        assert_eq!(
+            patches.len(),
+            3,
+            "should retain each selected history commit"
+        );
+        assert_eq!(patches[0].commit.hash, seed_commit.commit_hash);
+        assert_eq!(
+            patches[0].commit.change_type,
+            OperationKind::HistoryCommit.to_string()
+        );
+        assert!(
+            patches[0].files.is_empty() && patches[0].statements.is_empty(),
+            "the empty Dolt seed should have no Gen operation data or schema patch"
+        );
+        assert_eq!(patches[1].commit.hash, migration_commit.commit_hash);
+        assert!(
+            !patches[1].statements.is_empty(),
+            "the migration commit should carry its schema statements"
+        );
+        assert_eq!(patches[2].commit.hash, operation_commit);
+        assert_eq!(
+            patches[2].commit.change_type,
+            OperationKind::AddFile.to_string()
+        );
+        assert!(
+            patches[2]
+                .files
+                .iter()
+                .any(|file| file.file.file_type == FileTypes::Fasta),
+            "the asset-backed operation should retain its FASTA file metadata"
+        );
+        assert!(
+            !patches[2].statements.is_empty(),
+            "the asset-backed operation should retain its graph and operation rows"
+        );
+    }
+
+    #[test]
     fn test_create_patch_reads_commits_from_different_branches_without_changing_dirty_checkout() {
         let context = setup_gen_on_disk();
         let history_store = DoltHistoryStore::new(context.graph().conn());
@@ -1106,12 +1198,15 @@ mod tests {
         let history_store = DoltHistoryStore::new(context.graph().conn());
 
         let fasta_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/simple.fa");
-        let _op_1 = add_files_operation(
+        let add_file_summary = add_files_operation(
             &context,
             &[OperationFile::new(fasta_path.to_string_lossy())],
             Some("track fasta fixture"),
         )
-        .expect("should commit main branch fixture");
+        .expect("should record main branch fixture");
+        DoltHistoryStore::new_with_config(context.graph().conn(), context.config().conn())
+            .commit_all(&add_file_summary.summary)
+            .expect("should commit main branch fixture");
         let main_head = history_store
             .current_head()
             .unwrap()
@@ -1126,7 +1221,7 @@ mod tests {
             .checkout_branch(&gen_core::BranchName("new-branch".to_string()))
             .unwrap();
         let gff_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/simple.gff");
-        add_annotation_file(
+        let annotation_summary = add_annotation_file(
             &context,
             gff_path
                 .to_str()
@@ -1137,7 +1232,10 @@ mod tests {
             Some("track branch annotation"),
             AnnotationFileChecksumOverrides::default(),
         )
-        .expect("should commit branch annotation");
+        .expect("should record branch annotation");
+        history_store
+            .commit_all(&annotation_summary.summary)
+            .expect("should commit branch annotation");
         let op_2 = current_history_operation_hash(&context);
         let mut write_stream = Cursor::new(Vec::new());
         create_patch(&context, &[op_2], &mut write_stream).unwrap();
@@ -1370,11 +1468,17 @@ mod tests {
         let original_checksum =
             calculate_file_checksum(&input_path).expect("should checksum original FASTA bytes");
 
-        let operation_hash = add_files_operation(
+        let operation_summary = add_files_operation(
             &source_context,
             &[OperationFile::new(input_path.to_string_lossy())],
             Some("track reference fasta"),
         )
+        .expect("should record external fasta");
+        let operation_hash = DoltHistoryStore::new_with_config(
+            source_context.graph().conn(),
+            source_context.config().conn(),
+        )
+        .commit_all(&operation_summary.summary)
         .expect("should commit external fasta");
         assert_eq!(
             fs::read(&input_path).expect("should reread source FASTA bytes"),
@@ -1497,11 +1601,17 @@ mod tests {
         let original_bytes = fs::read(external_file.path()).expect("should read external FASTA");
         let original_checksum =
             calculate_file_checksum(external_file.path()).expect("should checksum external FASTA");
-        let operation_hash = add_files_operation(
+        let operation_summary = add_files_operation(
             &source_context,
             &[OperationFile::new(external_file.path().to_string_lossy())],
             Some("track external fasta"),
         )
+        .expect("should record external FASTA");
+        let operation_hash = DoltHistoryStore::new_with_config(
+            source_context.graph().conn(),
+            source_context.config().conn(),
+        )
+        .commit_all(&operation_summary.summary)
         .expect("should commit external FASTA");
         assert_eq!(
             fs::read(external_file.path()).expect("should reread external FASTA"),

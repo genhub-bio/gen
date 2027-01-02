@@ -69,6 +69,32 @@ pub struct DoltBranchRow {
     pub dirty: bool,
 }
 
+const DOLT_BRANCH_ROW_SELECT: &str = "SELECT name, hash, \
+         CASE WHEN hash = '0000000000000000000000000000000000000000' \
+              THEN '' ELSE latest_committer END, \
+         CASE WHEN hash = '0000000000000000000000000000000000000000' \
+              THEN '' ELSE latest_committer_email END, \
+         CASE WHEN hash = '0000000000000000000000000000000000000000' \
+              THEN '' ELSE latest_commit_date END, \
+         CASE WHEN hash = '0000000000000000000000000000000000000000' \
+              THEN '' ELSE latest_commit_message END, \
+         remote, branch, dirty \
+         FROM dolt_branches";
+
+fn read_branch_row(row: &rusqlite::Row<'_>) -> SqlResult<DoltBranchRow> {
+    Ok(DoltBranchRow {
+        name: row.get(0)?,
+        hash: row.get(1)?,
+        latest_committer: row.get(2)?,
+        latest_committer_email: row.get(3)?,
+        latest_commit_date: row.get(4)?,
+        latest_commit_message: row.get(5)?,
+        remote: row.get(6)?,
+        branch: row.get(7)?,
+        dirty: row.get(8)?,
+    })
+}
+
 /// Remote configuration read from `dolt_remotes` for remote-transfer workflows.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DoltRemoteRow {
@@ -591,6 +617,11 @@ pub fn reset_hard(conn: &GraphConnection, target: &str) -> SqlResult<()> {
     run_history_statement(conn, "SELECT dolt_reset('--hard', ?1)", &[&target])
 }
 
+/// Moves the branch tip while retaining the current working set.
+pub fn reset_soft(conn: &GraphConnection, target: &str) -> SqlResult<()> {
+    run_history_statement(conn, "SELECT dolt_reset('--soft', ?1)", &[&target])
+}
+
 pub fn add_remote(conn: &GraphConnection, remote_name: &str, remote_url: &str) -> SqlResult<()> {
     run_history_statement(
         conn,
@@ -625,33 +656,18 @@ pub fn branch_rows(conn: &GraphConnection) -> SqlResult<Vec<DoltBranchRow>> {
     // DoltLite exposes an all-zero hash for an uninitialized branch, but its
     // latest_commit_* columns currently try to load that hash as a commit.
     // CASE is lazy in DoltLite and keeps those placeholder rows readable.
-    let mut statement = conn.prepare(
-        "SELECT name, hash, \
-         CASE WHEN hash = '0000000000000000000000000000000000000000' \
-              THEN '' ELSE latest_committer END, \
-         CASE WHEN hash = '0000000000000000000000000000000000000000' \
-              THEN '' ELSE latest_committer_email END, \
-         CASE WHEN hash = '0000000000000000000000000000000000000000' \
-              THEN '' ELSE latest_commit_date END, \
-         CASE WHEN hash = '0000000000000000000000000000000000000000' \
-              THEN '' ELSE latest_commit_message END, \
-         remote, branch, dirty \
-         FROM dolt_branches ORDER BY name",
-    )?;
-    let rows = statement.query_map([], |row| {
-        Ok(DoltBranchRow {
-            name: row.get(0)?,
-            hash: row.get(1)?,
-            latest_committer: row.get(2)?,
-            latest_committer_email: row.get(3)?,
-            latest_commit_date: row.get(4)?,
-            latest_commit_message: row.get(5)?,
-            remote: row.get(6)?,
-            branch: row.get(7)?,
-            dirty: row.get(8)?,
-        })
-    })?;
+    let query = format!("{DOLT_BRANCH_ROW_SELECT} ORDER BY name");
+    let mut statement = conn.prepare(&query)?;
+    let rows = statement.query_map([], read_branch_row)?;
     rows.collect()
+}
+
+/// Reads metadata for an exact branch name, returning `None` when it is absent.
+pub fn get_branch(conn: &GraphConnection, branch_name: &str) -> SqlResult<Option<DoltBranchRow>> {
+    // Keep the same lazy guards and metadata projection as branch_rows while filtering in SQL.
+    let query = format!("{DOLT_BRANCH_ROW_SELECT} WHERE name = ?1");
+    conn.query_row(&query, [branch_name], read_branch_row)
+        .optional()
 }
 
 /// Searches materialized branch names, ranking exact and prefix matches first.
@@ -770,6 +786,65 @@ pub fn is_ancestor(
         [ancestor_hash, descendant_hash],
         |row| row.get(0),
     )
+}
+
+/// Returns whether the ancestor is on the descendant's first-parent chain, including equality.
+pub fn is_first_parent_ancestor(
+    conn: &GraphConnection,
+    ancestor_hash: &DoltHashId,
+    descendant_hash: &DoltHashId,
+) -> SqlResult<bool> {
+    conn.query_row(
+        "WITH RECURSIVE ancestry(commit_hash) AS ( \
+             SELECT ?2 \
+             UNION ALL \
+             SELECT parents.parent_hash \
+             FROM ancestry \
+             JOIN dolt_commit_ancestors AS parents \
+               ON parents.commit_hash = ancestry.commit_hash \
+              AND parents.parent_index = 0 \
+             WHERE parents.parent_hash IS NOT NULL AND ancestry.commit_hash <> ?1 \
+         ) \
+         SELECT EXISTS(SELECT 1 FROM ancestry WHERE commit_hash = ?1)",
+        [ancestor_hash, descendant_hash],
+        |row| row.get(0),
+    )
+}
+
+/// Finds the nearest commit on the destination's first-parent chain reachable from the checkpoint.
+/// Asset ranges must start on that chain, even when the checkpoint includes a merge.
+pub fn shared_asset_checkpoint(
+    conn: &GraphConnection,
+    checkpoint: &DoltHashId,
+    destination: &DoltHashId,
+) -> SqlResult<Option<DoltHashId>> {
+    // Ordinary pushes only need to walk back as far as the previous push.
+    if is_first_parent_ancestor(conn, checkpoint, destination)? {
+        return Ok(Some(*checkpoint));
+    }
+
+    conn.query_row(
+        "WITH RECURSIVE published(commit_hash) AS ( \
+             SELECT ?1 WHERE EXISTS(SELECT 1 FROM dolt_commit_ancestors WHERE commit_hash = ?1) \
+             UNION \
+             SELECT parents.parent_hash \
+             FROM published \
+             JOIN dolt_commit_ancestors AS parents ON parents.commit_hash = published.commit_hash \
+             WHERE parents.parent_hash IS NOT NULL \
+         ), destination(commit_hash, depth) AS ( \
+             SELECT ?2, 0 \
+             UNION ALL \
+             SELECT parents.parent_hash, destination.depth + 1 \
+             FROM destination \
+             JOIN dolt_commit_ancestors AS parents ON parents.commit_hash = destination.commit_hash \
+             WHERE parents.parent_index = 0 AND parents.parent_hash IS NOT NULL \
+         ) \
+         SELECT destination.commit_hash FROM destination \
+         JOIN published USING (commit_hash) ORDER BY destination.depth LIMIT 1",
+        [checkpoint, destination],
+        |row| row.get(0),
+    )
+    .optional()
 }
 
 pub fn merge_base(
@@ -1126,10 +1201,11 @@ mod tests {
     use super::{
         DoltHistoryStore, active_branch, add_remote, branch_exists, branch_hash, branch_rows,
         branches_exist, checkout, commit_all, commit_exists, commit_parents, commit_staged_all,
-        conflict_rows, connect_branch, create_branch, delete_branch_force, diff_row_count, hash_of,
-        is_ancestor, is_current_branch_dirty, log_entries, log_entries_for_hashes,
-        log_entries_for_revision, merge, merge_base, remote_rows, remove_remote, reset_hard,
-        search_branch_names, set_commit_author_email, set_commit_author_name, status_rows,
+        conflict_rows, connect_branch, create_branch, delete_branch_force, diff_row_count,
+        get_branch, hash_of, is_ancestor, is_current_branch_dirty, log_entries,
+        log_entries_for_hashes, log_entries_for_revision, merge, merge_base, remote_rows,
+        remove_remote, reset_hard, search_branch_names, set_commit_author_email,
+        set_commit_author_name, shared_asset_checkpoint, status_rows,
     };
     use crate::{
         annotations::{AnnotationFileChecksumOverrides, add_annotation_file},
@@ -1211,6 +1287,37 @@ mod tests {
         assert_eq!(
             branch_hash(&conn, "missing").expect("missing branch should be optional"),
             None
+        );
+    }
+
+    #[test]
+    fn test_get_branch_looks_up_exact_name_and_preserves_metadata() {
+        let conn = get_connection(None).expect("should create graph database");
+        let quoted_branch_name = "feature'quote";
+        create_branch(&conn, "feature").expect("should create feature branch");
+        create_branch(&conn, quoted_branch_name).expect("should create quoted branch");
+        let branches = branch_rows(&conn).expect("should list branches");
+
+        for name in ["feature", quoted_branch_name] {
+            let found = get_branch(&conn, name)
+                .expect("should query named branch")
+                .expect("should find the branch");
+            assert_eq!(found.name, name);
+            assert_eq!(
+                Some(found),
+                branches.iter().find(|branch| branch.name == name).cloned(),
+                "named lookup should preserve the full branch metadata row"
+            );
+        }
+        assert_eq!(
+            get_branch(&conn, "Feature").expect("should query exact branch name"),
+            None,
+            "branch lookup should not match a different case"
+        );
+        assert_eq!(
+            get_branch(&conn, "missing").expect("should query missing branch"),
+            None,
+            "missing branch should be optional"
         );
     }
 
@@ -1389,6 +1496,19 @@ mod tests {
             .current_head()
             .expect("should query merged head")
             .expect("should create a merge commit");
+        for (checkpoint, destination, expected) in [
+            (merge_commit, merge_commit, Some(merge_commit)),
+            (main_commit, merge_commit, Some(main_commit)),
+            (feature_commit, merge_commit, Some(base_commit)),
+            (merge_commit, feature_commit, Some(feature_commit)),
+            (DoltHashId::default(), merge_commit, None),
+        ] {
+            assert_eq!(
+                shared_asset_checkpoint(&conn, &checkpoint, &destination)
+                    .expect("should resolve the shared asset checkpoint"),
+                expected
+            );
+        }
         let entries = history_store.log(None).expect("should load merged history");
         let parent_for = |commit_hash| {
             entries
@@ -2536,7 +2656,7 @@ mod tests {
         let conn = context.graph().conn();
         let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures/simple.gff");
 
-        add_annotation_file(
+        let operation_summary = add_annotation_file(
             &context,
             fixture_path.to_str().expect("should encode fixture path"),
             None,
@@ -2545,7 +2665,14 @@ mod tests {
             Some("annotation diff contract"),
             AnnotationFileChecksumOverrides::default(),
         )
-        .expect("should commit annotation-file asset refs");
+        .expect("should record annotation-file asset refs");
+        let annotation_commit = commit_all(conn, &operation_summary.summary)
+            .expect("should commit annotation-file asset refs");
+        assert_eq!(
+            DoltHistoryStore::new(conn).current_head().unwrap(),
+            Some(annotation_commit),
+            "the caller should advance history for the recorded annotation metadata"
+        );
 
         let mut log_statement = conn
             .prepare(

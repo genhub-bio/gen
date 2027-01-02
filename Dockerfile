@@ -15,13 +15,14 @@ WORKDIR /gen
 COPY Cargo.lock Cargo.toml LICENSE ./
 COPY .cargo .cargo
 COPY theme ./theme
+COPY .agents/skills/gen-sequences ./.agents/skills/gen-sequences
+COPY build.rs ./
 COPY src ./src
 COPY gen-core ./gen-core
 COPY gen-diff ./gen-diff
 COPY gen-graph ./gen-graph
 COPY gen-models ./gen-models
 COPY gen-tui ./gen-tui
-COPY gen-sugiyama ./gen-sugiyama
 COPY gen-annotations ./gen-annotations
 COPY gen-capnp-schemas ./gen-capnp-schemas
 

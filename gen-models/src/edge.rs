@@ -5,14 +5,15 @@ use std::{
 };
 
 use gen_core::{
-    HashId, PATH_END_NODE_ID, PATH_START_NODE_ID, Strand, Workspace, calculate_hash, is_terminal,
+    HashId, PATH_END_NODE_ID, PATH_START_NODE_ID, PRESERVE_EDIT_SITE_CHROMOSOME_INDEX,
+    RESOLVED_JUNCTION_CHROMOSOME_INDEX, Strand, Workspace, calculate_hash, is_terminal,
     traits::Capnp,
 };
 use gen_graph::{GenGraph, GraphEdge, GraphNode};
 use indexmap::IndexSet;
 use itertools::Itertools;
-use petgraph::algo::kosaraju_scc;
-use rusqlite::{ToSql, params, types::Value};
+use petgraph::{Direction, algo::kosaraju_scc};
+use rusqlite::{ToSql, named_params, params, types::Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -117,6 +118,20 @@ impl EdgeData {
     }
 }
 
+impl From<EdgeData> for Edge {
+    fn from(data: EdgeData) -> Self {
+        Self {
+            id: data.id_hash(),
+            source_node_id: data.source_node_id,
+            source_coordinate: data.source_coordinate,
+            source_strand: data.source_strand,
+            target_node_id: data.target_node_id,
+            target_coordinate: data.target_coordinate,
+            target_strand: data.target_strand,
+        }
+    }
+}
+
 impl From<&Edge> for EdgeData {
     fn from(item: &Edge) -> Self {
         EdgeData {
@@ -166,6 +181,20 @@ impl GroupBlock {
                 start,
                 end,
             }
+        }
+    }
+
+    /// A block that carries only its coordinates. `build_graph` reads nothing else, so a lazy
+    /// crawl that carves a handful of slices around one port can build their topology without
+    /// loading the backing node's sequence. Calling [`Self::sequence`] on it panics.
+    pub(crate) fn without_sequence(id: i64, node_id: HashId, start: i64, end: i64) -> Self {
+        GroupBlock {
+            id,
+            node_id,
+            sequence: None,
+            external_sequence: None,
+            start,
+            end,
         }
     }
 
@@ -395,6 +424,180 @@ impl Edge {
         Ok(edges)
     }
 
+    /// The edges in `block_group_id` that leave (`Direction::Outgoing`) or arrive at
+    /// (`Direction::Incoming`) the port at `coordinate` on `node_id`.
+    ///
+    /// A lazily crawled viewer uses this to learn one port at a time instead of every edge that
+    /// touches a node, which for a chromosome-length node carrying a VCF can be hundreds of
+    /// thousands. The lookup is served by the `(node_id, coordinate)` edge indexes; the
+    /// `CROSS JOIN` keeps SQLite from starting at `block_group_edges`, which would scan the
+    /// whole block group.
+    pub fn edges_at_port_direction(
+        conn: &GraphConnection,
+        block_group_id: &HashId,
+        node_id: HashId,
+        coordinate: i64,
+        direction: Direction,
+    ) -> Result<Vec<AugmentedEdge>, EdgeError> {
+        let side = match direction {
+            Direction::Outgoing => "source",
+            Direction::Incoming => "target",
+        };
+        let query = format!(
+            "\
+            SELECT
+                e.id,
+                e.source_node_id,
+                e.source_coordinate,
+                e.source_strand,
+                e.target_node_id,
+                e.target_coordinate,
+                e.target_strand,
+                bge.chromosome_index,
+                bge.phased,
+                bge.created_on
+            FROM {edges} e
+            CROSS JOIN {block_group_edges} bge
+            WHERE e.{side}_node_id = :node_id
+              AND e.{side}_coordinate = :coordinate
+              AND bge.block_group_id = :block_group_id
+              AND bge.edge_id = e.id;",
+            edges = Self::table_name_with_history_ref(None),
+            block_group_edges = BlockGroupEdge::table_name_with_history_ref(None),
+        );
+        let mut statement = conn.prepare_cached(&query)?;
+        let rows = statement.query_map(
+            named_params! {
+                ":node_id": node_id,
+                ":coordinate": coordinate,
+                ":block_group_id": block_group_id,
+            },
+            |row| {
+                Ok(AugmentedEdge {
+                    edge: Edge {
+                        id: row.get(0)?,
+                        source_node_id: row.get(1)?,
+                        source_coordinate: row.get(2)?,
+                        source_strand: row.get(3)?,
+                        target_node_id: row.get(4)?,
+                        target_coordinate: row.get(5)?,
+                        target_strand: row.get(6)?,
+                    },
+                    chromosome_index: row.get(7)?,
+                    phased: row.get(8)?,
+                    created_on: row.get(9)?,
+                })
+            },
+        )?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(EdgeError::from)
+    }
+
+    /// A scalar subquery for the closest edge endpoint coordinate on `:node_id` in one
+    /// direction. Source and target endpoints are seeked through their own indexes and merged,
+    /// so a port lookup stays bounded even on chromosome-length nodes.
+    fn nearest_port_subquery(
+        comparison: &str,
+        order: &str,
+        aggregate: &str,
+        active_only: bool,
+    ) -> String {
+        let filter = if active_only {
+            format!("AND bge.chromosome_index != {PRESERVE_EDIT_SITE_CHROMOSOME_INDEX}")
+        } else {
+            String::new()
+        };
+        format!(
+            "(
+            SELECT {aggregate}(coordinate) FROM (
+                SELECT * FROM (
+                    SELECT e.source_coordinate AS coordinate
+                    FROM {edges} e
+                    CROSS JOIN {block_group_edges} bge
+                    WHERE e.source_node_id = :node_id
+                      AND e.source_coordinate {comparison} :coordinate
+                      AND bge.block_group_id = :block_group_id
+                      AND bge.edge_id = e.id
+                    {filter}
+                    ORDER BY e.source_coordinate {order}
+                    LIMIT 1
+                )
+                UNION ALL
+                SELECT * FROM (
+                    SELECT e.target_coordinate AS coordinate
+                    FROM {edges} e
+                    CROSS JOIN {block_group_edges} bge
+                    WHERE e.target_node_id = :node_id
+                      AND e.target_coordinate {comparison} :coordinate
+                      AND bge.block_group_id = :block_group_id
+                      AND bge.edge_id = e.id
+                    {filter}
+                    ORDER BY e.target_coordinate {order}
+                    LIMIT 1
+                )
+            )
+        )",
+            edges = Self::table_name_with_history_ref(None),
+            block_group_edges = BlockGroupEdge::table_name_with_history_ref(None),
+        )
+    }
+
+    /// The closest coordinate with any edge endpoint on this node.
+    pub(crate) fn nearest_port_coordinate(
+        conn: &GraphConnection,
+        block_group_id: &HashId,
+        node_id: HashId,
+        coordinate: i64,
+        direction: Direction,
+        include_current: bool,
+        active_only: bool,
+    ) -> Result<Option<i64>, EdgeError> {
+        let (comparison, order, aggregate) = match (direction, include_current) {
+            (Direction::Outgoing, false) => (">", "ASC", "MIN"),
+            (Direction::Outgoing, true) => (">=", "ASC", "MIN"),
+            (Direction::Incoming, false) => ("<", "DESC", "MAX"),
+            (Direction::Incoming, true) => ("<=", "DESC", "MAX"),
+        };
+        let query = format!(
+            "SELECT {}",
+            Self::nearest_port_subquery(comparison, order, aggregate, active_only)
+        );
+        let mut statement = conn.prepare_cached(&query)?;
+        Ok(statement.query_row(
+            named_params! {
+                ":node_id": node_id,
+                ":coordinate": coordinate,
+                ":block_group_id": block_group_id,
+            },
+            |row| row.get::<_, Option<i64>>(0),
+        )?)
+    }
+
+    /// The ports directly before and after a coordinate on this node, in one statement. A
+    /// crawl needs both to bound the slices next to a port and to know whether the port is the
+    /// first or last on its node.
+    pub(crate) fn neighboring_port_coordinates(
+        conn: &GraphConnection,
+        block_group_id: &HashId,
+        node_id: HashId,
+        coordinate: i64,
+        active_only: bool,
+    ) -> Result<(Option<i64>, Option<i64>), EdgeError> {
+        let query = format!(
+            "SELECT {}, {}",
+            Self::nearest_port_subquery("<", "DESC", "MAX", active_only),
+            Self::nearest_port_subquery(">", "ASC", "MIN", active_only),
+        );
+        let mut statement = conn.prepare_cached(&query)?;
+        Ok(statement.query_row(
+            named_params! {
+                ":node_id": node_id,
+                ":coordinate": coordinate,
+                ":block_group_id": block_group_id,
+            },
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
     /// Converts input edge coordinates for one backing node into the sequence slices represented
     /// by `GroupBlock`s.
     ///
@@ -510,6 +713,14 @@ impl Edge {
             }
         }
 
+        for row in edges {
+            if row.chromosome_index == RESOLVED_JUNCTION_CHROMOSOME_INDEX {
+                incoming_coordinates.remove(&BlockKey {
+                    node_id: row.edge.source_node_id,
+                    coordinate: row.edge.source_coordinate,
+                });
+            }
+        }
         incoming_coordinates
     }
 
@@ -677,6 +888,13 @@ impl Edge {
         let sequences_by_node_id =
             Node::get_sequences_by_node_ids(conn, workspace, &node_ids, history_ref);
 
+        // A projected edge may still end at the original port. Keep the sequence
+        // cut there, but suppress even outer and same-node jump junctions.
+        let resolved = routing_edges
+            .iter()
+            .filter(|row| row.chromosome_index == RESOLVED_JUNCTION_CHROMOSOME_INDEX)
+            .map(|row| (row.edge.source_node_id, row.edge.source_coordinate))
+            .collect::<HashSet<_>>();
         let mut blocks = vec![];
         let mut block_index = 0;
         // we sort by keys to exploit the external sequence cache which keeps the most recently used
@@ -723,6 +941,9 @@ impl Edge {
             let block_intervals = Edge::get_block_intervals(starts, ends, &junction_coordinates)?;
 
             for (start, end) in block_intervals {
+                if start == end && resolved.contains(&(*node_id, start)) {
+                    continue;
+                }
                 blocks.push(GroupBlock::new(block_index, *node_id, sequence, start, end));
                 block_index += 1;
             }
@@ -756,7 +977,7 @@ impl Edge {
     /// `block_connections` uses this structural property when connecting blocks around a junction.
     /// Whether the edge is a real path choice or a reference-healing edit-site marker remains
     /// separate chromosome-index metadata on `AugmentedEdge`.
-    fn is_same_coordinate_edge(&self) -> bool {
+    pub(crate) fn is_same_coordinate_edge(&self) -> bool {
         self.source_node_id == self.target_node_id
             && self.source_coordinate == self.target_coordinate
     }
@@ -873,7 +1094,7 @@ impl Edge {
     ///       |                                         |
     ///       +-- reference --> (2,2) -- delete C ------+--> [G]
     /// ```
-    fn block_connections<'a>(
+    pub(crate) fn block_connections<'a>(
         &self,
         source_blocks: &[&'a GroupBlock],
         target_blocks: &[&'a GroupBlock],
@@ -988,6 +1209,9 @@ impl Edge {
             graph.add_node(graph_node_for_block(block));
         }
         for (edge_index, augmented_edge) in edges.iter().enumerate() {
+            if augmented_edge.chromosome_index == RESOLVED_JUNCTION_CHROMOSOME_INDEX {
+                continue;
+            }
             let edge = &augmented_edge.edge;
             let source_key = BlockKey {
                 node_id: edge.source_node_id,
@@ -2364,7 +2588,7 @@ mod tests {
             path_end: 15,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 7, 15).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 7, 15).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,

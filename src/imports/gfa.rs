@@ -458,7 +458,7 @@ fn edge_data_from_fields(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, path::PathBuf};
+    use std::{collections::HashSet, fs, path::PathBuf};
 
     use gen_models::{
         assets::{OperationKind, OperationLog},
@@ -466,6 +466,7 @@ mod tests {
         history::{HistoryStore, dolt::DoltHistoryStore},
         operations::commit_operation_summary,
     };
+    use tempfile::tempdir;
 
     use super::*;
     use crate::test_helpers::setup_gen;
@@ -477,6 +478,28 @@ mod tests {
             .get()
             .expect("should query the imported path")
             .expect("should find the imported path")
+    }
+
+    #[test]
+    fn test_import_skips_blank_lines() {
+        let directory = tempdir().expect("should create a temporary directory");
+        let gfa_path = directory.path().join("blank-lines.gfa");
+        fs::write(
+            &gfa_path,
+            "\nS\ta\tACGT\n \t\nS\tb\tGGTT\nL\ta\t+\tb\t+\t0M\n\n",
+        )
+        .expect("should write the GFA fixture");
+        let context = setup_gen();
+        let conn = context.graph().conn();
+
+        import_gfa(&context, &gfa_path, "test", Sample::DEFAULT_NAME)
+            .expect("should import a GFA with blank lines");
+
+        let block_groups = Sample::get_block_groups(conn, "test", Sample::DEFAULT_NAME, None);
+        let sequences =
+            BlockGroup::get_all_sequences(conn, context.workspace(), &block_groups[0].id, false)
+                .expect("should read the imported sequences");
+        assert_eq!(sequences, HashSet::from(["ACGTGGTT".to_string()]));
     }
 
     #[test]

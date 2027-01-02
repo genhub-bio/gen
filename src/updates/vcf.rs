@@ -6,12 +6,13 @@ use std::{
 
 use gen_core::{HashId, PathBlock, Strand, is_terminal};
 use gen_models::{
-    block_group::{BlockGroup, BlockGroupChange, BlockGroupData, IntervalTreeCache, PathCache},
+    block_group::{BlockGroup, BlockGroupChange, BlockGroupData, IntervalTreeCache},
     block_group_edge::BlockGroupEdge,
     db::{DbContext, GraphConnection},
     edge::EdgeData,
     errors::{BlockGroupError, NodeError, OperationError, PathError, SampleError, SequenceError},
     file_types::FileTypes,
+    interval_tree::IntervalTreeSource as _,
     node::Node,
     operations::{OperationFile, OperationInfo, OperationSummary},
     path::Path,
@@ -24,12 +25,12 @@ use gen_models::{
 use noodles::{
     vcf,
     vcf::{
-        header::record::value::Collection as HeaderCollection,
+        header::{FileFormat, record::value::Collection as HeaderCollection},
         variant::{
             Record,
             record::{
                 AlternateBases,
-                info::field::Value as InfoValue,
+                info::field::{Value as InfoValue, value::Array as InfoArray},
                 samples::{
                     Sample as NoodlesSample,
                     series::{Value, value::genotype::Phasing},
@@ -98,8 +99,81 @@ impl<'a> BlockGroupCache<'_> {
     }
 }
 
+fn path_for_update(
+    paths: &mut HashMap<(HashId, String), Path>,
+    conn: &GraphConnection,
+    block_group_id: &HashId,
+    name: &str,
+) -> Result<Path, PathError> {
+    let key = (*block_group_id, name.to_string());
+    if let Some(path) = paths.get(&key) {
+        return Ok(path.clone());
+    }
+
+    let mut path = Path::select(conn)
+        .block_group_id(*block_group_id)
+        .name(name)
+        .load()
+        .expect("should load path for VCF update cache")[0]
+        .clone();
+    // Keep the pre-edit coordinates for accessions created after this VCF update changes the graph.
+    let interval_tree = path.intervaltree(conn)?;
+    path.set_cached_interval_tree(Some(interval_tree));
+    paths.insert(key, path.clone());
+    Ok(path)
+}
+
+/// Whether ALT repeats the first base of REF, the padding base VCF puts in front of insertions and
+/// deletions. A complex substitution such as `C` to `GA` has no such base, so all of it applies.
+fn shares_first_base(reference: &str, alternate: &str) -> bool {
+    reference
+        .bytes()
+        .zip(alternate.bytes())
+        .next()
+        .is_some_and(|(reference, alternate)| reference.eq_ignore_ascii_case(&alternate))
+}
+
+/// Whether an ALT allele is `<DUP:TANDEM>`. VCF 4.1 through 4.5 reserve this ID for a duplication
+/// whose extra copy sits next to the original, which a bare copy number never says.
+fn is_tandem_duplication(alt: &str) -> bool {
+    alt.strip_prefix('<')
+        .and_then(|id| id.strip_suffix('>'))
+        .is_some_and(|id| id == "DUP:TANDEM" || id.starts_with("DUP:TANDEM:"))
+}
+
+/// The zero-based, end-exclusive interval a symbolic SV record covers. It starts after the padding
+/// base at POS and runs to `END` before VCF 4.5 or for `SVLEN` bases from VCF 4.5. noodles'
+/// `variant_end` is not used because it ignores `END` from 4.5 on and counts the padding base.
+fn symbolic_span(record: &vcf::Record, header: &vcf::Header) -> Option<(i64, i64)> {
+    let start = i64::try_from(record.variant_start()?.ok()?.get()).ok()?;
+    let end = if header.file_format() < FileFormat::new(4, 5) {
+        match record.info().get(header, "END")?.ok()?? {
+            InfoValue::Integer(end) => i64::from(end),
+            _ => return None,
+        }
+    } else {
+        match record.info().get(header, "SVLEN")?.ok()?? {
+            InfoValue::Array(InfoArray::Integer(lengths)) => {
+                start
+                    + lengths
+                        .iter()
+                        .filter_map(|length| length.ok()?)
+                        .max()
+                        .map(i64::from)?
+            }
+            _ => return None,
+        }
+    };
+    (end > start).then_some((start, end))
+}
+
 /// Identify incomplete, conflicting, or unsupported calls that prevent path inference.
-fn ambiguous_call(alleles: &[Option<usize>], alternates: &[&str], cnv: &Regex) -> bool {
+fn ambiguous_call(
+    alleles: &[Option<usize>],
+    alternates: &[&str],
+    cnv: &Regex,
+    has_tandem_span: bool,
+) -> bool {
     let Some(Some(allele)) = alleles.first() else {
         return true;
     };
@@ -108,7 +182,9 @@ fn ambiguous_call(alleles: &[Option<usize>], alternates: &[&str], cnv: &Regex) -
             && alternates.get(*allele - 1).is_none_or(|sequence| {
                 *sequence == "*"
                     || sequence.contains(['[', ']'])
-                    || (sequence.starts_with('<') && !cnv.is_match(sequence))
+                    || (sequence.starts_with('<')
+                        && !cnv.is_match(sequence)
+                        && !(has_tandem_span && is_tandem_duplication(sequence)))
             }))
 }
 
@@ -451,6 +527,61 @@ fn prepare_vcf_entry(
     })
 }
 
+/// Where a tandem duplication's copied bases live: the sample's path and the span on it.
+struct ReferenceSpan<'a> {
+    collection_name: &'a str,
+    sample_name: &'a str,
+    sample_bg_id: &'a HashId,
+    seq_name: &'a str,
+    span: (i64, i64),
+}
+
+/// The reference bases a tandem duplication copies. `<DUP:TANDEM>` carries no sequence, so it is
+/// read from the path the coordinates refer to, which is the parent's path for a child sample.
+fn reference_span_sequence(
+    path_region_cache: &mut HashMap<(HashId, String), ResolvedGenRegion>,
+    parent_bg_cache: &mut HashMap<HashId, Option<HashId>>,
+    path_sequences: &mut HashMap<HashId, String>,
+    context: &DbContext,
+    reference_span: &ReferenceSpan<'_>,
+) -> Result<String, VcfError> {
+    let ReferenceSpan {
+        collection_name,
+        sample_name,
+        sample_bg_id,
+        seq_name,
+        span,
+    } = *reference_span;
+    let conn = context.graph().conn();
+    let source_bg_id = lookup_parent_bg_id(parent_bg_cache, conn, sample_bg_id)?;
+    let source_region = lookup_path_region(
+        path_region_cache,
+        conn,
+        collection_name,
+        sample_name,
+        source_bg_id.as_ref().unwrap_or(sample_bg_id),
+        seq_name,
+    )?;
+    let source_path = source_region.path.as_ref().unwrap();
+    let path_sequence = match path_sequences.entry(source_path.id) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            entry.insert(source_path.sequence(conn, context.workspace(), None)?)
+        }
+    };
+    usize::try_from(span.0)
+        .ok()
+        .zip(usize::try_from(span.1).ok())
+        .and_then(|(start, end)| path_sequence.get(start..end))
+        .map(str::to_string)
+        .ok_or_else(|| {
+            VcfError::InvalidRecord(format!(
+                "tandem duplication {}:{}-{} lies outside the reference path",
+                seq_name, span.0, span.1
+            ))
+        })
+}
+
 fn lookup_parent_bg_id(
     parent_bg_cache: &mut HashMap<HashId, Option<HashId>>,
     conn: &GraphConnection,
@@ -643,7 +774,10 @@ pub fn update_with_vcf_options(
     let fixed_sample = fixed_sample.as_deref();
     let conn = context.graph().conn();
     let progress_bar = get_handler();
-    let cnv_re = Regex::new(r"(?x)<CN(?P<count>\d+)>").unwrap();
+    // Copy-number gains only say how many copies a haplotype carries, not where the extra copies
+    // sit, so only `<CN0>` (the span is gone) is applied; other `<CN>` alleles are skipped like any
+    // other unsupported symbolic allele. Tandem duplications are read from `<DUP:TANDEM>` instead.
+    let cnv_re = Regex::new(r"(?x)<CN(?P<count>0)>").unwrap();
 
     let mut reader = vcf::io::reader::Builder::default()
         .build_from_path(vcf_path)
@@ -664,11 +798,16 @@ pub fn update_with_vcf_options(
 
     // Cache a bunch of data ahead of making changes
     let mut block_group_cache = BlockGroupCache::new(conn);
-    let mut path_cache = PathCache::new(conn);
+    let mut paths_by_block_group_and_name = HashMap::<(HashId, String), Path>::new();
     let mut sequence_cache = SequenceCache::new(conn);
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "Path equality and hashing ignore runtime-only caches"
+    )]
     let mut accession_cache = HashMap::new();
     let mut path_region_cache: HashMap<(HashId, String), ResolvedGenRegion> = HashMap::new();
     let mut parent_bg_cache: HashMap<HashId, Option<HashId>> = HashMap::new();
+    let mut path_sequences: HashMap<HashId, String> = HashMap::new();
 
     let existing_block_groups = BlockGroup::select(conn)
         .collection_name(collection_name)
@@ -680,6 +819,10 @@ pub fn update_with_vcf_options(
     let mut ambiguous_samples = HashSet::<(String, String)>::new();
     let mut called_regions = HashMap::<(String, String), Vec<(i64, i64, String)>>::new();
     let mut paths_to_record = Vec::new();
+    #[expect(
+        clippy::mutable_key_type,
+        reason = "Path equality and hashing ignore runtime-only caches"
+    )]
     let mut changes: HashMap<(Path, String), Vec<BlockGroupChange>> = HashMap::new();
 
     let mut resolved_parent_samples: HashMap<String, Vec<String>> = HashMap::new();
@@ -710,6 +853,11 @@ pub fn update_with_vcf_options(
         let ref_end = record.variant_end(&header).unwrap().get() as i64;
         let alt_bases = record.alternate_bases();
         let alt_alleles: Vec<_> = alt_bases.iter().collect::<io::Result<_>>().unwrap();
+        let tandem_span = alt_alleles
+            .iter()
+            .any(|alt| is_tandem_duplication(alt))
+            .then(|| symbolic_span(&record, &header))
+            .flatten();
         let mut vcf_entries = vec![];
         let accession_name: Option<String> = match record.info().get(&header, "GAN") {
             Some(v) => match v.unwrap().unwrap() {
@@ -758,7 +906,7 @@ pub fn update_with_vcf_options(
                             .and_then(|call| usize::try_from(call.allele).ok())
                     })
                     .collect::<Vec<_>>();
-                if ambiguous_call(&alleles, &alt_alleles, &cnv_re) {
+                if ambiguous_call(&alleles, &alt_alleles, &cnv_re, tandem_span.is_some()) {
                     ambiguous_samples.insert((fixed_sample.to_string(), seq_name.clone()));
                 } else {
                     let allele = alleles[0].expect("should have a called allele");
@@ -767,14 +915,17 @@ pub fn update_with_vcf_options(
                     } else {
                         alt_alleles[allele - 1]
                     };
+                    // A tandem duplication only touches its copied span, not the padding base.
+                    let (region_start, region_end) = tandem_span
+                        .filter(|_| is_tandem_duplication(sequence))
+                        .unwrap_or((
+                            (record.variant_start().unwrap().unwrap().get() - 1) as i64,
+                            ref_end,
+                        ));
                     called_regions
                         .entry((fixed_sample.to_string(), seq_name.clone()))
                         .or_default()
-                        .push((
-                            (record.variant_start().unwrap().unwrap().get() - 1) as i64,
-                            ref_end,
-                            sequence.to_string(),
-                        ));
+                        .push((region_start, region_end, sequence.to_string()));
                 }
             }
             let has_ref = genotype.iter().any(|gt| {
@@ -795,19 +946,29 @@ pub fn update_with_vcf_options(
                             .expect("alternate genotype allele should be positive");
                         let mut alt_seq = alt_alleles[allele_index].to_string();
                         let mut is_cnv = false;
+                        let mut tandem_span = None;
                         if alt_seq.starts_with("<") {
                             if let Some(cap) = cnv_re.captures(&alt_seq) {
                                 let count: usize =
                                     cap["count"].parse().expect("Invalid CN specification");
                                 alt_seq = ref_seq.to_string().repeat(count);
                                 is_cnv = true;
+                            } else if is_tandem_duplication(&alt_seq) {
+                                tandem_span = symbolic_span(&record, &header);
+                                if tandem_span.is_none() {
+                                    continue;
+                                }
                             } else {
                                 continue;
                             };
                         }
                         // If the alt sequence is a deletion or insertion, we want to remove the base in common in the VCF spec.
                         // So if VCF says ATC -> A or A -> ATTC, we don't want to include the `A` in the alt_seq.
-                        if !alt_seq.is_empty() && alt_seq != "*" && alt_seq.len() != ref_seq.len() {
+                        if tandem_span.is_none()
+                            && alt_seq != "*"
+                            && alt_seq.len() != ref_seq.len()
+                            && shares_first_base(ref_seq, &alt_seq)
+                        {
                             if is_cnv {
                                 // move past the common regions
                                 // ref_start += ref_seq.len() as i64;
@@ -825,6 +986,27 @@ pub fn update_with_vcf_options(
                             continue;
                         }
                         for sample_bg_id in &sample_bg_ids {
+                            let (entry_start, entry_end, entry_seq) = match tandem_span {
+                                Some(span) => (
+                                    span.0,
+                                    span.1,
+                                    reference_span_sequence(
+                                        &mut path_region_cache,
+                                        &mut parent_bg_cache,
+                                        &mut path_sequences,
+                                        context,
+                                        &ReferenceSpan {
+                                            collection_name,
+                                            sample_name: fixed_sample,
+                                            sample_bg_id,
+                                            seq_name: &seq_name,
+                                            span,
+                                        },
+                                    )?
+                                    .repeat(2),
+                                ),
+                                None => (ref_start, ref_end, alt_seq.clone()),
+                            };
                             let entry = prepare_vcf_entry(
                                 &mut path_region_cache,
                                 &mut parent_bg_cache,
@@ -835,19 +1017,23 @@ pub fn update_with_vcf_options(
                                 sample_bg_id,
                                 &seq_name,
                                 allele_accession.clone(),
-                                ref_start,
-                                ref_end,
+                                entry_start,
+                                entry_end,
                                 chromosome_index as i64,
                                 phased,
-                                alt_seq.clone(),
+                                entry_seq,
                                 has_ref,
                             )?;
                             vcf_entries.push(entry);
                         }
                     } else if let Some(ref_accession) = allele_accession {
                         for sample_bg_id in &sample_bg_ids {
-                            let sample_path =
-                                PathCache::lookup(&mut path_cache, sample_bg_id, seq_name.clone())?;
+                            let sample_path = path_for_update(
+                                &mut paths_by_block_group_and_name,
+                                conn,
+                                sample_bg_id,
+                                &seq_name,
+                            )?;
 
                             let key = (sample_path, ref_accession.clone());
 
@@ -893,7 +1079,7 @@ pub fn update_with_vcf_options(
                             .collect::<Vec<_>>(),
                         _ => Vec::new(),
                     };
-                    if ambiguous_call(&alleles, &alt_alleles, &cnv_re) {
+                    if ambiguous_call(&alleles, &alt_alleles, &cnv_re, tandem_span.is_some()) {
                         ambiguous_samples.insert((sample_name.to_string(), seq_name.clone()));
                     } else {
                         let allele = alleles[0].expect("should have a called allele");
@@ -902,14 +1088,17 @@ pub fn update_with_vcf_options(
                         } else {
                             alt_alleles[allele - 1]
                         };
+                        // A tandem duplication only touches its copied span, not the padding base.
+                        let (region_start, region_end) = tandem_span
+                            .filter(|_| is_tandem_duplication(sequence))
+                            .unwrap_or((
+                                (record.variant_start().unwrap().unwrap().get() - 1) as i64,
+                                ref_end,
+                            ));
                         called_regions
                             .entry((sample_name.to_string(), seq_name.clone()))
                             .or_default()
-                            .push((
-                                (record.variant_start().unwrap().unwrap().get() - 1) as i64,
-                                ref_end,
-                                sequence.to_string(),
-                            ));
+                            .push((region_start, region_end, sequence.to_string()));
                     }
                 }
                 if let Some(Ok(Some(Value::Genotype(genotypes)))) = genotype {
@@ -932,6 +1121,7 @@ pub fn update_with_vcf_options(
                                 if allele != 0 {
                                     let mut alt_seq = alt_alleles[allele - 1].to_string();
                                     let mut is_cnv = false;
+                                    let mut tandem_span = None;
                                     if alt_seq.starts_with("<") {
                                         if let Some(cap) = cnv_re.captures(&alt_seq) {
                                             let count: usize = cap["count"]
@@ -942,13 +1132,19 @@ pub fn update_with_vcf_options(
                                             // sequence will be (ATC)*count. The position provided will be
                                             // the left most base, so the A here.
                                             alt_seq = ref_seq.to_string().repeat(count);
+                                        } else if is_tandem_duplication(&alt_seq) {
+                                            tandem_span = symbolic_span(&record, &header);
+                                            if tandem_span.is_none() {
+                                                continue;
+                                            }
                                         } else {
                                             continue;
                                         }
                                     }
-                                    if !alt_seq.is_empty()
+                                    if tandem_span.is_none()
                                         && alt_seq != "*"
                                         && alt_seq.len() != ref_seq.len()
+                                        && shares_first_base(ref_seq, &alt_seq)
                                     {
                                         if is_cnv {
                                             // ref_start += ref_seq.len() as i64;
@@ -962,6 +1158,28 @@ pub fn update_with_vcf_options(
                                         continue;
                                     }
                                     for sample_bg_id in &sample_bg_ids {
+                                        let (entry_start, entry_end, entry_seq) = match tandem_span
+                                        {
+                                            Some(span) => (
+                                                span.0,
+                                                span.1,
+                                                reference_span_sequence(
+                                                    &mut path_region_cache,
+                                                    &mut parent_bg_cache,
+                                                    &mut path_sequences,
+                                                    context,
+                                                    &ReferenceSpan {
+                                                        collection_name,
+                                                        sample_name,
+                                                        sample_bg_id,
+                                                        seq_name: &seq_name,
+                                                        span,
+                                                    },
+                                                )?
+                                                .repeat(2),
+                                            ),
+                                            None => (ref_start, ref_end, alt_seq.clone()),
+                                        };
                                         let entry = prepare_vcf_entry(
                                             &mut path_region_cache,
                                             &mut parent_bg_cache,
@@ -972,21 +1190,22 @@ pub fn update_with_vcf_options(
                                             sample_bg_id,
                                             &seq_name,
                                             allele_accession.clone(),
-                                            ref_start,
-                                            ref_end,
+                                            entry_start,
+                                            entry_end,
                                             chromosome_index as i64,
                                             phased,
-                                            alt_seq.clone(),
+                                            entry_seq,
                                             has_ref,
                                         )?;
                                         vcf_entries.push(entry);
                                     }
                                 } else if let Some(ref_accession) = allele_accession {
                                     for sample_bg_id in &sample_bg_ids {
-                                        let sample_path = PathCache::lookup(
-                                            &mut path_cache,
+                                        let sample_path = path_for_update(
+                                            &mut paths_by_block_group_and_name,
+                                            conn,
                                             sample_bg_id,
-                                            seq_name.clone(),
+                                            &seq_name,
                                         )?;
 
                                         let key = (sample_path, ref_accession.clone());
@@ -1061,10 +1280,11 @@ pub fn update_with_vcf_options(
                     "parent block group must have exactly one path".to_string(),
                 ));
             }
-            let path = PathCache::lookup(
-                &mut path_cache,
+            let path = path_for_update(
+                &mut paths_by_block_group_and_name,
+                conn,
                 &block_group_ids[0],
-                block_group.name.clone(),
+                &block_group.name,
             )?;
             changes
                 .entry((path, block_group.sample_name.to_string()))
@@ -1122,14 +1342,7 @@ pub fn update_with_vcf_options(
     }
     bar.finish();
     for ((path, accession_name), (acc_start, acc_end)) in accession_cache.iter() {
-        BlockGroup::add_accession(
-            conn,
-            path,
-            accession_name,
-            *acc_start,
-            *acc_end,
-            &mut path_cache,
-        )?;
+        BlockGroup::add_accession(conn, path, accession_name, *acc_start, *acc_end)?;
     }
     // Save metadata once per updated sample, including samples with reference-only genotypes.
     // A fixed sample receives only metadata whose header ID matches its name.
@@ -1176,6 +1389,7 @@ mod tests {
         accession::Accession,
         edge::Edge,
         node::Node,
+        port_crawl::PortCrawler,
         sample::Sample,
         sample_lineage::SampleLineage,
         sample_metadata::{MetadataValue, SampleMetadata},
@@ -1364,7 +1578,7 @@ mod tests {
         )
         .unwrap();
         let change = BlockGroupChange {
-            region: ResolvedGenRegion::from_path(conn, path.block_group_id, &path, 1, 2).unwrap(),
+            region: ResolvedGenRegion::from_path(conn, &path, 1, 2).unwrap(),
             path_accession: None,
             block: PathBlock {
                 node_id,
@@ -1593,6 +1807,24 @@ mod tests {
     }
 
     #[test]
+    fn test_vcf_alleles_are_trimmed_only_when_they_share_their_first_base() {
+        let cases = [
+            ("11\t.\tC\tGA", "ATCGATCGATGAGATCGATCGGGAACACACAGAGA"),
+            ("10\t.\tT\tAC", "ATCGATCGAACCGATCGATCGGGAACACACAGAGA"),
+            ("10\t.\tTC\tA", "ATCGATCGAAGATCGATCGGGAACACACAGAGA"),
+            ("10\t.\tTC\tTGA", "ATCGATCGATGAGATCGATCGGGAACACACAGAGA"),
+            ("10\t.\tT\tTG", "ATCGATCGATGCGATCGATCGGGAACACACAGAGA"),
+            ("10\t.\tT\ttG", "ATCGATCGATGCGATCGATCGGGAACACACAGAGA"),
+            ("10\t.\tTC\tT", "ATCGATCGATGATCGATCGGGAACACACAGAGA"),
+        ];
+        for (change, expected) in cases {
+            let record = format!("m123\t{change}\t.\t.\t.\tGT\t1/1\n");
+            assert_sample_path(&record, "", expected);
+            assert_sample_path(&record, "1/1", expected);
+        }
+    }
+
+    #[test]
     fn test_vcf_path_conflicting_and_unsupported_calls() {
         for record in [
             "m123\t2\t.\tT\tG\t.\t.\t.\tGT\t1/1\n",
@@ -1604,6 +1836,94 @@ mod tests {
             let records = format!("m123\t2\t.\tT\tC\t.\t.\t.\tGT\t1/1\n{record}");
             assert_sample_path(&records, "", "");
         }
+    }
+
+    /// The VCF 4.5 spec's worked examples: a symbolic record covers the bases after POS, so
+    /// POS=100 with SVLEN=30 is positions 101-130, and `TGC -> T` is the same deletion as
+    /// `<DEL>` with SVLEN=2. Spans are zero-based and end-exclusive, like the edits they become.
+    #[test]
+    fn test_symbolic_span_follows_vcf_4_5_examples() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/spans_v45.vcf");
+        let mut reader = vcf::io::reader::Builder::default()
+            .build_from_path(path)
+            .unwrap();
+        let header = reader.read_header().unwrap();
+        let spans = reader
+            .records()
+            .map(|record| {
+                let record = record.unwrap();
+                let alternate_bases = record.alternate_bases();
+                let alternate = alternate_bases.iter().next().unwrap().unwrap();
+                let span = if alternate.starts_with('<') {
+                    symbolic_span(&record, &header).unwrap()
+                } else {
+                    // Sequence records keep the padding base in REF, so the span starts after it.
+                    (
+                        record.variant_start().unwrap().unwrap().get() as i64,
+                        record.variant_end(&header).unwrap().get() as i64,
+                    )
+                };
+                (record.ids().as_ref().to_string(), span)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            spans,
+            vec![
+                ("cnv".to_string(), (100, 130)),
+                ("tandem".to_string(), (100, 103)),
+                ("del_sequence".to_string(), (2, 4)),
+                ("del_symbolic".to_string(), (2, 4)),
+            ]
+        );
+    }
+
+    /// noodles' `variant_end` counts SVLEN from POS, so for VCF 4.5 symbolic records it is one
+    /// short of the spec's interval (129 vs 130, 102 vs 103, 3 vs 4). This pins that behavior so
+    /// a noodles fix fails here, which is the cue to drop `symbolic_span` for `variant_end`.
+    #[test]
+    fn test_noodles_variant_end_is_one_short_for_vcf_4_5_symbolic_records() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/spans_v45.vcf");
+        let mut reader = vcf::io::reader::Builder::default()
+            .build_from_path(path)
+            .unwrap();
+        let header = reader.read_header().unwrap();
+        let ends = reader
+            .records()
+            .map(|record| {
+                let record = record.unwrap();
+                (
+                    record.ids().as_ref().to_string(),
+                    record.variant_end(&header).unwrap().get(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ends,
+            vec![
+                ("cnv".to_string(), 129),
+                ("tandem".to_string(), 102),
+                ("del_sequence".to_string(), 4),
+                ("del_symbolic".to_string(), 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_vcf_path_tandem_duplication() {
+        let tandem = "m123\t12\t.\tG\t<DUP:TANDEM>\t.\t.\tEND=15\tGT\t1/1\n";
+        assert_sample_path(tandem, "", "ATCGATCGATCGATCATCGATCGGGAACACACAGAGA");
+        // The padding base is outside the copied span, so a call on it does not conflict.
+        let with_padding_call = format!("m123\t12\t.\tG\tC\t.\t.\t.\tGT\t1/1\n{tandem}");
+        assert_sample_path(
+            &with_padding_call,
+            "",
+            "ATCGATCGATCCATCATCGATCGGGAACACACAGAGA",
+        );
+        // A call inside the copied span conflicts with the duplication.
+        let with_inside_call = format!("{tandem}m123\t14\t.\tC\tG\t.\t.\t.\tGT\t1/1\n");
+        assert_sample_path(&with_inside_call, "", "");
+        // Without END or SVLEN the span is unknown, so the path cannot be inferred.
+        assert_sample_path("m123\t12\t.\tG\t<DUP:TANDEM>\t.\t.\t.\tGT\t1/1\n", "", "");
     }
 
     #[test]
@@ -1968,6 +2288,7 @@ mod tests {
         );
     }
 
+    /// The `1/3` call applies `<CN0>` as a deletion of REF on one chromatid and skips `<CN3>`.
     #[test]
     fn test_parses_cnvs() {
         let context = setup_gen();
@@ -2006,10 +2327,113 @@ mod tests {
                 true
             )
             .unwrap(),
-            HashSet::from_iter(vec![
-                "ATCGATCGATCGGATCGGGAACACACAGAGA".to_string(),
-                "ATCGATCGATCGATCATCATCGATCGGGAACACACAGAGA".to_string()
-            ])
+            HashSet::from(["ATCGATCGATCGGATCGGGAACACACAGAGA".to_string()])
+        );
+    }
+
+    fn sequences_after_dup_vcf(fixture: &str) -> HashSet<String> {
+        let context = setup_gen();
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+        let conn = context.graph().conn();
+        let collection = "test".to_string();
+        import_fasta(
+            &context,
+            &fixtures.join("simple.fa").to_str().unwrap().to_string(),
+            &collection,
+            Sample::DEFAULT_NAME,
+            None,
+            None,
+        )
+        .unwrap();
+        update_with_vcf(
+            &context,
+            &fixtures.join(fixture).to_str().unwrap().to_string(),
+            &collection,
+            "".to_string(),
+            None,
+            vec![Sample::DEFAULT_NAME.to_string()],
+            false,
+        )
+        .unwrap();
+        BlockGroup::get_all_sequences(
+            conn,
+            context.workspace(),
+            &get_sample_bg(conn, &collection, "dup").id,
+            true,
+        )
+        .unwrap()
+    }
+
+    /// `<DUP:TANDEM>` is the one duplication that says the extra copy sits next to the original.
+    /// Before VCF 4.5 the copied span is POS+1 through END, after the padding base.
+    #[test]
+    fn test_applies_tandem_duplication_with_end() {
+        assert_eq!(
+            sequences_after_dup_vcf("simple_dup_tandem_end.vcf"),
+            HashSet::from(["ATCGATCGATCGATCATCGATCGGGAACACACAGAGA".to_string()])
+        );
+    }
+
+    /// From VCF 4.5 the copied span is the `SVLEN` bases after the padding base, with no `END`.
+    #[test]
+    fn test_applies_tandem_duplication_with_svlen() {
+        assert_eq!(
+            sequences_after_dup_vcf("simple_dup_tandem_svlen.vcf"),
+            HashSet::from(["ATCGATCGATCGATCATCGATCGGGAACACACAGAGA".to_string()])
+        );
+    }
+
+    /// A `<CN2>` only gives a copy count, so it is skipped even when REF could be repeated.
+    #[test]
+    fn test_skips_copy_number_gain_without_location() {
+        assert_eq!(
+            sequences_after_dup_vcf("simple_cn2_untagged.vcf"),
+            HashSet::from(["ATCGATCGATCGATCGATCGGGAACACACAGAGA".to_string()])
+        );
+    }
+
+    /// A `<CN2>` with an END span only says the haplotype carries two copies of POS+1..END, not
+    /// where the second copy sits. REF is the single padding base, so repeating REF would replace
+    /// the span with `AA` and delete it instead. The record is skipped like other symbolic alleles.
+    #[test]
+    fn test_skips_copy_number_gain_with_symbolic_span() {
+        let context = setup_gen();
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+        let conn = context.graph().conn();
+        let collection = "test".to_string();
+        import_fasta(
+            &context,
+            &fixtures.join("simple.fa").to_str().unwrap().to_string(),
+            &collection,
+            Sample::DEFAULT_NAME,
+            None,
+            None,
+        )
+        .unwrap();
+        update_with_vcf(
+            &context,
+            &fixtures
+                .join("simple_cn2_span.vcf")
+                .to_str()
+                .unwrap()
+                .to_string(),
+            &collection,
+            "".to_string(),
+            None,
+            vec![Sample::DEFAULT_NAME.to_string()],
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(
+            BlockGroup::get_all_sequences(
+                conn,
+                context.workspace(),
+                &get_sample_bg(conn, &collection, "dup").id,
+                true
+            )
+            .unwrap(),
+            HashSet::from(["ATCGATCGATCGATCGATCGGGAACACACAGAGA".to_string()])
         );
     }
 
@@ -2648,5 +3072,78 @@ mod tests {
             sequences,
             HashSet::from(["ATCGATCGAGCGATCGGGAACACACAGAGA".to_string()])
         );
+    }
+
+    /// Every single-record change at every genotype, imported through the VCF path so the edges
+    /// are exactly what users store. The crawler's reachability must agree with what the eager
+    /// graph keeps after pruning, for every block of the stored graph.
+    #[test]
+    fn test_vcf_single_changes_are_reachable_exactly_where_pruning_keeps_them() {
+        let changes = [
+            ("snp", "10\t.\tT\tG"),
+            ("insertion", "10\t.\tT\tTG"),
+            ("deletion", "9\t.\tAT\tA"),
+            ("replacement", "9\t.\tAT\tGCC"),
+        ];
+        // `1/0` and `1|0` are left out: the importer marks the reference on chromosome 0, so the
+        // edit and its marker tie there and eager and lazy pruning can pick different winners.
+        let genotypes = ["0/1", "1/1", "0|1", "1|1"];
+        let mut problems = Vec::new();
+        for (change_name, change) in changes {
+            for genotype in genotypes {
+                let context = setup_gen();
+                let conn = context.graph().conn();
+                let fasta_path =
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/simple.fa");
+                import_fasta(
+                    &context,
+                    &fasta_path.to_string_lossy().into_owned(),
+                    "test",
+                    Sample::DEFAULT_NAME,
+                    None,
+                    None,
+                )
+                .expect("should import reference");
+                let directory = tempfile::tempdir().expect("should create temporary directory");
+                let vcf_path = directory.path().join("change.vcf");
+                std::fs::write(
+                    &vcf_path,
+                    format!("##fileformat=VCFv4.3\n##contig=<ID=m123,length=34>\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample\nm123\t{change}\t.\t.\t.\tGT\t{genotype}\n"),
+                )
+                .expect("should write VCF");
+                update_with_vcf_options(
+                    &context,
+                    &vcf_path.to_string_lossy().into_owned(),
+                    "test",
+                    VcfUpdateOptions {
+                        fixed_genotype: genotype.to_string(),
+                        fixed_sample: Some("sample".to_string()),
+                        parent_samples: vec![Sample::DEFAULT_NAME.to_string()],
+                        ..VcfUpdateOptions::default()
+                    },
+                )
+                .expect("should apply the change");
+
+                let block_group = get_sample_bg(conn, "test", "sample");
+                let everything =
+                    BlockGroup::get_graph(conn, context.workspace(), &block_group.id, None)
+                        .expect("should build the stored graph");
+                let mut pruned = everything.clone();
+                BlockGroup::prune_graph(&mut pruned);
+                let mut crawler = PortCrawler::new(block_group.id, true);
+                for node in everything.nodes() {
+                    let reachable = crawler
+                        .is_reachable(conn, node)
+                        .expect("should check reachability");
+                    if reachable != pruned.contains_node(node) {
+                        problems.push(format!(
+                            "{change_name} {genotype}: {node:?} reachable={reachable} but pruning keeps={}",
+                            pruned.contains_node(node)
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 }

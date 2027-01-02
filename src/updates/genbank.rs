@@ -9,6 +9,7 @@ use gen_models::{
     db::DbContext,
     edge::Edge,
     errors::CollectionError,
+    interval_tree::IntervalTreeSource as _,
     node::Node,
     operations::{OperationInfo, OperationSummary},
     path::Path,
@@ -17,7 +18,7 @@ use gen_models::{
 };
 use itertools::Itertools;
 
-use crate::genbank::{EditType, GenBankError, process_sequence};
+use crate::genbank::{EditType, GenBankError, close_circular_block_group, process_sequence};
 
 pub fn update_with_genbank<'a, R>(
     context: &DbContext,
@@ -92,7 +93,7 @@ where
                         },
                     )?
                 };
-                let path = if let Some(path) =
+                let mut path = if let Some(path) =
                     BlockGroup::get_path_by_name(conn, &block_group.id, &locus.name)?
                 {
                     path
@@ -138,6 +139,14 @@ where
                             },
                         ],
                     );
+                    if locus.circular {
+                        close_circular_block_group(
+                            conn,
+                            &block_group.id,
+                            &wt_node_id,
+                            sequence.length,
+                        )?;
+                    }
                     Path::create(
                         conn,
                         &locus.name,
@@ -145,11 +154,16 @@ where
                         &[edge_into.id, edge_out_of.id],
                     )?
                 };
-                for edit in locus.changes_to_wt() {
+                let changes = locus.changes_to_wt();
+                if !changes.is_empty() {
+                    // Regions clone the Path, so attach its tree once before resolving the edits.
+                    let interval_tree = path.intervaltree(conn)?;
+                    path.set_cached_interval_tree(Some(interval_tree));
+                }
+                for edit in changes {
                     let start = edit.start;
                     let end = edit.end;
-                    let region =
-                        ResolvedGenRegion::from_path(conn, block_group.id, &path, start, end)?;
+                    let region = ResolvedGenRegion::from_path(conn, &path, start, end)?;
                     let change = match edit.edit_type {
                         EditType::Insertion | EditType::Replacement => {
                             let change_seq = Sequence::new()
@@ -231,7 +245,7 @@ mod tests {
         file_types::FileTypes,
         history::{HistoryStore, dolt::DoltHistoryStore},
         operations::{OperationFile, commit_operation_summary},
-        sample::Sample,
+        sample::{NewSample, Sample},
     };
     use noodles::fasta;
 
@@ -312,6 +326,55 @@ mod tests {
             operation_logs[0].operation_kind,
             OperationKind::Other("test".to_string())
         );
+    }
+
+    #[test]
+    fn test_create_missing_closes_only_circular_records() {
+        let context = setup_gen();
+        let conn = context.graph().conn();
+        Sample::create(
+            conn,
+            NewSample {
+                name: Sample::DEFAULT_NAME,
+                is_reference: false,
+            },
+        )
+        .expect("should create the sample");
+        for topology in ["linear", "circular"] {
+            let record = format!(
+                "LOCUS       {topology:<8}                   4 bp    DNA     {topology:<8} SYN 15-DEC-2025\nORIGIN\n        1 acgt\n//\n"
+            );
+            // The second update finds the block group and must not add anything to it.
+            for _ in 0..2 {
+                update_with_genbank(
+                    &context,
+                    record.as_bytes(),
+                    None,
+                    Sample::DEFAULT_NAME,
+                    true,
+                    &OperationInfo {
+                        files: vec![],
+                        description: "test".to_string(),
+                    },
+                )
+                .expect("should update with the GenBank record");
+                let block_group_id = BlockGroup::get_id("", Sample::DEFAULT_NAME, topology, None);
+                let edges = BlockGroupEdge::edges_for_block_group(conn, &block_group_id, None);
+                let has_closure = edges.iter().any(|row| {
+                    row.edge.source_node_id == row.edge.target_node_id
+                        && row.edge.source_coordinate == 4
+                        && row.edge.target_coordinate == 0
+                });
+                let has_marker = edges.iter().any(|row| {
+                    row.edge.source_node_id == PATH_END_NODE_ID
+                        && row.edge.target_node_id == PATH_START_NODE_ID
+                });
+                let is_circular = topology == "circular";
+                assert_eq!(edges.len(), if is_circular { 4 } else { 2 });
+                assert_eq!(has_closure, is_circular);
+                assert_eq!(has_marker, is_circular);
+            }
+        }
     }
 
     #[cfg(test)]

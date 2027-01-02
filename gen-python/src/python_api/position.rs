@@ -1,6 +1,6 @@
 //! Positions in a sequence graph, alone or in superposition.
 //!
-//! Python sees a `Position` as an offset into the node slice it was read from. Internally it is
+//! Python sees a `Position` as an offset into the current node slice holding its base. Internally it is
 //! addressed by node coordinate, so it survives the block re-carving later edits cause and can move
 //! between sequence graphs that share nodes. A `Position` attached to a sequence graph with `.on()`
 //! can step with `+`/`-`: it stays a `Position` while the step lands on a single point, and splits
@@ -8,14 +8,18 @@
 //! once: stepping it further splits one position into one per route, and `|` combines the positions
 //! of separate superpositions, so a single edit can attach to every variant a superposition covers.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, rc::Rc};
 
-use gen_core::{HashId, Strand, is_start_node, is_terminal};
+use gen_core::{HashId, Strand, is_end_node, is_start_node, is_terminal};
 use gen_graph::{GenGraph, GraphNode};
-use petgraph::Direction::{Incoming, Outgoing};
+use gen_models::{db::GraphConnection, port_crawl::PortCrawler};
+use petgraph::{
+    Direction::{Incoming, Outgoing},
+    graphmap::DiGraphMap,
+};
 use pyo3::{
     Bound, Py, PyAny, PyRef, PyResult, Python,
-    exceptions::{PyIndexError, PyTypeError, PyValueError},
+    exceptions::{PyIndexError, PyRuntimeError, PyTypeError, PyValueError},
     pyclass, pymethods,
     types::{PyAnyMethods as _, PyTuple, PyTupleMethods as _},
 };
@@ -23,6 +27,7 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 use super::{
     block_group::PySequenceGraph,
+    editing::junctions,
     graph_node::PyGraphNode,
     graph_read::{current_graph, forward_edge},
 };
@@ -38,12 +43,49 @@ pub(crate) struct Position {
 
 impl Position {
     /// The block of `graph` holding this position, if the graph still reaches it.
-    pub(crate) fn block(&self, graph: &GenGraph) -> Option<GraphNode> {
+    pub(crate) fn block<W>(&self, graph: &DiGraphMap<GraphNode, W>) -> Option<GraphNode> {
         graph.nodes().find(|block| {
             block.node_id == self.node_id
-                && block.sequence_start <= self.coordinate
-                && self.coordinate < block.sequence_end
+                && ((block.sequence_start..block.sequence_end).contains(&self.coordinate)
+                    || (self.coordinate == 0 && is_terminal(self.node_id)))
         })
+    }
+
+    /// Resolve the base against today's port boundaries, even for a position saved before an edit.
+    pub(crate) fn resolve_block(
+        &self,
+        conn: &GraphConnection,
+        crawler: &mut PortCrawler,
+    ) -> PyResult<GraphNode> {
+        let read_error =
+            |error| PyRuntimeError::new_err(format!("cannot resolve position: {error}"));
+        let block = if is_terminal(self.node_id) {
+            GraphNode {
+                node_id: self.node_id,
+                sequence_start: 0,
+                sequence_end: 0,
+            }
+        } else {
+            crawler
+                .find_block(conn, self.node_id, self.coordinate)
+                .map_err(read_error)?
+                .filter(|block| !is_routing_block(*block))
+                .ok_or_else(|| PyValueError::new_err("position is outside this sequence graph"))?
+        };
+        if !crawler.is_reachable(conn, block).map_err(read_error)? {
+            return Err(PyValueError::new_err(
+                "position is not reachable in this sequence graph",
+            ));
+        }
+        Ok(block)
+    }
+
+    pub(crate) fn points_outside(&self, toward_node_end: bool) -> bool {
+        if toward_node_end {
+            is_end_node(self.node_id)
+        } else {
+            is_start_node(self.node_id)
+        }
     }
 
     fn is_reverse(&self) -> bool {
@@ -59,14 +101,6 @@ impl Position {
             if self.is_reverse() { '-' } else { '+' }
         )
     }
-}
-
-/// What lies one step away from a position in reading order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Neighbor {
-    Position(Position),
-    /// The graph's start or end node, reached by stepping off its first or last position.
-    Terminal(GraphNode),
 }
 
 /// Resolves every position against `graph`, failing on the first one the graph does not reach.
@@ -148,94 +182,76 @@ pub(crate) fn blocks_past_routing(
 /// Inside a block that is the next coordinate. At a block edge it is the first position of every
 /// block the graph continues into, so a fork yields several. Routing blocks without sequence are
 /// crossed without consuming a base.
-pub(crate) fn neighbors(
+pub(crate) fn step(
     graph: &GenGraph,
     position: &Position,
     forward: bool,
-) -> PyResult<Vec<Neighbor>> {
+) -> PyResult<Vec<Position>> {
     let block = require_blocks(graph, &[*position])?[0];
     let toward_node_end = forward != position.is_reverse();
+    if position.points_outside(toward_node_end) {
+        let boundary = if toward_node_end { "end" } else { "start" };
+        return Err(PyIndexError::new_err(format!(
+            "position steps past the {boundary} of the sequence graph"
+        )));
+    }
     let next = if toward_node_end {
         position.coordinate + 1
     } else {
         position.coordinate - 1
     };
     if block.sequence_start <= next && next < block.sequence_end {
-        return Ok(vec![Neighbor::Position(Position {
+        return Ok(vec![Position {
             coordinate: next,
             ..*position
-        })]);
+        }]);
     }
     let mut found = vec![];
     for neighbor in blocks_past_routing(graph, block, toward_node_end)? {
-        let step = if is_terminal(neighbor.node_id) {
-            Neighbor::Terminal(neighbor)
-        } else {
-            Neighbor::Position(Position {
-                node_id: neighbor.node_id,
-                coordinate: if toward_node_end {
-                    neighbor.sequence_start
-                } else {
-                    neighbor.sequence_end - 1
-                },
-                strand: position.strand,
-            })
-        };
-        if !found.contains(&step) {
-            found.push(step);
-        }
+        found.push(Position {
+            node_id: neighbor.node_id,
+            coordinate: if toward_node_end || is_terminal(neighbor.node_id) {
+                neighbor.sequence_start
+            } else {
+                neighbor.sequence_end - 1
+            },
+            strand: position.strand,
+        });
     }
-    Ok(found)
+    Ok(canonical(found))
 }
 
-/// Moves one position a step along its strand, toward the reading end when `forward`, splitting
-/// into one position per route at a fork.
-///
-/// Only a single position steps, so a walk can split only on its last step and the positions of a
-/// superposition never travel down arms of different lengths to meet again.
-pub(crate) fn step(
-    graph: &GenGraph,
-    position: &Position,
-    forward: bool,
-) -> PyResult<Vec<Position>> {
-    let mut stepped = vec![];
-    for neighbor in neighbors(graph, position, forward)? {
-        match neighbor {
-            Neighbor::Position(neighbor) => stepped.push(neighbor),
-            Neighbor::Terminal(terminal) => {
-                return Err(PyIndexError::new_err(format!(
-                    "position steps past the {} of the sequence graph",
-                    if is_start_node(terminal.node_id) {
-                        "start"
-                    } else {
-                        "end"
-                    }
-                )));
-            }
-        }
-    }
-    Ok(canonical(stepped))
-}
-
-fn canonical(mut positions: Vec<Position>) -> Vec<Position> {
+pub(crate) fn canonical(mut positions: Vec<Position>) -> Vec<Position> {
     positions.sort_unstable();
     positions.dedup();
     positions
 }
 
-/// A position in a sequence graph: a node, an offset within it, and the strand it is read on.
+/// One base of a sequence graph, read on one strand.
 ///
-/// Returned by ``Locus.start()`` and ``Locus.end()``, which name the first and last position of the
-/// locus in reading order. Two positions are equal when they name the same point of the same node,
-/// even if later edits split that node so their ``node`` and ``offset`` differ. Pass a position to
-/// ``widget.go_to()``, as ``after`` or ``before`` to ``SequenceGraph.insert()``, or to
-/// ``SuperPosition()`` to step from it.
+/// A position identifies a node, an offset and a strand. On a `Locus`, ``locus.start``
+/// and ``locus.end`` give the first and last base in reading order. Index a locus
+/// or a `Node` to get an individual position.
 ///
-/// A position taken from a ``Locus`` is attached to the sequence graph that locus came from, and
-/// can step with ``pos + n`` and ``pos - n``: the result stays a ``Position`` while the step lands on a
-/// single point, and becomes a ``SuperPosition`` once the step lands at a fork. ``pos.on(sg)``
-/// attaches it to another sequence graph, such as a copy of the sample. ``a | b`` combines a
-/// position with another position or a ``SuperPosition`` into a ``SuperPosition``.
+/// Use a position with `SequenceGraph.insert` or a widget's ``go_to()``. For
+/// `SequenceGraph.replace` and `SequenceGraph.delete`, pass an inclusive pair
+/// such as ``(locus[0], locus[2])``. Use ``(pos, pos)`` to edit just one base.
+///
+/// A position keeps naming the same base after edits elsewhere split its node, and two positions
+/// are equal when they name the same base on the same strand.
+///
+/// On an attached position, ``position + n`` and ``position - n`` walk the graph
+/// along its strand. One distinct endpoint gives a `Position` and several give
+/// a `SuperPosition`. Use ``a | b`` to combine positions explicitly.
+///
+/// Examples
+/// --------
+/// >>> graph = repo.import_sequence("AAAACCCCGGGGTTTT", name="demo")
+/// >>> first = graph.locus(4, 8).start
+/// >>> first.offset, first.strand
+/// (4, '+')
+/// >>> (first + 1).offset
+/// 5
 #[gen_stub_pyclass]
 #[pyclass(name = "Position", unsendable, from_py_object)]
 #[derive(Clone)]
@@ -245,7 +261,7 @@ pub struct PyPosition {
     /// The block the position was read from; `position` falls in or bounds it.
     pub(crate) block: GraphNode,
     /// The sequence graph this position steps through, or ``None`` when unattached.
-    pub(crate) sequence_graph: Option<PySequenceGraph>,
+    pub(crate) sequence_graph: Option<Rc<PySequenceGraph>>,
 }
 
 impl PyPosition {
@@ -271,8 +287,19 @@ impl PyPosition {
         }
     }
 
+    /// Path slices can span several current nodes even when only a stacked edit split the graph.
+    fn current_block(&self) -> PyResult<GraphNode> {
+        let Some(sequence_graph) = &self.sequence_graph else {
+            return Ok(self.block);
+        };
+        let context = sequence_graph.require_context("Position")?;
+        let mut crawler = PortCrawler::for_editing(sequence_graph.id);
+        self.position
+            .resolve_block(context.graph().conn(), &mut crawler)
+    }
+
     /// This position attached to `sequence_graph`, so it can step through it.
-    pub(crate) fn attached_to(mut self, sequence_graph: Option<PySequenceGraph>) -> Self {
+    pub(crate) fn attached_to(mut self, sequence_graph: Option<Rc<PySequenceGraph>>) -> Self {
         self.sequence_graph = sequence_graph;
         self
     }
@@ -286,10 +313,20 @@ impl PyPosition {
         })
     }
 
+    fn project_onto(&self, graph: &GenGraph, target: &PySequenceGraph) -> PyResult<Self> {
+        Self::located(graph, self.position).map_err(|_| {
+            PyValueError::new_err(format!(
+                "position {} is not reachable in graph '{}' of sample '{}'. \
+                 Projection requires a shared base. The samples may be unrelated or the base may have been deleted.",
+                self.position.describe(), target.name, target.sample_name
+            ))
+        })
+    }
+
     /// This position's own sequence graph, needed to step it.
     ///
     /// Mirrors `PySuperPosition::require_graph`'s error wording.
-    fn require_graph(&self) -> PyResult<PySequenceGraph> {
+    fn require_graph(&self) -> PyResult<Rc<PySequenceGraph>> {
         self.sequence_graph.clone().ok_or_else(|| {
             PyValueError::new_err(
                 "position has no sequence graph to step through; attach one with pos.on(sg)",
@@ -300,111 +337,148 @@ impl PyPosition {
     /// The position or superposition `delta` steps away, reusing `SuperPosition::stepped` by
     /// wrapping this position alone. Stays a `Position` when the step lands on a single point,
     /// and becomes a `SuperPosition` once the step lands at a fork.
-    fn stepped(&self, python: Python<'_>, delta: i64) -> PyResult<Py<PyAny>> {
-        let sequence_graph = self.require_graph()?;
-        let superposition = PySuperPosition {
-            positions: vec![self.clone()],
-            sequence_graph: Some(sequence_graph.clone()),
-        };
-        let stepped = superposition.stepped(delta)?;
-        match stepped.positions.as_slice() {
-            [position] => {
-                let mut position = position.clone();
-                position.sequence_graph = Some(sequence_graph);
-                Py::new(python, position).map(Py::into_any)
-            }
-            _ => Py::new(python, stepped).map(Py::into_any),
-        }
-    }
-
-    /// The block of `graph` holding this position and the offset into it, preferring the block
-    /// the position was read from while `graph` still has it.
-    pub(crate) fn locate(&self, graph: &GenGraph) -> Option<(GraphNode, i64)> {
-        let coordinate = self.position.coordinate;
-        let block = Some(self.block)
-            .filter(|block| graph.contains_node(*block))
-            .or_else(|| self.position.block(graph))
-            .or_else(|| {
-                // A point just past the last block of its node.
-                graph.nodes().find(|block| {
-                    block.node_id == self.position.node_id && block.sequence_end == coordinate
-                })
-            })?;
-        Some((block, coordinate - block.sequence_start))
+    pub(crate) fn stepped(&self, python: Python<'_>, delta: i64) -> PyResult<Py<PyAny>> {
+        self.require_graph()?;
+        PySuperPosition::from(self.clone())
+            .stepped(delta)?
+            .into_endpoint(python)
     }
 }
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyPosition {
-    /// The node this position is in.
+    /// Whether this is the zero-width ``graph.source``.
     #[getter]
-    fn node(&self) -> PyGraphNode {
-        PyGraphNode::new(
-            self.block.node_id,
-            self.block.sequence_start,
-            self.block.sequence_end,
-        )
-        .with_context(
-            self.sequence_graph
-                .as_ref()
-                .and_then(|sequence_graph| sequence_graph.context.clone()),
+    fn is_source(&self) -> bool {
+        is_start_node(self.position.node_id)
+    }
+
+    /// Whether this is the zero-width ``graph.sink``.
+    #[getter]
+    fn is_sink(&self) -> bool {
+        is_end_node(self.position.node_id)
+    }
+
+    /// Whether a zero-width junction lies immediately before or after this base
+    /// in its attached graph. ``graph.source`` and ``graph.sink`` are never junctions.
+    #[getter(_is_adjacent_to_junction)]
+    #[gen_stub(skip)]
+    fn is_adjacent_to_junction(&self) -> PyResult<bool> {
+        junctions::is_adjacent(self.require_graph()?.as_ref(), self.position)
+    }
+
+    /// Debugging only. Store direct connections on both sides of this position
+    /// and return the number of junctions resolved. A nonzero result records an operation.
+    #[pyo3(name = "_resolve_junctions", signature = (*, message=None))]
+    #[gen_stub(skip)]
+    fn resolve_junctions(&self, message: Option<&str>) -> PyResult<usize> {
+        junctions::resolve(
+            self.require_graph()?.as_ref(),
+            &[self.position],
+            &[self.position],
+            message,
         )
     }
 
-    /// Offset within ``node`` (``0..node.length``).
+    /// The current `Node` containing this base. Edits can split a previously returned node.
+    ///
+    /// Raises ``ValueError`` if the attached graph no longer reaches this base.
     #[getter]
-    fn offset(&self) -> i64 {
-        self.position.coordinate - self.block.sequence_start
+    fn node(&self) -> PyResult<PyGraphNode> {
+        let block = self.current_block()?;
+        Ok(
+            PyGraphNode::new(block.node_id, block.sequence_start, block.sequence_end)
+                .attached_to(self.sequence_graph.clone()),
+        )
     }
 
-    /// Strand this position is read on: ``"+"`` or ``"-"``.
+    /// Zero-based offset within the current ``node``, measured on the forward strand.
+    ///
+    /// Raises ``ValueError`` if the attached graph no longer reaches this base.
+    #[getter]
+    fn offset(&self) -> PyResult<i64> {
+        Ok(self.position.coordinate - self.current_block()?.sequence_start)
+    }
+
+    /// The strand this position is read on, ``"+"`` or ``"-"``.
     #[getter]
     pub(crate) fn strand(&self) -> &'static str {
         if self.position.is_reverse() { "-" } else { "+" }
     }
 
-    /// The sequence graph this position steps through, or ``None`` when unattached.
+    /// The sequence graph this position steps through, or ``None`` if it is not attached to one.
     #[getter(graph)]
     fn py_graph(&self) -> Option<PySequenceGraph> {
-        self.sequence_graph.clone()
+        self.sequence_graph.as_deref().cloned()
     }
 
-    /// This position attached to ``graph``.
+    /// This position, attached to another sequence graph that holds the same base.
     ///
-    /// Raises ``ValueError`` if the position is not reachable in that sequence graph.
+    /// Use ``reference[i].on(edited)`` to locate the same base after edits have shifted
+    /// its linear coordinate. Both graphs must share the base in the same underlying node.
+    ///
+    /// Parameters
+    /// ----------
+    /// graph : SequenceGraph
+    ///     The sequence graph to attach to.
+    ///
+    /// Returns
+    /// -------
+    /// Position
+    ///     The attached position.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If ``graph`` does not hold this base.
     #[pyo3(signature = (graph))]
     fn on(&self, graph: PyRef<'_, PySequenceGraph>) -> PyResult<Self> {
         let sequence_graph = graph;
         let context = sequence_graph.require_context("Position.on")?;
         let graph = current_graph(context, &sequence_graph.id)?;
-        let mut located = Self::located(&graph, self.position)?;
-        located.sequence_graph = Some(sequence_graph.clone());
-        Ok(located)
+        Ok(self
+            .project_onto(&graph, &sequence_graph)?
+            .attached_to(Some(Rc::new(sequence_graph.clone()))))
     }
 
-    /// The position ``delta`` steps along this position's strand, backward for a negative
-    /// ``delta``. The result stays a ``Position`` while the step lands on a single point, and
-    /// becomes a ``SuperPosition`` once the step lands at a fork.
+    /// The position ``delta`` bases further along this position's strand, or back for a negative
+    /// ``delta``.
     ///
-    /// Raises ``ValueError`` when this position has no sequence graph attached, and
-    /// ``IndexError`` when the step leaves the sequence graph.
+    /// Returns a `Position` for one distinct endpoint and a `SuperPosition` for several.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If this position is not attached to a sequence graph.
+    /// IndexError
+    ///     If any route leaves the sequence graph.
     fn __add__(&self, python: Python<'_>, delta: i64) -> PyResult<Py<PyAny>> {
         self.stepped(python, delta)
     }
 
-    /// The position ``delta`` steps back along this position's strand; the same as
-    /// ``pos + -delta``.
+    /// The position ``delta`` bases back along this position's strand; the same as ``position +
+    /// -delta``.
     fn __sub__(&self, python: Python<'_>, delta: i64) -> PyResult<Py<PyAny>> {
         self.stepped(python, -delta)
     }
 
-    /// A superposition covering this position and ``other``, a ``Position`` or a
-    /// ``SuperPosition``.
+    /// A `SuperPosition` covering this position and another `Position` or `SuperPosition`.
     ///
-    /// Raises ``ValueError`` when the two are attached to different sequence graphs.
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If the two are attached to different sequence graphs.
     fn __or__(&self, other: &Bound<'_, PyAny>) -> PyResult<PySuperPosition> {
         PySuperPosition::from(self.clone()).union(&PySuperPosition::from_operand(other)?)
+    }
+
+    /// Whether ``other`` names this same position.
+    ///
+    /// Properties such as ``graph.start`` give a `Position` or a `SuperPosition`, so ``in``
+    /// works on both.
+    fn __contains__(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+        PySuperPosition::from(self.clone()).__contains__(other)
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
@@ -422,13 +496,17 @@ impl PyPosition {
     }
 
     fn __str__(&self) -> String {
-        let node_id = self.block.node_id.to_string();
+        // Keep deleted positions printable without showing a stale node and offset.
+        let Ok(block) = self.current_block() else {
+            return self.position.describe();
+        };
+        let node_id = block.node_id.to_string();
         format!(
             "{}[{}:{}][{}]{}",
             &node_id[..8.min(node_id.len())],
-            self.block.sequence_start,
-            self.block.sequence_end,
-            self.offset(),
+            block.sequence_start,
+            block.sequence_end,
+            self.position.coordinate - block.sequence_start,
             self.strand()
         )
     }
@@ -446,7 +524,7 @@ fn position_hash(hash: isize, position: &Position) -> isize {
         .wrapping_add(isize::from(position.is_reverse()))
 }
 
-/// The positions an insert method is given, from a ``Position`` or a ``SuperPosition``.
+/// Read a single edit boundary from a ``Position`` or ``SuperPosition``.
 pub(crate) fn positions_of(value: &Bound<'_, PyAny>) -> PyResult<Vec<Position>> {
     if let Ok(position) = value.extract::<PyRef<PyPosition>>() {
         Ok(vec![position.position])
@@ -469,26 +547,41 @@ fn canonical_positions(mut positions: Vec<PyPosition>) -> Vec<PyPosition> {
     positions
 }
 
-/// Several positions in a sequence graph held at once.
+/// Several positions of a sequence graph, held as one.
 ///
-/// Build one from positions with ``SuperPosition(pos, ...)`` or ``a | b``. Where the graph holds
-/// several variants a superposition can cover a position on each of them, and ``a | b`` combines
-/// the positions of two superpositions, or of a superposition and a position. ``sp + n`` steps a
-/// single position along its strand, splitting it across every route leaving a fork, and
-/// ``sp - n`` steps back the same way. A superposition that already covers several positions does
-/// not step, so a walk splits only on its last step.
+/// Build one from positions with ``SuperPosition(a, b, ...)``, combine positions
+/// or superpositions with ``|``, or step a `Position` to several distinct bases.
 ///
-/// Stepping needs a sequence graph. A superposition of positions from one locus, or from loci of
-/// one sequence graph, is attached to it already; ``sp.on(sg)`` attaches it to another sequence
-/// graph that shares its nodes, and is invalid there only if one of its positions is not reachable.
-/// Pass a superposition as ``after`` or ``before`` to ``SequenceGraph.insert()`` to insert at
-/// every position it covers.
+/// An edit treats a superposition as one boundary. For insertions, the `Allele` has
+/// one shared `Locus` for the inserted bases. Every selected source can reach
+/// every selected destination through it, even across previously separate branches.
+/// To keep those branches independent, edit each position in ``superposition.positions``
+/// separately. Either endpoint in an inclusive ``(start, end)`` target for
+/// `SequenceGraph.replace` or `SequenceGraph.delete` can also be a superposition.
+///
+/// ``superposition + n`` and ``superposition - n`` move every position along its strand.
+/// A fork adds each possible next base. Routes reaching the same position on the same
+/// step merge. The result remains a `SuperPosition` even when only one position remains.
+///
+/// Stepping needs a sequence graph. Positions taken from loci of one sequence graph are attached to
+/// it already, and ``superposition.on(graph)`` attaches them to another graph that holds the same
+/// bases.
+///
+/// Parameters
+/// ----------
+/// *positions : Position
+///     One or more positions to combine.
+///
+/// Examples
+/// --------
+/// >>> ends = first.end | second.end
+/// >>> tag = graph.insert("ACGT", after=ends)  # one shared node
 #[gen_stub_pyclass]
 #[pyclass(name = "SuperPosition", unsendable, from_py_object)]
 #[derive(Clone)]
 pub struct PySuperPosition {
     pub(crate) positions: Vec<PyPosition>,
-    pub(crate) sequence_graph: Option<PySequenceGraph>,
+    pub(crate) sequence_graph: Option<Rc<PySequenceGraph>>,
 }
 
 impl From<PyPosition> for PySuperPosition {
@@ -502,7 +595,7 @@ impl From<PyPosition> for PySuperPosition {
 
 impl PySuperPosition {
     /// The superposition an operand of `|` stands for: a `Position` or a `SuperPosition`.
-    fn from_operand(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+    pub(crate) fn from_operand(value: &Bound<'_, PyAny>) -> PyResult<Self> {
         if let Ok(position) = value.extract::<PyRef<PyPosition>>() {
             Ok(Self::from(position.clone()))
         } else if let Ok(superposition) = value.extract::<PyRef<Self>>() {
@@ -515,7 +608,7 @@ impl PySuperPosition {
     }
 
     /// The sequence graph every position is attached to, or `None` unless they all share one.
-    fn shared_graph(positions: &[PyPosition]) -> Option<PySequenceGraph> {
+    fn shared_graph(positions: &[PyPosition]) -> Option<Rc<PySequenceGraph>> {
         let first = positions.first()?.sequence_graph.as_ref()?;
         positions
             .iter()
@@ -551,7 +644,7 @@ impl PySuperPosition {
         })
     }
 
-    fn require_graph(&self) -> PyResult<(GenGraph, &PySequenceGraph)> {
+    fn require_graph(&self) -> PyResult<(GenGraph, &Rc<PySequenceGraph>)> {
         let sequence_graph = self.sequence_graph.as_ref().ok_or_else(|| {
             PyValueError::new_err(
                 "superposition has no sequence graph to step through; attach one with sp.on(sg)",
@@ -565,29 +658,48 @@ impl PySuperPosition {
         let (graph, sequence_graph) = self.require_graph()?;
         let mut positions = self.positions.clone();
         for _ in 0..delta.unsigned_abs() {
-            let [position] = positions.as_slice() else {
-                return Err(PyValueError::new_err(format!(
-                    "superposition covers {} positions, so it cannot step; step each position on \
-                     its own and combine the results with |",
-                    positions.len()
-                )));
-            };
-            positions = step(&graph, &position.position, delta > 0)?
+            // Merge after each step so a series of bubbles does not multiply the work
+            // by the number of routes through earlier bubbles.
+            let mut reached = Vec::new();
+            for position in &positions {
+                reached.extend(step(&graph, &position.position, delta > 0)?);
+            }
+            positions = canonical(reached)
                 .into_iter()
                 .map(|position| PyPosition::located(&graph, position))
                 .collect::<PyResult<_>>()?;
         }
-        Ok(Self {
+        Ok(Self::attached(positions, Rc::clone(sequence_graph)))
+    }
+
+    /// Walking a single position and stepping inside span boundaries both
+    /// return a plain position when all selected routes meet at one base.
+    pub(crate) fn into_endpoint(self, python: Python<'_>) -> PyResult<Py<PyAny>> {
+        match self.positions.as_slice() {
+            [position] => Py::new(python, position.clone()).map(Py::into_any),
+            _ => Py::new(python, self).map(Py::into_any),
+        }
+    }
+
+    /// A member taken out of a superposition must still resolve and walk its own graph.
+    pub(crate) fn attached(
+        mut positions: Vec<PyPosition>,
+        sequence_graph: Rc<PySequenceGraph>,
+    ) -> Self {
+        for position in &mut positions {
+            position.sequence_graph = Some(Rc::clone(&sequence_graph));
+        }
+        Self {
             positions,
-            sequence_graph: Some(sequence_graph.clone()),
-        })
+            sequence_graph: Some(sequence_graph),
+        }
     }
 }
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl PySuperPosition {
-    /// Combine positions into one superposition (same as `position_a | position_b`).
+    /// Combine positions into one superposition, the same as ``a | b``.
     #[new]
     #[pyo3(signature = (*positions))]
     fn new(positions: &Bound<'_, PyTuple>) -> PyResult<Self> {
@@ -611,59 +723,82 @@ impl PySuperPosition {
         })
     }
 
-    /// Every ``Position`` this superposition covers.
+    /// Every `Position` this superposition covers.
     #[getter]
     fn positions(&self) -> Vec<PyPosition> {
         self.positions.clone()
     }
 
-    /// The sequence graph this superposition steps through, or ``None`` when unattached.
+    /// The sequence graph this superposition steps through, or ``None`` if it is not attached to
+    /// one.
     #[getter(graph)]
     fn py_graph(&self) -> Option<PySequenceGraph> {
-        self.sequence_graph.clone()
+        self.sequence_graph.as_deref().cloned()
     }
 
-    /// This superposition attached to ``graph``.
+    /// This superposition, attached to another sequence graph that holds the same bases.
     ///
-    /// Raises ``ValueError`` if any of its positions is not reachable in that sequence graph.
+    /// Parameters
+    /// ----------
+    /// graph : SequenceGraph
+    ///     The sequence graph to attach to.
+    ///
+    /// Returns
+    /// -------
+    /// SuperPosition
+    ///     The attached superposition.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If ``graph`` does not hold one of its positions.
     #[pyo3(signature = (graph))]
     fn on(&self, graph: PyRef<'_, PySequenceGraph>) -> PyResult<Self> {
         let sequence_graph = graph;
         let context = sequence_graph.require_context("SuperPosition.on")?;
         let graph = current_graph(context, &sequence_graph.id)?;
-        Ok(Self {
-            positions: self
-                .positions
-                .iter()
-                .map(|position| PyPosition::located(&graph, position.position))
-                .collect::<PyResult<_>>()?,
-            sequence_graph: Some(sequence_graph.clone()),
-        })
+        let positions = self
+            .positions
+            .iter()
+            .map(|position| position.project_onto(&graph, &sequence_graph))
+            .collect::<PyResult<_>>()?;
+        Ok(Self::attached(positions, Rc::new(sequence_graph.clone())))
     }
 
-    /// A superposition covering the positions of both, given another ``SuperPosition`` or a
-    /// ``Position``.
+    /// A superposition covering the positions of both, given another `SuperPosition` or a
+    /// `Position`.
     fn __or__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
         self.union(&Self::from_operand(other)?)
     }
 
-    /// The positions ``delta`` steps along this superposition's strand, backward for a negative
-    /// ``delta``.
+    /// The positions ``delta`` bases further along the strand, or back for a negative ``delta``.
     ///
-    /// Raises ``ValueError`` when a step starts from more than one position, which happens once an
-    /// earlier step passed a fork, and ``IndexError`` when a step leaves the sequence graph.
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If the superposition is not attached to a sequence graph.
+    /// IndexError
+    ///     If any route leaves the sequence graph.
     fn __add__(&self, delta: i64) -> PyResult<Self> {
         self.stepped(delta)
     }
 
-    /// The positions ``delta`` steps back along this superposition's strand; the same as
-    /// ``sp + -delta``.
+    /// The positions ``delta`` bases back along the strand; the same as ``superposition + -delta``.
     fn __sub__(&self, delta: i64) -> PyResult<Self> {
         self.stepped(-delta)
     }
 
     fn __len__(&self) -> usize {
         self.positions.len()
+    }
+
+    /// Whether this superposition covers a `Position`, or every position of another
+    /// `SuperPosition`.
+    fn __contains__(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let covered = positions_of(other)?;
+        Ok(covered
+            .iter()
+            .all(|position| self.positions.iter().any(|own| own.position == *position)))
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
@@ -697,7 +832,7 @@ impl PySuperPosition {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{collections::HashMap, rc::Rc};
 
     use r#gen::test_helpers::{TestContext, create_bg, setup_gen_on_disk};
     use gen_core::{HashId, PATH_END_NODE_ID, PATH_START_NODE_ID, Strand};
@@ -799,7 +934,7 @@ mod tests {
             },
         )
         .expect("should locate position");
-        position.sequence_graph = Some(sequence_graph.clone());
+        position.sequence_graph = Some(Rc::new(sequence_graph.clone()));
         position
     }
 
@@ -887,7 +1022,7 @@ mod tests {
 
         Python::attach(|python| {
             let error = position
-                .__add__(python, 1)
+                .__add__(python, 2)
                 .expect_err("stepping past the end of the graph should fail");
             assert!(
                 error.is_instance_of::<pyo3::exceptions::PyIndexError>(python),

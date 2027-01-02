@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use gen_annotations::projection;
 use gen_core::{
@@ -15,8 +15,10 @@ use gen_models::{
     path::revcomp,
     sequence::Sequence,
 };
-use petgraph::{Direction, graphmap::DiGraphMap, visit::EdgeRef};
+use petgraph::{Direction, algo::toposort, graphmap::DiGraphMap, visit::EdgeRef};
 use thiserror::Error;
+
+use super::NodePoint;
 
 // NCBI table 1 – Standard
 const STANDARD_TABLE: [u8; 64] =
@@ -135,7 +137,8 @@ impl CodonTable {
         })
     }
 
-    fn translate_codon(&self, codon: &[u8]) -> u8 {
+    /// Translate the first triplet, returning `X` for incomplete or ambiguous input.
+    pub fn translate_codon(&self, codon: &[u8]) -> u8 {
         if codon.len() < 3 {
             return b'X';
         }
@@ -618,8 +621,9 @@ fn extract_full_graph(
     workspace: &Workspace,
     block_group_id: &HashId,
 ) -> Result<TranslationSubgraph, TranslationError> {
-    let gen_graph = BlockGroup::get_graph(conn, workspace, block_group_id, None)
+    let mut gen_graph = BlockGroup::get_graph(conn, workspace, block_group_id, None)
         .map_err(|e| TranslationError::BlockGroupError(e.to_string()))?;
+    BlockGroup::open_circular_graph(&mut gen_graph);
     let start_node = gen_graph
         .nodes()
         .find(|graph_node| graph_node.node_id == PATH_START_NODE_ID)
@@ -706,8 +710,9 @@ fn extract_from_entry(
     entry_node_id: HashId,
     entry_coord: i64,
 ) -> Result<TranslationSubgraph, TranslationError> {
-    let gen_graph = BlockGroup::get_graph(conn, workspace, block_group_id, None)
+    let mut gen_graph = BlockGroup::get_graph(conn, workspace, block_group_id, None)
         .map_err(|e| TranslationError::BlockGroupError(e.to_string()))?;
+    BlockGroup::open_circular_graph(&mut gen_graph);
 
     let entry_node = gen_graph
         .nodes()
@@ -817,8 +822,9 @@ fn extract_to_anchor(
     anchor_node_id: HashId,
     anchor_coord: i64,
 ) -> Result<TranslationSubgraph, TranslationError> {
-    let gen_graph = BlockGroup::get_graph(conn, workspace, block_group_id, None)
+    let mut gen_graph = BlockGroup::get_graph(conn, workspace, block_group_id, None)
         .map_err(|e| TranslationError::BlockGroupError(e.to_string()))?;
+    BlockGroup::open_circular_graph(&mut gen_graph);
 
     let anchor_node = gen_graph
         .nodes()
@@ -987,6 +993,58 @@ pub fn translate_annotation(
     )
 }
 
+/// Translate from one base, following each branch to its first in-frame stop or graph boundary.
+///
+/// The position supplies the strand and the inclusive, zero-based coordinate in the
+/// stored node. As with annotation translation, a parallel node at the start is excluded.
+pub fn translate_from_position(
+    conn: &GraphConnection,
+    workspace: &Workspace,
+    block_group_id: &HashId,
+    position: &NodePoint,
+    params: TranslationParams<'_>,
+) -> Result<BlockGroup, TranslationError> {
+    let block_group = BlockGroup::get_by_id(conn, block_group_id, None)
+        .map_err(|error| TranslationError::BlockGroupError(error.to_string()))?;
+    let subgraph = match position.strand {
+        Strand::Forward => extract_from_entry(
+            conn,
+            workspace,
+            block_group_id,
+            position.id,
+            position.coordinate,
+        )?,
+        Strand::Reverse => {
+            // The reverse walk takes an exclusive slice end, just like an annotation.
+            let end = position.coordinate.checked_add(1).ok_or_else(|| {
+                TranslationError::NodeError("reverse start coordinate out of range".into())
+            })?;
+            extract_to_anchor(conn, workspace, block_group_id, position.id, end)?
+        }
+        _ => return Err(TranslationError::AmbiguousStrand),
+    };
+    let block_group_name = params
+        .name
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{} (protein)", block_group.name));
+    let label_hash = HashId::convert_str(&format!(
+        "translate-position:{block_group_id}:{}:{}:{}",
+        position.id, position.coordinate, position.strand
+    ));
+    translate_from(
+        conn,
+        workspace,
+        subgraph,
+        position.strand,
+        params,
+        TranslationTarget {
+            sample_name: &block_group.sample_name,
+            block_group_name: &block_group_name,
+            label_hash,
+        },
+    )
+}
+
 /// Translate from a single path-space coordinate on a sequence graph's current
 /// path into a protein sequence graph, in memory. The coordinate is resolved to
 /// a node and node-relative offset via the path's interval tree, then handed to
@@ -1042,14 +1100,13 @@ pub fn translate_from_path(
     )
 }
 
-/// Shared translation engine every entry point (`translate_annotation`,
-/// `translate_from_path`, `translate_block_group`) funnels into once it has built its own
+/// Shared translation engine every entry point uses once it has built its own
 /// `TranslationSubgraph`: subgraph that is searched plus its metadata.
 ///
 /// The overlal algorithm goes as follows:
 /// 1) Fetches sequences for every node (dna_by_node)
 /// 2) Handles reverse-strand orientation (revcomp + flip edges)
-/// 3) Propagates reading frames forward via Kahn's BFS (entry_frames)
+/// 3) Propagates reading frames in topological order (entry_frames)
 /// 4) Computes per-(node, frame) codon runs (node_codons)
 /// 5) Creates NodeIds with Merkle-chain hashing for synonymous-variant collapse (protein_node_ids)
 /// 6) Wires up the protein graph's edges by calling codon_walk from each entry point and from each anchor node's trailing partial codon
@@ -1137,57 +1194,32 @@ fn translate_from(
             )
         };
 
-    // Step 3: frame propagation via Kahn's BFS
+    // Step 3: validate the entire DAG before wiring any proteins. Seeding a
+    // topological walk with an entry despite incoming edges can hide a cycle
+    // through that entry and leave codon_walk without an anchor to stop at.
+    let topo_order = toposort(&subgraph, None)
+        .map_err(|cycle| TranslationError::CycleDetected(cycle.node_id()))?;
     let mut entry_frames: HashMap<HashId, HashSet<u8>> = HashMap::new();
-    let mut in_degree: HashMap<HashId, usize> = HashMap::new();
-
-    for node in subgraph.nodes() {
-        in_degree.insert(node, 0);
-        entry_frames.insert(node, HashSet::new());
-    }
-    for (_, target, _) in subgraph.all_edges() {
-        *in_degree.get_mut(&target).unwrap() += 1;
-    }
-
-    let mut queue: VecDeque<HashId> = VecDeque::new();
     for &entry_node in &entry_nodes {
         entry_frames
-            .get_mut(&entry_node)
-            .unwrap()
+            .entry(entry_node)
+            .or_default()
             .insert(params.initial_frame);
-        queue.push_back(entry_node);
     }
-    let mut processed: HashSet<HashId> = HashSet::new();
-
-    while let Some(node) = queue.pop_front() {
-        if processed.contains(&node) {
+    for &node in &topo_order {
+        let Some(frames) = entry_frames.get(&node) else {
             continue;
-        }
-        processed.insert(node);
-
-        // Full-width length: casting to u8 first would corrupt `% 3` for nodes
-        // longer than 255 bp (256 % 3 == 1), silently shifting the reading frame.
-        let seq_len = dna_by_node.get(&node).map(|s| s.len()).unwrap_or(0);
-        let frames: Vec<u8> = entry_frames[&node].iter().copied().collect();
-
-        for frame in frames {
-            let exit_frame = ((frame as usize + seq_len) % 3) as u8;
-            for successor in subgraph.neighbors(node) {
-                entry_frames.get_mut(&successor).unwrap().insert(exit_frame);
-                let degree = in_degree.get_mut(&successor).unwrap();
-                if *degree > 0 {
-                    *degree -= 1;
-                }
-                if *degree == 0 && !processed.contains(&successor) {
-                    queue.push_back(successor);
-                }
-            }
-        }
-    }
-
-    for (node, &degree) in &in_degree {
-        if degree > 0 && !processed.contains(node) {
-            return Err(TranslationError::CycleDetected(*node));
+        };
+        let sequence_length = dna_by_node[&node].len();
+        let exit_frames = frames
+            .iter()
+            .map(|&frame| ((frame as usize + sequence_length) % 3) as u8)
+            .collect::<Vec<_>>();
+        for successor in subgraph.neighbors(node) {
+            entry_frames
+                .entry(successor)
+                .or_default()
+                .extend(&exit_frames);
         }
     }
 
@@ -1278,29 +1310,6 @@ fn translate_from(
     // translate to the same AA and have predecessors with identical identity
     // hashes collapse to the same protein node (synonymous-variant collapse).
     // Process nodes in topological order so predecessor hashes are always available.
-    let mut topo_order: Vec<HashId> = Vec::new();
-    {
-        let mut indegree: HashMap<HashId, usize> = subgraph.nodes().map(|node| (node, 0)).collect();
-        for (_, target, _) in subgraph.all_edges() {
-            *indegree.get_mut(&target).unwrap() += 1;
-        }
-        let mut queue: VecDeque<HashId> = indegree
-            .iter()
-            .filter(|(_, degree)| **degree == 0)
-            .map(|(&node, _)| node)
-            .collect();
-        while let Some(node) = queue.pop_front() {
-            topo_order.push(node);
-            for successor in subgraph.neighbors(node) {
-                let degree = indegree.get_mut(&successor).unwrap();
-                *degree -= 1;
-                if *degree == 0 {
-                    queue.push_back(successor);
-                }
-            }
-        }
-    }
-
     // Step 5: create protein node IDs by content hash (protein_node_ids). One
     // anchor per (dna_node, entry_frame) that contains at least one complete
     // codon. Nodes with no complete codon contribute only to junctions and get no
@@ -1584,9 +1593,12 @@ mod tests {
 
     use super::{
         CodonTable, TranslationError, TranslationParams, translate_annotation,
-        translate_block_group, translate_from_path,
+        translate_block_group, translate_from_path, translate_from_position,
     };
-    use crate::test_helpers::{create_bg, get_connection, test_workspace};
+    use crate::{
+        graphs::NodePoint,
+        test_helpers::{create_bg, get_connection, test_workspace},
+    };
 
     #[test]
     fn standard_met() {
@@ -2136,6 +2148,26 @@ ncbieaa  "FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"
             (Some(start), Some(end)) => has_path_connecting(&graph, start, end, None),
             _ => false,
         }
+    }
+
+    #[test]
+    fn test_unmarked_cycle_through_entry_is_rejected_before_codon_walk() {
+        let (conn, block_group) = new_block_group("cycle");
+        let (node, length) = build_node(&conn, "ATG", "entry");
+        let edges = [
+            build_edge(&conn, PATH_START_NODE_ID, 0, node, 0),
+            build_edge(&conn, node, length, node, 0),
+            build_edge(&conn, node, length, PATH_END_NODE_ID, 0),
+        ]
+        .map(|edge| build_block_group_edge(block_group.id, edge, 0));
+        BlockGroupEdge::bulk_create(&conn, &edges);
+        let result = translate_block_group(
+            &conn,
+            test_workspace(),
+            &block_group.id,
+            TranslationParams::new("test"),
+        );
+        assert!(matches!(result, Err(TranslationError::CycleDetected(_))));
     }
 
     #[test]
@@ -3398,6 +3430,46 @@ ncbieaa  "FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"
             HashSet::from(["ME*".to_string(), "MEW".to_string()]),
             "last-base variant was dropped from the extracted subgraph",
         );
+    }
+
+    #[test]
+    fn test_translate_from_position_includes_the_start_on_both_strands() {
+        let (conn, block_group) = new_block_group("positions");
+        let (id, length) = build_node(&conn, "CCATGAAATAATTATTTCATGG", "both");
+        let entry = build_edge(&conn, PATH_START_NODE_ID, 0, id, 0);
+        let exit = build_edge(&conn, id, length, PATH_END_NODE_ID, 0);
+        BlockGroupEdge::bulk_create(
+            &conn,
+            &[
+                build_block_group_edge(block_group.id, entry, 0),
+                build_block_group_edge(block_group.id, exit, 0),
+            ],
+        );
+
+        let workspace = test_workspace();
+        for (strand, coordinate, name) in [
+            (Strand::Forward, 2, "forward"),
+            (Strand::Reverse, 19, "reverse"),
+        ] {
+            let position = NodePoint {
+                id,
+                coordinate,
+                strand,
+            };
+            let protein = translate_from_position(
+                &conn,
+                workspace,
+                &block_group.id,
+                &position,
+                TranslationParams::new("test").name(name),
+            )
+            .expect("should translate from a base without a path or accession");
+            assert_eq!(
+                BlockGroup::get_all_sequences(&conn, workspace, &protein.id, true)
+                    .expect("should read protein sequences"),
+                HashSet::from(["MK*".to_string()])
+            );
+        }
     }
 
     /// translate_from_path translates only the literal node at the given

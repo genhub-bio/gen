@@ -36,7 +36,7 @@ use crate::{
         SequenceError,
     },
     gen_models_capnp::block_group,
-    path::{Path, PathData, PathSelect},
+    path::{Path, PathSelect},
     region::{ResolvedGenRegion, ResolvedRegionKind},
     sample::{Sample, SampleSelect},
 };
@@ -186,64 +186,6 @@ pub struct BlockGroupChange {
 
 pub type IntervalTreeCache =
     HashMap<(HashId, ResolvedRegionKind), Arc<IntervalTree<i64, NodeIntervalBlock>>>;
-
-pub struct PathCache<'a> {
-    pub cache: HashMap<PathData, Path>,
-    pub intervaltree_cache: HashMap<Path, IntervalTree<i64, NodeIntervalBlock>>,
-    pub conn: &'a GraphConnection,
-}
-
-impl<'a> PathCache<'a> {
-    pub fn new(conn: &'a GraphConnection) -> PathCache<'a> {
-        PathCache {
-            cache: HashMap::<PathData, Path>::new(),
-            intervaltree_cache: HashMap::<Path, IntervalTree<i64, NodeIntervalBlock>>::new(),
-            conn,
-        }
-    }
-
-    pub fn lookup(
-        path_cache: &mut PathCache,
-        block_group_id: &HashId,
-        name: String,
-    ) -> Result<Path, PathError> {
-        let path_key = PathData {
-            name: name.clone(),
-            block_group_id: *block_group_id,
-        };
-        let path_lookup = path_cache.cache.get(&path_key);
-        if let Some(path) = path_lookup {
-            Ok(path.clone())
-        } else {
-            let conn = path_cache.conn;
-            let new_path = Path::select(conn)
-                .block_group_id(*block_group_id)
-                .name(name)
-                .load()
-                .expect("should load path for cache")[0]
-                .clone();
-
-            path_cache.cache.insert(path_key, new_path.clone());
-            let tree = new_path.intervaltree(conn)?;
-            path_cache.intervaltree_cache.insert(new_path.clone(), tree);
-            Ok(new_path)
-        }
-    }
-
-    pub fn get_intervaltree<'b>(
-        path_cache: &'b mut PathCache<'_>,
-        path: &Path,
-    ) -> Result<&'b IntervalTree<i64, NodeIntervalBlock>, PathError> {
-        if !path_cache.intervaltree_cache.contains_key(path) {
-            let tree = path.intervaltree(path_cache.conn)?;
-            path_cache.intervaltree_cache.insert(path.clone(), tree);
-        }
-
-        path_cache.intervaltree_cache.get(path).ok_or_else(|| {
-            PathError::Missing(format!("Missing interval tree for path {}", path.id))
-        })
-    }
-}
 
 impl BlockGroup {
     pub(crate) fn resolve_candidates(
@@ -399,7 +341,12 @@ impl BlockGroup {
         conn: &GraphConnection,
         target_block_group_id: &HashId,
     ) -> Result<(), BlockGroupError> {
-        let existing_paths = Path::select(conn).block_group_id(self.id).load()?;
+        // Copies receive fresh timestamps, so preserve source order to retain the current path.
+        let existing_paths = Path::select(conn)
+            .block_group_id(self.id)
+            .order_by(PathSelect::CreatedOn, Direction::Asc)
+            .order_by(PathSelect::Id, Direction::Asc)
+            .load()?;
 
         for path in &existing_paths {
             let edge_ids = Path::edges_for_path(conn, &path.id, None)
@@ -563,6 +510,59 @@ impl BlockGroup {
         Ok(graph)
     }
 
+    /// Open a circular graph at its path boundary for linear traversal or slicing.
+    ///
+    /// The end-to-start marker identifies a circle. Its last-to-first sequence
+    /// link can be a self-loop or span distinct blocks after a variant splits
+    /// the sequence. Remove both links before computing reachability so a cut
+    /// cannot pull in the rest of the circle. Return the removed sequence
+    /// links so a splice can retain those fully enclosed by the donor span.
+    /// Stored edges are unchanged.
+    pub fn open_circular_graph(graph: &mut GenGraph) -> Vec<(GraphNode, GraphNode, HashId)> {
+        let terminal = |node_id| GraphNode {
+            node_id,
+            sequence_start: 0,
+            sequence_end: 0,
+        };
+        let start = terminal(PATH_START_NODE_ID);
+        let end = terminal(PATH_END_NODE_ID);
+        if graph.remove_edge(end, start).is_none() {
+            return Vec::new();
+        }
+
+        // An origin edit leaves the old closure and terminal links in storage
+        // for earlier paths. Only live links define the new first and last bases.
+        if graph.all_edges().any(|(_, _, edges)| {
+            edges
+                .iter()
+                .any(|edge| edge.chromosome_index == PRESERVE_EDIT_SITE_CHROMOSOME_INDEX)
+        }) {
+            Self::prune_graph(graph);
+        }
+
+        // A variant can also connect two blocks with terminal links. Only
+        // unassigned links between the two frontiers close the circle.
+        let closures = graph
+            .all_edges()
+            .filter(|(source, target, _)| {
+                !is_terminal(source.node_id)
+                    && !is_terminal(target.node_id)
+                    && graph.contains_edge(*source, end)
+                    && graph.contains_edge(start, *target)
+            })
+            .flat_map(|(source, target, edges)| {
+                edges
+                    .iter()
+                    .filter(|edge| edge.chromosome_index == NO_CHROMOSOME_INDEX)
+                    .map(move |edge| (source, target, edge.edge_id))
+            })
+            .collect::<Vec<_>>();
+        for &(source, target, _) in &closures {
+            graph.remove_edge(source, target);
+        }
+        closures
+    }
+
     pub fn prune_graph(graph: &mut GenGraph) {
         // Prunes a graph by removing edges on the same chromosome_index. This means if 2 edges are
         // both "chromosome index 0", we keep the newer one.
@@ -696,6 +696,9 @@ impl BlockGroup {
 
         let (mut graph, _) = Edge::build_graph(&edges, &blocks);
         BlockGroup::prune_graph(&mut graph);
+        // With several starts and ends, a simple path can cross the origin
+        // and read another branch without ever revisiting a block.
+        Self::open_circular_graph(&mut graph);
 
         let mut start_nodes = vec![];
         let mut end_nodes = vec![];
@@ -752,9 +755,8 @@ impl BlockGroup {
         name: &str,
         start: i64,
         end: i64,
-        cache: &mut PathCache,
     ) -> Result<Accession, BlockGroupError> {
-        let tree = PathCache::get_intervaltree(cache, path)?;
+        let tree = path.intervaltree(conn)?;
         let start_blocks: Vec<&NodeIntervalBlock> =
             tree.query_point(start).map(|x| &x.value).collect();
         assert_eq!(start_blocks.len(), 1);
@@ -790,6 +792,7 @@ impl BlockGroup {
         Ok(accession)
     }
 
+    /// Persists changes and returns the planned edges for each change in input order.
     #[cfg_attr(
         feature = "profiling",
         tracing::instrument(skip(conn, changes, tree_map))
@@ -799,73 +802,67 @@ impl BlockGroup {
         workspace: &Workspace,
         changes: &[BlockGroupChange],
         tree_map: Option<&mut IntervalTreeCache>,
-    ) -> Result<(), BlockGroupError> {
+    ) -> Result<Vec<Vec<AugmentedEdgeData>>, BlockGroupError> {
         let mut new_augmented_edges_by_block_group =
             HashMap::<HashId, Vec<AugmentedEdgeData>>::new();
         let mut new_accession_edges = HashMap::<(HashId, String), Vec<AugmentedEdgeData>>::new();
+        let mut planned_edges = Vec::with_capacity(changes.len());
         let mut local_tree_map = HashMap::new();
-        let tree_map = match tree_map {
-            Some(tree_map) => tree_map,
-            None => &mut local_tree_map,
-        };
+        let mut tree_map = tree_map.or_else(|| (changes.len() > 1).then_some(&mut local_tree_map));
         for change in changes {
-            let cache_key = change.region.intervaltree_cache_key();
-            #[expect(
-                clippy::map_entry,
-                reason = "entry API doesn't work with ? error propagation"
-            )]
-            if !tree_map.contains_key(&cache_key) {
-                tree_map.insert(
-                    cache_key,
-                    change
-                        .region
-                        .intervaltree(conn, workspace)
-                        .map_err(|error| BlockGroupError::ChangeOutOfBounds(error.to_string()))?,
-                );
-            }
-            let tree = tree_map.get(&cache_key).map(Arc::as_ref);
+            let tree = if let Some(tree_map) = tree_map.as_deref_mut() {
+                let cache_key = change.region.intervaltree_cache_key();
+                #[expect(
+                    clippy::map_entry,
+                    reason = "entry API doesn't work with ? error propagation"
+                )]
+                if !tree_map.contains_key(&cache_key) {
+                    tree_map.insert(
+                        cache_key,
+                        change
+                            .region
+                            .intervaltree(conn, workspace)
+                            .map_err(|error| {
+                                BlockGroupError::ChangeOutOfBounds(error.to_string())
+                            })?,
+                    );
+                }
+                tree_map.get(&cache_key).map(Arc::as_ref)
+            } else {
+                None
+            };
             let new_augmented_edges = change.region.plan_edges(conn, workspace, change, tree)?;
             new_augmented_edges_by_block_group
                 .entry(change.region.block_group.id)
-                .and_modify(|new_edge_data| new_edge_data.extend(new_augmented_edges.clone()))
-                .or_insert_with(|| new_augmented_edges.clone());
+                .or_default()
+                .extend(new_augmented_edges.iter().cloned());
             if let Some(accession) = &change.path_accession {
                 new_accession_edges
                     .entry((change.region.block_group.id, accession.clone()))
-                    .and_modify(|new_edge_data: &mut Vec<AugmentedEdgeData>| {
-                        new_edge_data.extend(new_augmented_edges.clone())
-                    })
-                    .or_insert_with(|| new_augmented_edges.clone());
+                    .or_default()
+                    .extend(new_augmented_edges.iter().cloned());
             }
+            planned_edges.push(new_augmented_edges);
         }
         Self::persist_insert_changes(
             conn,
             new_augmented_edges_by_block_group,
             new_accession_edges,
-        )
+        )?;
+        Ok(planned_edges)
     }
 
+    /// Persists a change and returns its planned edges.
     pub fn insert_change(
         conn: &GraphConnection,
         workspace: &Workspace,
         change: &BlockGroupChange,
-    ) -> Result<(), BlockGroupError> {
-        let new_augmented_edges = change.region.plan_edges(conn, workspace, change, None)?;
-        let mut new_augmented_edges_by_block_group = HashMap::new();
-        new_augmented_edges_by_block_group
-            .insert(change.region.block_group.id, new_augmented_edges.clone());
-        let mut new_accession_edges = HashMap::new();
-        if let Some(accession) = &change.path_accession {
-            new_accession_edges.insert(
-                (change.region.block_group.id, accession.clone()),
-                new_augmented_edges,
-            );
-        }
-        Self::persist_insert_changes(
-            conn,
-            new_augmented_edges_by_block_group,
-            new_accession_edges,
-        )
+    ) -> Result<Vec<AugmentedEdgeData>, BlockGroupError> {
+        let mut planned_edges =
+            Self::insert_changes(conn, workspace, core::slice::from_ref(change), None)?;
+        Ok(planned_edges
+            .pop()
+            .expect("should have edges for the one input change"))
     }
 
     #[cfg_attr(
@@ -1004,8 +1001,11 @@ impl BlockGroup {
 
         if change.block.sequence_start == change.block.sequence_end {
             // Deletion
-            let source_coordinate =
-                change.region.start - start_block.start + start_block.sequence_start;
+            let source_coordinate = if is_terminal(start_block.node_id) {
+                0
+            } else {
+                change.region.start - start_block.start + start_block.sequence_start
+            };
             let target_coordinate = change.region.end - end_block.start + end_block.sequence_start;
             let mut aug_edges = vec![];
             let new_edge = EdgeData {
@@ -1021,6 +1021,28 @@ impl BlockGroup {
                 chromosome_index: change.chromosome_index,
                 phased: change.phased,
             });
+
+            // If we have:
+            // start -> A -> B -> C -> end
+            // And we're deleting node C, we need to add an edge from B to the end node
+            if is_end_node(end_block.node_id)
+                && start_block.start == change.region.start
+                && !is_terminal(previous_start_blocks[0].node_id)
+            {
+                let previous_block = previous_start_blocks[0];
+                aug_edges.push(AugmentedEdgeData {
+                    edge_data: EdgeData {
+                        source_node_id: previous_block.node_id,
+                        source_coordinate: previous_block.sequence_end,
+                        source_strand: previous_block.strand,
+                        target_node_id: PATH_END_NODE_ID,
+                        target_coordinate: 0,
+                        target_strand: Strand::Forward,
+                    },
+                    chromosome_index: change.chromosome_index,
+                    phased: change.phased,
+                });
+            }
 
             // NOTE: If the deletion is happening at the very beginning of a path, we need to add
             // an edge from the dedicated start node to the end of the deletion, to indicate it's
@@ -1103,8 +1125,11 @@ impl BlockGroup {
             // doesn't affect sequence readouts, so it may not be worth it.
         } else {
             // Insertion/replacement
-            let insertion_start_coordinate =
-                change.region.start - start_block.start + start_block.sequence_start;
+            let insertion_start_coordinate = if is_terminal(start_block.node_id) {
+                0
+            } else {
+                change.region.start - start_block.start + start_block.sequence_start
+            };
             let new_start_edge = EdgeData {
                 source_node_id: start_block.node_id,
                 source_coordinate: insertion_start_coordinate,
@@ -1205,6 +1230,7 @@ impl BlockGroup {
         Ok(flatten_to_interval_tree(&graph, remove_ambiguous_positions))
     }
 
+    /// Loads the most recently created path from the selected graph view.
     pub fn get_current_path(
         conn: &GraphConnection,
         block_group_id: &HashId,
@@ -1217,7 +1243,7 @@ impl BlockGroup {
             .limit(1)
             .with_ref(history_ref);
         let paths = select.load()?;
-        paths.first().cloned().ok_or_else(|| {
+        paths.into_iter().next().ok_or_else(|| {
             BlockGroupError::QueryError(QueryError::ResultsNotFound(format!(
                 "No current path found for block group {block_group_id}"
             )))
@@ -1249,7 +1275,9 @@ impl BlockGroup {
         target_block_group_id: &HashId,
         create_terminal_edges: bool,
     ) -> Result<(), BlockGroupError> {
-        let current_graph = BlockGroup::get_graph(conn, workspace, source_block_group_id, None)?;
+        let mut current_graph =
+            BlockGroup::get_graph(conn, workspace, source_block_group_id, None)?;
+        Self::open_circular_graph(&mut current_graph);
         let start_node = current_graph
             .nodes()
             .find(|node| {
@@ -1313,7 +1341,7 @@ impl BlockGroup {
 
         let mut all_edges = subgraph_edge_inputs.clone();
 
-        if create_terminal_edges {
+        if create_terminal_edges && !is_start_node(start.block.node_id) {
             let new_start_edge = Edge::create(
                 conn,
                 PATH_START_NODE_ID,
@@ -1329,6 +1357,9 @@ impl BlockGroup {
                 chromosome_index: 0,
                 phased: 0,
             };
+            all_edges.push(new_start_edge_data);
+        }
+        if create_terminal_edges && !is_end_node(end.block.node_id) {
             let new_end_edge = Edge::create(
                 conn,
                 end.block.node_id,
@@ -1345,7 +1376,6 @@ impl BlockGroup {
                 phased: 0,
             };
 
-            all_edges.push(new_start_edge_data);
             all_edges.push(new_end_edge_data);
         }
 
@@ -1431,8 +1461,7 @@ mod tests {
                 path_end: end,
                 strand: Strand::Forward,
             };
-            let region =
-                ResolvedGenRegion::from_path(conn, block_group_id, &path, start, end).unwrap();
+            let region = ResolvedGenRegion::from_path(conn, &path, start, end).unwrap();
             let change = BlockGroupChange {
                 region,
                 path_accession: None,
@@ -2234,36 +2263,19 @@ mod tests {
                 .collect::<Vec<_>>(),
         )
         .unwrap();
-
-        let mut path_cache = PathCache::new(conn);
         let parent_a_path_len = parent_a_path.length(conn, None).unwrap();
         let parent_b_path_len = parent_b_path.length(conn, None).unwrap();
         let parent_b_alt_path_len = parent_b_alt_path.length(conn, None).unwrap();
-        BlockGroup::add_accession(
-            conn,
-            &parent_a_path,
-            "parent-a-acc",
-            0,
-            parent_a_path_len,
-            &mut path_cache,
-        )
-        .unwrap();
-        BlockGroup::add_accession(
-            conn,
-            &parent_b_path,
-            "parent-b-acc",
-            0,
-            parent_b_path_len,
-            &mut path_cache,
-        )
-        .unwrap();
+        BlockGroup::add_accession(conn, &parent_a_path, "parent-a-acc", 0, parent_a_path_len)
+            .unwrap();
+        BlockGroup::add_accession(conn, &parent_b_path, "parent-b-acc", 0, parent_b_path_len)
+            .unwrap();
         BlockGroup::add_accession(
             conn,
             &parent_b_alt_path,
             "parent-b-alt-acc",
             0,
             parent_b_alt_path_len,
-            &mut path_cache,
         )
         .unwrap();
 
@@ -2336,11 +2348,53 @@ mod tests {
     }
 
     #[test]
+    fn test_blockgroup_clone_preserves_path_creation_order() {
+        let conn = &get_connection(None).unwrap();
+        let (source_block_group_id, original_path) = setup_block_group(conn);
+        let edge_ids = Path::edge_ids_for_path(conn, &original_path.id, None);
+        Path::create(conn, "z-added-first", &source_block_group_id, &edge_ids)
+            .expect("should create the first additional source path");
+        Path::create(conn, "a-added-last", &source_block_group_id, &edge_ids)
+            .expect("should create the last additional source path");
+        let source_path_names = Path::select(conn)
+            .block_group_id(source_block_group_id)
+            .order_by(crate::path::PathSelect::CreatedOn, Direction::Asc)
+            .order_by(crate::path::PathSelect::Id, Direction::Asc)
+            .load()
+            .expect("should load source paths in creation order")
+            .into_iter()
+            .map(|path| path.name)
+            .collect::<Vec<_>>();
+
+        Sample::get_or_create(
+            conn,
+            NewSample {
+                name: "child",
+                ..Default::default()
+            },
+        )
+        .expect("should create the child sample");
+        let child_block_group_id =
+            get_single_bg_id(conn, "test", "child", "chr1", vec!["test".to_string()]);
+
+        let child_path_names = Path::select(conn)
+            .block_group_id(child_block_group_id)
+            .order_by(crate::path::PathSelect::CreatedOn, Direction::Asc)
+            .order_by(crate::path::PathSelect::Id, Direction::Asc)
+            .load()
+            .expect("should load child paths in creation order")
+            .into_iter()
+            .map(|path| path.name)
+            .collect::<Vec<_>>();
+
+        assert_eq!(child_path_names, source_path_names);
+    }
+
+    #[test]
     fn test_blockgroup_clone_does_not_copy_accessions() {
         let conn = &get_connection(None).unwrap();
         let (_bg_1, path) = setup_block_group(conn);
-        let mut path_cache = PathCache::new(conn);
-        let acc_1 = BlockGroup::add_accession(conn, &path, "test", 3, 7, &mut path_cache).unwrap();
+        let acc_1 = BlockGroup::add_accession(conn, &path, "test", 3, 7).unwrap();
         assert_eq!(
             Accession::select(conn)
                 .name("test")
@@ -2379,10 +2433,8 @@ mod tests {
     fn test_accession_end_coordinate_is_not_included() {
         let conn = &get_connection(None).unwrap();
         let (_block_group_id, path) = setup_block_group(conn);
-        let mut path_cache = PathCache::new(conn);
 
-        let accession =
-            BlockGroup::add_accession(conn, &path, "test", 3, 10, &mut path_cache).unwrap();
+        let accession = BlockGroup::add_accession(conn, &path, "test", 3, 10).unwrap();
         let nodes = Accession::get_nodes_by_id(conn, &accession.id, None);
 
         assert_eq!(accession.length(conn).unwrap(), 7);
@@ -2396,10 +2448,7 @@ mod tests {
     fn insert_accession_change_get_all() {
         let conn = get_connection(None).unwrap();
         let (block_group_id, path) = setup_block_group(&conn);
-        let mut path_cache = PathCache::new(&conn);
-        let accession =
-            BlockGroup::add_accession(&conn, &path, "test-accession", 10, 30, &mut path_cache)
-                .unwrap();
+        let accession = BlockGroup::add_accession(&conn, &path, "test-accession", 10, 30).unwrap();
         let insert_sequence = Sequence::new()
             .sequence_type("DNA")
             .sequence("NNNN")
@@ -2446,10 +2495,7 @@ mod tests {
     fn insert_annotation_change_get_all() {
         let conn = get_connection(None).unwrap();
         let (block_group_id, path) = setup_block_group(&conn);
-        let mut path_cache = PathCache::new(&conn);
-        let accession =
-            BlockGroup::add_accession(&conn, &path, "test-accession", 10, 30, &mut path_cache)
-                .unwrap();
+        let accession = BlockGroup::add_accession(&conn, &path, "test-accession", 10, 30).unwrap();
         let annotation =
             ModelAnnotation::get_or_create(&conn, "gene-1", "track-1", &accession.id, None)
                 .unwrap();
@@ -2515,7 +2561,7 @@ mod tests {
             path_end: 15,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 7, 15).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 7, 15).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -2553,7 +2599,7 @@ mod tests {
             strand: Strand::Forward,
         };
 
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 19, 31).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 19, 31).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -2596,7 +2642,7 @@ mod tests {
             path_end: 15,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 7, 15).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 7, 15).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -2638,7 +2684,7 @@ mod tests {
             path_end: 15,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 15, 15).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 15, 15).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -2680,7 +2726,7 @@ mod tests {
             path_end: 17,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 12, 17).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 12, 17).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -2722,7 +2768,7 @@ mod tests {
             path_end: 10,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 10, 10).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 10, 10).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -2764,7 +2810,7 @@ mod tests {
             path_end: 9,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 9, 9).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 9, 9).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -2806,7 +2852,7 @@ mod tests {
             path_end: 20,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 10, 20).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 10, 20).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -2848,7 +2894,7 @@ mod tests {
             path_end: 25,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 15, 25).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 15, 25).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -2890,7 +2936,7 @@ mod tests {
             path_end: 35,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 5, 35).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 5, 35).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -2933,7 +2979,7 @@ mod tests {
             strand: Strand::Forward,
         };
 
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 19, 31).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 19, 31).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -2976,7 +3022,7 @@ mod tests {
             path_end: 15,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 7, 15).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 7, 15).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -3029,7 +3075,7 @@ mod tests {
             path_end: 0,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 0, 0).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 0, 0).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -3071,7 +3117,7 @@ mod tests {
             path_end: 0,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 0, 0).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 0, 0).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -3113,7 +3159,7 @@ mod tests {
             path_end: 40,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 40, 40).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 40, 40).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -3155,7 +3201,7 @@ mod tests {
             path_end: 11,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 10, 11).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 10, 11).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -3197,7 +3243,7 @@ mod tests {
             path_end: 20,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 19, 20).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 19, 20).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -3239,7 +3285,7 @@ mod tests {
             path_end: 1,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 0, 1).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 0, 1).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -3281,7 +3327,7 @@ mod tests {
             path_end: 40,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 35, 40).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 35, 40).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -3306,7 +3352,7 @@ mod tests {
     #[test]
     fn error_on_out_of_bounds_change() {
         let conn = get_connection(None).unwrap();
-        let (block_group_id, path) = setup_block_group(&conn);
+        let (_block_group_id, path) = setup_block_group(&conn);
         let deletion_sequence = Sequence::new()
             .sequence_type("DNA")
             .sequence("")
@@ -3323,8 +3369,7 @@ mod tests {
             path_end: 400,
             strand: Strand::Forward,
         };
-        let after_end_region =
-            ResolvedGenRegion::from_path(&conn, block_group_id, &path, 350, 400).unwrap();
+        let after_end_region = ResolvedGenRegion::from_path(&conn, &path, 350, 400).unwrap();
         let after_end_change = BlockGroupChange {
             region: after_end_region,
             path_accession: None,
@@ -3333,8 +3378,7 @@ mod tests {
             phased: 0,
             preserve_edge: true,
         };
-        let before_start_region =
-            ResolvedGenRegion::from_path(&conn, block_group_id, &path, -300, 400).unwrap();
+        let before_start_region = ResolvedGenRegion::from_path(&conn, &path, -300, 400).unwrap();
         let before_start_change = BlockGroupChange {
             region: before_start_region,
             path_accession: None,
@@ -3369,7 +3413,7 @@ mod tests {
             path_end: 12,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 10, 12).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 10, 12).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -3411,7 +3455,7 @@ mod tests {
             path_end: 20,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(&conn, block_group_id, &path, 18, 20).unwrap();
+        let region = ResolvedGenRegion::from_path(&conn, &path, 18, 20).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -3658,7 +3702,7 @@ mod tests {
             path_end: 15,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(conn, new_bg_id, &new_path[0], 7, 15).unwrap();
+        let region = ResolvedGenRegion::from_path(conn, &new_path[0], 7, 15).unwrap();
         let change = BlockGroupChange {
             region,
             path_accession: None,
@@ -4037,6 +4081,64 @@ mod tests {
             sequence::Sequence,
             test_helpers::{get_connection, setup_block_group},
         };
+
+        #[test]
+        fn test_derive_subgraph_prefix_and_suffix_skip_terminal_self_loops() {
+            let conn = &get_connection(None).expect("should open test database");
+            let (source_id, path) = setup_block_group(conn);
+            let intervals = path.intervaltree(conn).expect("should index the path");
+            // Cut halfway through the second node, at path coordinate 15.
+            let cut = intervals
+                .query_point(15)
+                .next()
+                .expect("should find the cut")
+                .value;
+            let terminal = |node_id| NodeIntervalBlock {
+                node_id,
+                start: 0,
+                end: 0,
+                sequence_start: 0,
+                sequence_end: 0,
+                strand: Strand::Forward,
+            };
+            let start = terminal(PATH_START_NODE_ID);
+            let end = terminal(PATH_END_NODE_ID);
+
+            for (name, left, right, expected) in [
+                ("prefix", (&start, 0), (&cut, 5), "AAAAAAAAAATTTTT"),
+                ("suffix", (&cut, 5), (&end, 0), "TTTTTCCCCCCCCCCGGGGGGGGGG"),
+            ] {
+                let child = create_bg(conn, "test", "test", name);
+                BlockGroup::derive_subgraph(
+                    conn,
+                    test_workspace(),
+                    &source_id,
+                    SubgraphBoundary {
+                        block: left.0,
+                        sequence_coordinate: left.1,
+                    },
+                    SubgraphBoundary {
+                        block: right.0,
+                        sequence_coordinate: right.1,
+                    },
+                    &child.id,
+                    true,
+                )
+                .expect("should derive a partial graph");
+
+                let edges = BlockGroupEdge::edges_for_block_group(conn, &child.id, None);
+                assert!(
+                    edges
+                        .iter()
+                        .all(|edge| edge.edge.source_node_id != edge.edge.target_node_id),
+                    "{name} should have no self-loops"
+                );
+                let sequences =
+                    BlockGroup::get_all_sequences(conn, test_workspace(), &child.id, false)
+                        .expect("should traverse the derived graph");
+                assert_eq!(sequences, HashSet::from([expected.to_owned()]), "{name}");
+            }
+        }
 
         #[test]
         fn test_derive_subgraph_one_insertion() {
@@ -4714,15 +4816,14 @@ mod tests {
         }
     }
 
-    fn insert_test_edit(
+    fn build_test_edit(
         conn: &GraphConnection,
-        block_group_id: HashId,
         path: &Path,
         start: i64,
         end: i64,
         bases: &str,
         preserve_edge: bool,
-    ) {
+    ) -> BlockGroupChange {
         let (node_id, length) = if bases.is_empty() {
             (HashId::convert_str(""), 0)
         } else {
@@ -4748,15 +4849,26 @@ mod tests {
             path_end: end,
             strand: Strand::Forward,
         };
-        let region = ResolvedGenRegion::from_path(conn, block_group_id, path, start, end).unwrap();
-        let change = BlockGroupChange {
+        let region = ResolvedGenRegion::from_path(conn, path, start, end).unwrap();
+        BlockGroupChange {
             region,
             path_accession: None,
             block,
             chromosome_index: NO_CHROMOSOME_INDEX,
             phased: 0,
             preserve_edge,
-        };
+        }
+    }
+
+    fn insert_test_edit(
+        conn: &GraphConnection,
+        path: &Path,
+        start: i64,
+        end: i64,
+        bases: &str,
+        preserve_edge: bool,
+    ) {
+        let change = build_test_edit(conn, path, start, end, bases, preserve_edge);
         BlockGroup::insert_change(conn, test_workspace(), &change).unwrap();
     }
 
@@ -4780,8 +4892,8 @@ mod tests {
         ] {
             let conn = &get_connection(None).unwrap();
             let (block_group_id, path) = setup_block_group(conn);
-            insert_test_edit(conn, block_group_id, &path, 8, 12, "", true);
-            insert_test_edit(conn, block_group_id, &path, start, end, bases, true);
+            insert_test_edit(conn, &path, 8, 12, "", true);
+            insert_test_edit(conn, &path, start, end, bases, true);
 
             let sequences =
                 BlockGroup::get_all_sequences(conn, test_workspace(), &block_group_id, true)
@@ -4840,7 +4952,7 @@ mod tests {
             );
             alternatives.push(bases);
         }
-        insert_test_edit(conn, block_group_id, &path, 10, 12, "", true);
+        insert_test_edit(conn, &path, 10, 12, "", true);
 
         let sequences =
             BlockGroup::get_all_sequences(conn, test_workspace(), &block_group_id, true).unwrap();
@@ -4871,8 +4983,8 @@ mod tests {
     fn test_second_insertion_at_one_point_goes_in_front_of_the_first() {
         let conn = &get_connection(None).unwrap();
         let (block_group_id, path) = setup_block_group(conn);
-        insert_test_edit(conn, block_group_id, &path, 10, 10, "GG", true);
-        insert_test_edit(conn, block_group_id, &path, 10, 10, "CC", true);
+        insert_test_edit(conn, &path, 10, 10, "GG", true);
+        insert_test_edit(conn, &path, 10, 10, "CC", true);
 
         let sequences =
             BlockGroup::get_all_sequences(conn, test_workspace(), &block_group_id, true).unwrap();
@@ -4901,15 +5013,7 @@ mod tests {
                 let conn = &get_connection(None).unwrap();
                 let (block_group_id, path) = setup_block_group(conn);
                 for (start, end, bases, preserve_edge) in edits {
-                    insert_test_edit(
-                        conn,
-                        block_group_id,
-                        &path,
-                        start,
-                        end,
-                        bases,
-                        preserve_edge,
-                    );
+                    insert_test_edit(conn, &path, start, end, bases, preserve_edge);
                 }
 
                 let sequences =
@@ -4929,7 +5033,7 @@ mod tests {
     fn test_homozygous_edit_retires_the_replaced_edge() {
         let conn = &get_connection(None).unwrap();
         let (block_group_id, path) = setup_block_group(conn);
-        insert_test_edit(conn, block_group_id, &path, 10, 12, "NNNN", false);
+        insert_test_edit(conn, &path, 10, 12, "NNNN", false);
 
         let sequences =
             BlockGroup::get_all_sequences(conn, test_workspace(), &block_group_id, true).unwrap();
@@ -4954,15 +5058,7 @@ mod tests {
             let conn = &get_connection(None).unwrap();
             let (block_group_id, path) = setup_block_group(conn);
             for (start, end, bases, preserve_edge) in edits {
-                insert_test_edit(
-                    conn,
-                    block_group_id,
-                    &path,
-                    start,
-                    end,
-                    bases,
-                    preserve_edge,
-                );
+                insert_test_edit(conn, &path, start, end, bases, preserve_edge);
             }
 
             let sequences =
@@ -5009,7 +5105,7 @@ mod tests {
         for ((start, end), deleted) in [(0, 2), (38, 40)].into_iter().zip(expected_deleted) {
             let conn = &get_connection(None).unwrap();
             let (block_group_id, path) = setup_block_group(conn);
-            insert_test_edit(conn, block_group_id, &path, start, end, "", true);
+            insert_test_edit(conn, &path, start, end, "", true);
 
             let sequences =
                 BlockGroup::get_all_sequences(conn, test_workspace(), &block_group_id, true)
@@ -5038,7 +5134,7 @@ mod tests {
         ] {
             let conn = &get_connection(None).unwrap();
             let (block_group_id, path) = setup_block_group(conn);
-            insert_test_edit(conn, block_group_id, &path, position, position, "GG", true);
+            insert_test_edit(conn, &path, position, position, "GG", true);
 
             let sequences =
                 BlockGroup::get_all_sequences(conn, test_workspace(), &block_group_id, true)
@@ -5049,6 +5145,111 @@ mod tests {
                 "{position}"
             );
         }
+    }
+
+    // Deleting the first two bases adds a route from START at coordinate 0.
+    // [START] --+--> [AA] --+--> [AAAAAAAA] --> ...
+    //           +----------+
+    #[test]
+    fn test_prefix_deletion_uses_zero_coordinate_for_start_marker() {
+        let conn = &get_connection(None).unwrap();
+        let (_, path) = setup_block_group(conn);
+        let change = build_test_edit(conn, &path, 0, 2, "", true);
+        let edges = BlockGroup::insert_change(conn, test_workspace(), &change).unwrap();
+        let marker_edges: Vec<_> = edges
+            .iter()
+            .map(|edge| &edge.edge_data)
+            .filter(|edge| edge.source_node_id == PATH_START_NODE_ID)
+            .collect();
+
+        assert!(!marker_edges.is_empty());
+        assert!(marker_edges.iter().all(|edge| edge.source_coordinate == 0));
+    }
+
+    // Both edits use the same [GGG] node. The returned edges should be for the prefix splice.
+    // Earlier edit  ... --> [TT] --> [GGG] --> [TTTTTT] --> ...
+    // Prefix splice [START:0] -----> [GGG] --> [AAAAAAAA] --> ...
+    #[test]
+    fn test_prefix_replacement_returns_only_valid_persisted_splice_edges() {
+        let conn = &get_connection(None).unwrap();
+        let (block_group_id, path) = setup_block_group(conn);
+        let earlier_change = build_test_edit(conn, &path, 12, 14, "GGG", true);
+        BlockGroup::insert_change(conn, test_workspace(), &earlier_change).unwrap();
+        let mut change = build_test_edit(conn, &path, 0, 2, "GGG", false);
+        change.block.node_id = earlier_change.block.node_id;
+        let edges = BlockGroup::insert_change(conn, test_workspace(), &change).unwrap();
+        let path_edges = Path::edges_for_path(conn, &path.id, None);
+        let incoming = EdgeData {
+            source_node_id: PATH_START_NODE_ID,
+            source_coordinate: 0,
+            source_strand: Strand::Forward,
+            target_node_id: change.block.node_id,
+            target_coordinate: 0,
+            target_strand: Strand::Forward,
+        };
+        let outgoing = EdgeData {
+            source_node_id: change.block.node_id,
+            source_coordinate: 3,
+            source_strand: Strand::Forward,
+            target_node_id: path_edges[0].target_node_id,
+            target_coordinate: 2,
+            target_strand: Strand::Forward,
+        };
+        let splice_edges: HashSet<_> = edges
+            .iter()
+            .map(|edge| edge.edge_data)
+            .filter(|edge| {
+                edge.target_node_id == change.block.node_id
+                    || edge.source_node_id == change.block.node_id
+            })
+            .collect();
+        assert_eq!(splice_edges, HashSet::from([incoming, outgoing]));
+
+        let persisted = BlockGroupEdge::edges_for_block_group(conn, &block_group_id, None);
+        assert!(splice_edges.iter().all(|splice| {
+            persisted
+                .iter()
+                .any(|edge| edge.edge.id == splice.id_hash())
+        }));
+    }
+
+    // Deleting 20..40 adds a direct edge from the last retained block to END.
+    // ... --> [TTTTTTTTTT] --+--> [CCCCCCCCCC] --> [GGGGGGGGGG] --+--> [END]
+    //                       +-----------------------------------+
+    #[test]
+    fn test_suffix_deletion_at_junction_connects_upstream_block_to_end() {
+        let conn = &get_connection(None).unwrap();
+        let (block_group_id, path) = setup_block_group(conn);
+        let change = build_test_edit(conn, &path, 20, 40, "", true);
+        let edges = BlockGroup::insert_change(conn, test_workspace(), &change).unwrap();
+        let path_edges = Path::edges_for_path(conn, &path.id, None);
+        let junction = &path_edges[2];
+        let upstream_to_end = EdgeData {
+            source_node_id: junction.source_node_id,
+            source_coordinate: junction.source_coordinate,
+            source_strand: junction.source_strand,
+            target_node_id: PATH_END_NODE_ID,
+            target_coordinate: 0,
+            target_strand: Strand::Forward,
+        };
+        let downstream_to_end = EdgeData {
+            source_node_id: junction.target_node_id,
+            source_coordinate: junction.target_coordinate,
+            source_strand: junction.target_strand,
+            ..upstream_to_end
+        };
+        let terminal_edges = edges
+            .iter()
+            .map(|edge| edge.edge_data)
+            .filter(|edge| edge.target_node_id == PATH_END_NODE_ID)
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            terminal_edges,
+            HashSet::from([downstream_to_end, upstream_to_end])
+        );
+        let sequences =
+            BlockGroup::get_all_sequences(conn, test_workspace(), &block_group_id, true).unwrap();
+        assert!(sequences.contains("AAAAAAAAAATTTTTTTTTT"));
     }
 
     #[test]

@@ -15,8 +15,9 @@
 //! contents live in the workspace asset store or remote object storage addressed by the URI.
 
 use std::{
-    io::{self, BufReader},
-    path::Path,
+    fs,
+    io::{self, BufReader, Read},
+    path::{Path, PathBuf},
 };
 
 use gen_core::{DoltHashId, HashId, Sha256Hash, Workspace, calculate_hash};
@@ -70,6 +71,28 @@ pub struct OperationFileInfo {
     pub checksum: Option<Sha256Hash>,
     #[serde(default)]
     pub materialized_checksum: Option<Sha256Hash>,
+}
+
+/// Describes a file source that can be prepared as a content-addressed operation asset.
+pub enum FileSource {
+    /// A classified stream that will be archived with the existing BGZF staging path.
+    Reader {
+        /// Stream containing the source bytes.
+        reader: Box<dyn Read>,
+        /// Compression format already detected for the source stream.
+        compression: CompressionType,
+        /// Expected SHA-256 of the original source bytes, if supplied by the caller.
+        checksum_override: Option<Sha256Hash>,
+    },
+    /// A finalized BGZF file with checksums calculated while it was produced.
+    StagedBgzf {
+        /// Path to the staged BGZF file.
+        path: PathBuf,
+        /// SHA-256 of the exact compressed BGZF bytes.
+        archive_checksum: Sha256Hash,
+        /// SHA-256 of the decoded BGZF content.
+        materialized_checksum: Sha256Hash,
+    },
 }
 
 impl OperationFile {
@@ -214,9 +237,21 @@ pub fn commit_operation_summary(
     context: &DbContext,
     operation_summary: &OperationSummary,
 ) -> Result<DoltHashId, OperationError> {
-    let workspace = context.workspace();
+    record_operation_summary(context, operation_summary)?;
     let graph_conn = context.graph().conn();
     let history_store = DoltHistoryStore::new_with_config(graph_conn, context.config().conn());
+    history_store
+        .commit_all(&operation_summary.summary)
+        .map_err(OperationError::from)
+}
+
+/// Records operation metadata and links its prepared assets.
+pub fn record_operation_summary(
+    context: &DbContext,
+    operation_summary: &OperationSummary,
+) -> Result<(), OperationError> {
+    let workspace = context.workspace();
+    let graph_conn = context.graph().conn();
     let operation_info = &operation_summary.operation_info;
 
     if !is_current_branch_dirty(graph_conn)? {
@@ -249,8 +284,7 @@ pub fn commit_operation_summary(
         &prepared_assets,
     )?;
 
-    let commit_result = history_store.commit_all(&operation_summary.summary);
-    commit_result.map_err(OperationError::from)
+    Ok(())
 }
 
 #[cfg_attr(
@@ -301,13 +335,13 @@ pub(crate) fn track_asset_refs(
 )]
 /// Records files used by an operation, retaining local content and preserving remote URIs.
 ///
-/// Checksum overrides are propagated from callers that already streamed remote content, avoiding
+/// Checksum overrides let callers reuse checksums calculated while streaming remote content, avoiding
 /// a credentials-dependent read whose only purpose would be hashing.
 pub fn add_files_operation(
     context: &DbContext,
     files: &[OperationFile],
     message: Option<&str>,
-) -> Result<DoltHashId, AddFilesOperationError> {
+) -> Result<OperationSummary, AddFilesOperationError> {
     let workspace = context.workspace();
     let graph_conn = context.graph().conn();
 
@@ -373,6 +407,7 @@ pub fn add_files_operation(
             )
         })
         .collect::<Vec<_>>();
+    let changes_before = graph_conn.total_changes();
     track_asset_refs(
         graph_conn,
         Some(&log_id),
@@ -380,16 +415,20 @@ pub fn add_files_operation(
         &summary,
         &asset_refs,
     )?;
-    let history_store = DoltHistoryStore::new_with_config(graph_conn, context.config().conn());
-    if history_store.status()?.is_empty() {
+    if graph_conn.total_changes() == changes_before {
         return Err(AddFilesOperationError::OperationError(
             OperationError::NoChanges,
         ));
     }
 
-    history_store
-        .commit_all(&summary)
-        .map_err(AddFilesOperationError::from)
+    Ok(OperationSummary::new(
+        OperationInfo {
+            files: files.to_vec(),
+            description: OperationKind::AddFile.as_str().to_string(),
+        },
+        summary,
+    )
+    .with_prepared_asset_refs(asset_refs))
 }
 
 pub fn calculate_file_checksum<P: AsRef<Path>>(file_path: P) -> Result<Sha256Hash, std::io::Error> {
@@ -456,13 +495,16 @@ impl FileAddition {
             let source_reader = asset_uri.reader(workspace)?;
             let (compression_type, replayed_reader) =
                 CompressionType::sniff(source_reader).map_err(FileAdditionError::FileReadError)?;
-            return Self::prepare_from_reader(
+            return Self::prepare_from_source(
                 workspace,
                 file_path,
                 file_type,
-                replayed_reader,
-                compression_type,
-                checksum_override,
+                FileSource::Reader {
+                    reader: Box::new(replayed_reader),
+                    compression: compression_type,
+                    checksum_override,
+                },
+                false,
             );
         }
 
@@ -481,17 +523,17 @@ impl FileAddition {
         })
     }
 
-    /// Stores an asset from a source stream that has already been classified.
+    /// Prepares a source as a retained BGZF asset.
     ///
-    /// Streaming importers can inspect a bounded prefix once, then send the replayed reader through
-    /// the same content-addressed archive path used by ordinary local preparation.
-    pub fn prepare_from_reader(
+    /// Reader sources use the established streaming archive path. For staged BGZF sources,
+    /// Staged BGZF files are moved when `move_file` is true and copied otherwise. Reader sources
+    /// always use the streaming archive path regardless of `move_file`.
+    pub fn prepare_from_source(
         workspace: &Workspace,
         source_uri: &str,
         file_type: FileTypes,
-        reader: impl io::Read + 'static,
-        compression_type: CompressionType,
-        source_checksum_override: Option<Sha256Hash>,
+        source: FileSource,
+        move_file: bool,
     ) -> Result<FileAddition, FileAdditionError> {
         if LocalAssetUri::is_index_path(source_uri) {
             return Err(FileAdditionError::FileReadError(io::Error::new(
@@ -500,24 +542,59 @@ impl FileAddition {
             )));
         }
 
-        let (archive_checksum, source_checksum) = stage_bgzf_asset_copy(
-            workspace,
-            file_type,
-            reader,
-            compression_type,
-            source_checksum_override,
-        )
-        .map_err(|error| match error {
-            FileAdditionError::ChecksumError(message) => {
-                FileAdditionError::ChecksumError(format!("{message}: {source_uri}"))
+        let (archive_checksum, materialized_checksum, staged_path) = match source {
+            FileSource::Reader {
+                reader,
+                compression,
+                checksum_override,
+            } => {
+                let (archive_checksum, source_checksum) = stage_bgzf_asset_copy(
+                    workspace,
+                    file_type,
+                    reader,
+                    compression,
+                    checksum_override,
+                )
+                .map_err(|error| match error {
+                    FileAdditionError::ChecksumError(message) => {
+                        FileAdditionError::ChecksumError(format!("{message}: {source_uri}"))
+                    }
+                    error => error,
+                })?;
+                let materialized_checksum =
+                    (compression == CompressionType::Plain).then_some(source_checksum);
+                (archive_checksum, materialized_checksum, None)
             }
-            error => error,
-        })?;
-        let repo_root = workspace.repo_root()?;
-        let asset_path = workspace.asset_dir()?.join(format!(
+            FileSource::StagedBgzf {
+                path,
+                archive_checksum,
+                materialized_checksum,
+            } => (archive_checksum, Some(materialized_checksum), Some(path)),
+        };
+
+        let asset_dir = workspace.asset_dir()?;
+        let asset_path = asset_dir.join(format!(
             "{archive_checksum}.{}.bgz",
             FileTypes::suffix(file_type)
         ));
+        if let Some(staged_path) = staged_path {
+            fs::create_dir_all(&asset_dir).map_err(FileAdditionError::FileReadError)?;
+            let same_asset_path = staged_path == asset_path
+                || (asset_path.exists()
+                    && fs::canonicalize(&staged_path).map_err(FileAdditionError::FileReadError)?
+                        == fs::canonicalize(&asset_path)
+                            .map_err(FileAdditionError::FileReadError)?);
+            if !same_asset_path {
+                if move_file {
+                    fs::rename(staged_path, &asset_path)
+                        .map_err(FileAdditionError::FileReadError)?;
+                } else {
+                    fs::copy(staged_path, &asset_path).map_err(FileAdditionError::FileReadError)?;
+                }
+            }
+        }
+
+        let repo_root = workspace.repo_root()?;
         let relative_path = asset_path
             .strip_prefix(&repo_root)
             .map_err(|_| FileAdditionError::PathOutsideRepo {
@@ -527,8 +604,6 @@ impl FileAddition {
             .to_string_lossy();
         let stored_asset_uri = LocalAssetUri::asset_uri(&relative_path);
         let checksum = Some(archive_checksum);
-        let materialized_checksum =
-            (compression_type == CompressionType::Plain).then_some(source_checksum);
 
         Ok(FileAddition {
             id: LocalAssetUri::generate_file_addition_id(checksum.as_ref(), &stored_asset_uri),
@@ -786,6 +861,12 @@ pub struct RemoteOperationRecord {
     pub to_commit: Option<DoltHashId>,
     /// GenHub push lease retained by a pending operation.
     pub transfer_id: Option<Uuid>,
+    /// Client-owned session UUID for the intended graph publication scope.
+    pub push_session_id: Option<Uuid>,
+    /// Target commit selected for the intended session, distinct from the last published commit.
+    pub push_session_target_commit: Option<DoltHashId>,
+    /// Whether the intended session may overwrite a divergent remote branch.
+    pub push_session_force: Option<bool>,
     /// Unix timestamp after which GenHub will reject the retained push lease.
     pub transfer_expires_at: Option<i64>,
     /// Time at which the operation began.
@@ -832,16 +913,18 @@ impl RemoteOperationRecord {
                 |row| row.get::<_, DoltHashId>(0),
             )
             .optional()?;
+        let push_session_id = (operation == RemoteOperationKind::Push).then(Uuid::new_v4);
         conn.execute(
             "INSERT INTO remote_operations \
-             (remote_name, branch_name, operation, from_commit, assets_transfer_checkpoint) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+             (remote_name, branch_name, operation, from_commit, assets_transfer_checkpoint, push_session_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 remote_name,
                 branch_name,
                 operation.as_str(),
                 from_commit,
-                assets_transfer_checkpoint
+                assets_transfer_checkpoint,
+                push_session_id
             ],
         )?;
         Self::select(conn)
@@ -856,6 +939,84 @@ impl RemoteOperationRecord {
                 }
             })?
             .ok_or(rusqlite::Error::QueryReturnedNoRows)
+    }
+
+    /// Persists the graph session's intended publication scope before opening its remote server.
+    ///
+    /// Keeping the intended destination separate from the published destination lets retries reuse
+    /// one UUID while a newer graph is still uploading. Rotating that UUID clears the retired
+    /// session's lease but preserves the last published destination and asset checkpoint, so a
+    /// same-commit force change cannot mistake the prior publication for the new session.
+    pub fn prepare_push_session(
+        &mut self,
+        conn: &ConfigConnection,
+        destination: &DoltHashId,
+        force: bool,
+    ) -> SQLResult<()> {
+        let replacement_session_id = Uuid::new_v4();
+        let (push_session_id, transfer_id, transfer_expires_at) = conn.query_row(
+            "UPDATE remote_operations \
+             SET push_session_id = CASE \
+                 WHEN push_session_target_commit = ?1 AND push_session_force = ?2 \
+                     THEN push_session_id \
+                 WHEN push_session_target_commit IS NULL AND push_session_force IS NULL \
+                     AND to_commit IS NULL \
+                     THEN push_session_id \
+                 ELSE ?3 \
+             END, transfer_id = CASE \
+                 WHEN push_session_target_commit = ?1 AND push_session_force = ?2 \
+                     THEN transfer_id \
+                 ELSE NULL \
+             END, transfer_expires_at = CASE \
+                 WHEN push_session_target_commit = ?1 AND push_session_force = ?2 \
+                     THEN transfer_expires_at \
+                 ELSE NULL \
+             END, push_session_target_commit = ?1, push_session_force = ?2 \
+             WHERE id = ?4 AND operation = 'push' \
+               AND completed_at IS NULL AND failed_at IS NULL \
+             RETURNING push_session_id, transfer_id, transfer_expires_at",
+            params![destination, force, replacement_session_id, self.id],
+            |row| {
+                Ok((
+                    row.get::<_, Uuid>(0)?,
+                    row.get::<_, Option<Uuid>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            },
+        )?;
+        self.push_session_id = Some(push_session_id);
+        self.push_session_target_commit = Some(*destination);
+        self.push_session_force = Some(force);
+        self.transfer_id = transfer_id;
+        self.transfer_expires_at = transfer_expires_at;
+        Ok(())
+    }
+
+    /// Replaces a confirmed stale graph session and clears only its unpublished graph lease.
+    ///
+    /// The asset checkpoint and operation history remain attached to this push so the next graph
+    /// session can resume the same operation.
+    pub fn reset_stale_push_session(
+        &mut self,
+        conn: &ConfigConnection,
+        push_session_id: Uuid,
+    ) -> SQLResult<()> {
+        let updated = conn.execute(
+            "UPDATE remote_operations \
+             SET push_session_id = ?1, to_commit = NULL, transfer_id = NULL, \
+                 transfer_expires_at = NULL \
+             WHERE id = ?2 AND operation = 'push' \
+               AND completed_at IS NULL AND failed_at IS NULL",
+            params![push_session_id, self.id],
+        )?;
+        if updated != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        self.push_session_id = Some(push_session_id);
+        self.to_commit = None;
+        self.transfer_id = None;
+        self.transfer_expires_at = None;
+        Ok(())
     }
 
     /// Records the desired end commit an operation is tracking.
@@ -895,14 +1056,27 @@ impl RemoteOperationRecord {
         transfer_id: Uuid,
         transfer_expires_at: i64,
     ) -> SQLResult<()> {
-        conn.execute(
+        let updated = conn.execute(
             "UPDATE remote_operations \
-             SET to_commit = ?1, transfer_id = ?2, transfer_expires_at = ?3 WHERE id = ?4",
+             SET to_commit = ?1, transfer_id = ?2, transfer_expires_at = ?3, \
+                 push_session_target_commit = COALESCE(push_session_target_commit, ?1), \
+                 push_session_force = COALESCE(push_session_force, 0) \
+             WHERE id = ?4 AND operation = 'push' AND push_session_id IS NOT NULL \
+               AND (push_session_target_commit IS NULL OR push_session_target_commit = ?1)",
             params![to_commit, transfer_id, transfer_expires_at, self.id],
         )?;
+        if updated != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         self.to_commit = Some(*to_commit);
         self.transfer_id = Some(transfer_id);
         self.transfer_expires_at = Some(transfer_expires_at);
+        if self.push_session_target_commit.is_none() {
+            self.push_session_target_commit = Some(*to_commit);
+        }
+        if self.push_session_force.is_none() {
+            self.push_session_force = Some(false);
+        }
         Ok(())
     }
 
@@ -1063,6 +1237,7 @@ mod tests {
     use super::*;
     use crate::{
         assets::{AssetRef, AssetRole, OperationAsset, OperationLog},
+        collection::Collection,
         file_types::FileTypes,
         history::{HistoryStore, dolt::DoltHistoryStore},
         test_helpers::setup_gen,
@@ -1356,6 +1531,18 @@ mod tests {
                 None,
             )
             .expect("should begin push operation");
+            let push_session_id = operation
+                .push_session_id
+                .expect("should allocate a stable push session UUID");
+            let pending_resume = RemoteOperationRecord::begin_or_resume(
+                config,
+                "origin",
+                "main",
+                RemoteOperationKind::Push,
+                None,
+            )
+            .expect("should resume push session before graph publication");
+            assert_eq!(pending_resume.push_session_id, Some(push_session_id));
             operation
                 .set_push_destination(
                     config,
@@ -1377,12 +1564,195 @@ mod tests {
             assert_eq!(resumed.to_commit.as_ref(), Some(&destination_commit));
             assert_eq!(resumed.transfer_id, Some(transfer_id));
             assert_eq!(resumed.transfer_expires_at, Some(transfer_expires_at));
+            assert_eq!(resumed.push_session_id, Some(push_session_id));
+            assert_eq!(resumed.push_session_target_commit, Some(destination_commit));
+            assert_eq!(resumed.push_session_force, Some(false));
+            let replacement_session_id = Uuid::new_v4();
             resumed
                 .advance_assets_transfer_checkpoint(config, &destination_commit)
-                .expect("should record completed push assets");
+                .expect("should retain the same operation asset checkpoint");
+            resumed
+                .reset_stale_push_session(config, replacement_session_id)
+                .expect("should replace a server-confirmed stale graph session");
+            assert_ne!(resumed.push_session_id, Some(push_session_id));
+            assert_eq!(resumed.to_commit, None);
+            assert_eq!(resumed.transfer_id, None);
+            assert_eq!(resumed.transfer_expires_at, None);
+            assert_eq!(resumed.push_session_target_commit, Some(destination_commit));
+            assert_eq!(resumed.push_session_force, Some(false));
+            assert_eq!(
+                resumed.assets_transfer_checkpoint.as_ref(),
+                Some(&destination_commit),
+                "stale graph recovery should preserve the in-flight operation's asset history"
+            );
+            resumed
+                .set_push_destination(
+                    config,
+                    &destination_commit,
+                    transfer_id,
+                    transfer_expires_at,
+                )
+                .expect("should record the replacement graph session after it is published");
             resumed
                 .complete(config)
                 .expect("should complete push operation");
+        }
+
+        #[test]
+        fn test_push_intended_destination_is_stable_while_new_graph_upload_retries() {
+            let context = setup_gen();
+            let config = context.config().conn();
+            Remote::create(config, "origin", "https://example.com/repo")
+                .expect("should create remote");
+            let published_commit = DoltHashId([3_u8; 20]);
+            let intended_commit = DoltHashId([4_u8; 20]);
+            let published_transfer_id = Uuid::from_u128(8);
+            let published_transfer_expires_at = 1_900_000_001;
+            let mut operation = RemoteOperationRecord::begin_or_resume(
+                config,
+                "origin",
+                "main",
+                RemoteOperationKind::Push,
+                None,
+            )
+            .expect("should begin push operation");
+            operation
+                .prepare_push_session(config, &published_commit, true)
+                .expect("should persist the force scope used for the published graph");
+            operation
+                .set_push_destination(
+                    config,
+                    &published_commit,
+                    published_transfer_id,
+                    published_transfer_expires_at,
+                )
+                .expect("should seed the published graph and lease");
+            let initial_session_id = operation
+                .push_session_id
+                .expect("should keep the operation session ID");
+
+            operation
+                .prepare_push_session(config, &published_commit, true)
+                .expect("should preserve the lease for the unchanged published scope");
+            assert_eq!(operation.push_session_id, Some(initial_session_id));
+            assert_eq!(operation.transfer_id, Some(published_transfer_id));
+            assert_eq!(
+                operation.transfer_expires_at,
+                Some(published_transfer_expires_at)
+            );
+
+            operation
+                .prepare_push_session(config, &intended_commit, false)
+                .expect("should persist the new graph upload intent");
+            let intended_session_id = operation
+                .push_session_id
+                .expect("should select the intended session ID");
+            assert_ne!(intended_session_id, initial_session_id);
+            assert_eq!(operation.to_commit, Some(published_commit));
+            assert_eq!(operation.transfer_id, None);
+            assert_eq!(operation.transfer_expires_at, None);
+
+            let mut retry = RemoteOperationRecord::begin_or_resume(
+                config,
+                "origin",
+                "main",
+                RemoteOperationKind::Push,
+                None,
+            )
+            .expect("should resume the pending push operation");
+            retry
+                .prepare_push_session(config, &intended_commit, false)
+                .expect("should resume the same intended graph session");
+
+            assert_eq!(retry.push_session_id, Some(intended_session_id));
+            assert_eq!(retry.push_session_target_commit, Some(intended_commit));
+            assert_eq!(retry.push_session_force, Some(false));
+            assert_eq!(retry.to_commit, Some(published_commit));
+            assert_eq!(retry.transfer_id, None);
+            assert_eq!(retry.transfer_expires_at, None);
+        }
+
+        #[test]
+        fn test_fresh_push_scope_keeps_its_initial_session_for_each_force_value() {
+            let context = setup_gen();
+            let config = context.config().conn();
+            Remote::create(config, "origin", "https://example.com/repo")
+                .expect("should create remote");
+
+            for (branch, force) in [("main", false), ("forced", true)] {
+                let mut operation = RemoteOperationRecord::begin_or_resume(
+                    config,
+                    "origin",
+                    branch,
+                    RemoteOperationKind::Push,
+                    None,
+                )
+                .expect("should begin a fresh push operation");
+                let initial_session_id = operation
+                    .push_session_id
+                    .expect("should initialize a session for a fresh push");
+                assert_eq!(operation.to_commit, None);
+
+                let destination = DoltHashId([if force { 10_u8 } else { 9_u8 }; 20]);
+                operation
+                    .prepare_push_session(config, &destination, force)
+                    .expect("should prepare the requested fresh push scope");
+                assert_eq!(operation.push_session_id, Some(initial_session_id));
+                assert_eq!(operation.push_session_target_commit, Some(destination));
+                assert_eq!(operation.push_session_force, Some(force));
+
+                operation
+                    .prepare_push_session(config, &destination, force)
+                    .expect("should preserve the UUID while retrying the same fresh scope");
+                assert_eq!(operation.push_session_id, Some(initial_session_id));
+            }
+        }
+
+        #[test]
+        fn test_push_intended_scope_rotates_session_only_when_scope_changes() {
+            let context = setup_gen();
+            let config = context.config().conn();
+            Remote::create(config, "origin", "https://example.com/repo")
+                .expect("should create remote");
+            let first_destination = DoltHashId([5_u8; 20]);
+            let second_destination = DoltHashId([6_u8; 20]);
+            let mut operation = RemoteOperationRecord::begin_or_resume(
+                config,
+                "origin",
+                "main",
+                RemoteOperationKind::Push,
+                None,
+            )
+            .expect("should begin push operation");
+
+            operation
+                .prepare_push_session(config, &first_destination, false)
+                .expect("should prepare the first intended scope");
+            let initial_session_id = operation.push_session_id;
+            operation
+                .prepare_push_session(config, &first_destination, false)
+                .expect("should retain the session for an unchanged scope");
+            assert_eq!(operation.push_session_id, initial_session_id);
+
+            operation
+                .prepare_push_session(config, &first_destination, true)
+                .expect("should rotate when force authorization changes");
+            let forced_session_id = operation.push_session_id;
+            assert_ne!(forced_session_id, initial_session_id);
+            operation
+                .prepare_push_session(config, &first_destination, true)
+                .expect("should retain the session for the same forced scope");
+            assert_eq!(operation.push_session_id, forced_session_id);
+
+            operation
+                .prepare_push_session(config, &second_destination, true)
+                .expect("should rotate when the intended destination changes");
+            assert_ne!(operation.push_session_id, forced_session_id);
+            assert_eq!(
+                operation.push_session_target_commit,
+                Some(second_destination)
+            );
+            assert_eq!(operation.push_session_force, Some(true));
         }
     }
 
@@ -1919,6 +2289,113 @@ mod tests {
     }
 
     #[test]
+    fn test_file_addition_prepare_from_source_copies_staged_bgzf_independently() {
+        let context = setup_gen();
+        let asset_dir = context.workspace().asset_dir().unwrap();
+        fs::create_dir_all(&asset_dir).expect("should create asset directory");
+        let fixture_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures/simple.fa.bgz");
+        let bgzf_contents = fs::read(fixture_path).expect("should read BGZF fixture");
+        let staged_path = asset_dir.join("staged-source.fa.bgz");
+        fs::write(&staged_path, &bgzf_contents).expect("should write ordinary staged file");
+        let archive_checksum = calculate_reader_checksum(bgzf_contents.as_slice())
+            .expect("should checksum compressed BGZF bytes");
+        let materialized_checksum =
+            calculate_reader_checksum(noodles::bgzf::io::Reader::new(Cursor::new(&bgzf_contents)))
+                .expect("should checksum decoded BGZF contents");
+
+        let addition = FileAddition::prepare_from_source(
+            context.workspace(),
+            "sorted-source.fa",
+            FileTypes::Fasta,
+            FileSource::StagedBgzf {
+                path: staged_path.clone(),
+                archive_checksum,
+                materialized_checksum,
+            },
+            false,
+        )
+        .expect("should copy a regular staged BGZF path");
+        let asset_path = asset_dir.join(
+            addition
+                .hashed_filename()
+                .expect("should derive content-addressed BGZF filename"),
+        );
+
+        assert_eq!(addition.checksum, Some(archive_checksum));
+        assert_eq!(addition.materialized_checksum, Some(materialized_checksum));
+        assert_eq!(fs::read(&asset_path).unwrap(), bgzf_contents);
+        assert_eq!(fs::read(&staged_path).unwrap(), bgzf_contents);
+
+        fs::write(&staged_path, b"modified staged source")
+            .expect("should modify the retained source after copying");
+        assert_eq!(
+            fs::read(&asset_path).unwrap(),
+            bgzf_contents,
+            "the retained copy should not share the source file"
+        );
+    }
+
+    #[test]
+    fn test_file_addition_prepare_from_source_moves_staged_bgzf() {
+        let context = setup_gen();
+        let asset_dir = context.workspace().asset_dir().unwrap();
+        fs::create_dir_all(&asset_dir).expect("should create asset directory");
+        let fixture_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures/simple.fa.bgz");
+        let bgzf_contents = fs::read(fixture_path).expect("should read BGZF fixture");
+        let staged_path = asset_dir.join("staged-source.fa.bgz");
+        fs::write(&staged_path, &bgzf_contents).expect("should write ordinary staged file");
+        let archive_checksum = calculate_reader_checksum(bgzf_contents.as_slice())
+            .expect("should checksum compressed BGZF bytes");
+        let materialized_checksum =
+            calculate_reader_checksum(noodles::bgzf::io::Reader::new(Cursor::new(&bgzf_contents)))
+                .expect("should checksum decoded BGZF contents");
+
+        let addition = FileAddition::prepare_from_source(
+            context.workspace(),
+            "sorted-source.fa",
+            FileTypes::Fasta,
+            FileSource::StagedBgzf {
+                path: staged_path.clone(),
+                archive_checksum,
+                materialized_checksum,
+            },
+            true,
+        )
+        .expect("should move a regular staged BGZF path");
+        let asset_path = asset_dir.join(
+            addition
+                .hashed_filename()
+                .expect("should derive content-addressed BGZF filename"),
+        );
+
+        assert!(
+            !staged_path.exists(),
+            "moving should consume the source path"
+        );
+        assert_eq!(fs::read(&asset_path).unwrap(), bgzf_contents);
+
+        let addition_from_asset_path = FileAddition::prepare_from_source(
+            context.workspace(),
+            "sorted-source.fa",
+            FileTypes::Fasta,
+            FileSource::StagedBgzf {
+                path: asset_path.clone(),
+                archive_checksum,
+                materialized_checksum,
+            },
+            false,
+        )
+        .expect("should copy an already-canonical staged path without truncating it");
+        assert_eq!(addition, addition_from_asset_path);
+        assert!(
+            asset_path.exists(),
+            "same-path move should preserve the asset"
+        );
+    }
+
+    #[test]
     fn test_index_suffixes_remain_raw_for_direct_index_readers() {
         let context = setup_gen();
         let repo_root = context.workspace().repo_root().unwrap();
@@ -2147,7 +2624,7 @@ mod tests {
         let asset_uri = "http://127.0.0.1:1/asset.fa".to_string();
         let operation_file = OperationFile::new(&asset_uri);
 
-        add_files_operation(
+        let _operation_summary = add_files_operation(
             &context,
             from_ref(&operation_file),
             Some("track remote reference"),
@@ -2168,7 +2645,7 @@ mod tests {
         let checksum = Sha256Hash::convert_str("known remote contents");
         let operation_file = OperationFile::new(asset_uri).set_checksum_override(checksum);
 
-        add_files_operation(
+        let _operation_summary = add_files_operation(
             &context,
             from_ref(&operation_file),
             Some("track checksummed remote reference"),
@@ -2192,10 +2669,13 @@ mod tests {
         fs::write(repo_root.join("shared.txt"), "shared contents").unwrap();
         fs::write(repo_root.join("unique.txt"), "unique contents").unwrap();
 
-        let _operation_1_hash =
+        let first_summary =
             add_files_operation(&context, &[OperationFile::new("shared.txt")], Some("first"))
                 .unwrap();
-        let _operation_2_hash = add_files_operation(
+        DoltHistoryStore::new_with_config(graph_conn, context.config().conn())
+            .commit_all(&first_summary.summary)
+            .expect("should commit first file operation");
+        let second_summary = add_files_operation(
             &context,
             &[
                 OperationFile::new("shared.txt"),
@@ -2204,6 +2684,9 @@ mod tests {
             Some("second"),
         )
         .unwrap();
+        DoltHistoryStore::new_with_config(graph_conn, context.config().conn())
+            .commit_all(&second_summary.summary)
+            .expect("should commit second file operation");
 
         let mut operation_logs = OperationLog::all(graph_conn).expect("should load operation logs");
         operation_logs.sort_by_key(|operation_log| operation_log.created_on);
@@ -2296,7 +2779,7 @@ mod tests {
         fs::write(repo_root.join("alpha.fa"), "AAAA").unwrap();
         fs::write(repo_root.join("beta.fa"), "BBBB").unwrap();
 
-        let _operation_hash = add_files_operation(
+        let _operation_summary = add_files_operation(
             &context,
             &[
                 OperationFile::new("alpha.fa"),
@@ -2337,22 +2820,130 @@ mod tests {
     }
 
     #[test]
+    fn test_add_files_operation_returns_summary_for_caller_commit() {
+        let context = setup_gen();
+        let graph_conn = context.graph().conn();
+        let history_store = DoltHistoryStore::new(graph_conn);
+        let head_before = history_store.current_head().unwrap();
+        let repo_root = context.workspace().repo_root().unwrap();
+        fs::write(repo_root.join("trial.fa"), ">trial\nACGT\n").unwrap();
+
+        let operation_summary = add_files_operation(
+            &context,
+            &[OperationFile::new("trial.fa")],
+            Some("stage trial file"),
+        )
+        .expect("should record asset refs without advancing history");
+        let asset_refs = operation_summary
+            .prepared_asset_refs
+            .as_ref()
+            .expect("should return the prepared asset refs");
+
+        assert_eq!(operation_summary.summary, "stage trial file");
+        assert_eq!(
+            operation_summary.operation_info.description,
+            OperationKind::AddFile.as_str()
+        );
+        assert_eq!(asset_refs.len(), 1);
+        assert_eq!(asset_refs[0].name.as_deref(), Some("trial.fa"));
+        assert_eq!(
+            AssetRef::all(graph_conn).unwrap().len(),
+            1,
+            "asset metadata should be visible in the working set"
+        );
+        assert_eq!(
+            OperationLog::all(graph_conn).unwrap().len(),
+            1,
+            "semantic operation metadata should be visible in the working set"
+        );
+        assert_eq!(
+            history_store.current_head().unwrap(),
+            head_before,
+            "recording asset refs should not advance Dolt history"
+        );
+        let committed = history_store
+            .commit_all(&operation_summary.summary)
+            .expect("should let the caller commit the prepared summary");
+        assert_eq!(history_store.current_head().unwrap(), Some(committed));
+    }
+
+    #[test]
+    fn test_add_files_operation_rejects_duplicate_with_prior_working_changes() {
+        let context = setup_gen();
+        let graph_conn = context.graph().conn();
+        let repo_root = context.workspace().repo_root().unwrap();
+        fs::write(repo_root.join("trial.txt"), "same contents").unwrap();
+        let first_summary = add_files_operation(
+            &context,
+            &[OperationFile::new("trial.txt")],
+            Some("add trial file"),
+        )
+        .expect("should record initial file operation");
+        let first_commit = DoltHistoryStore::new_with_config(graph_conn, context.config().conn())
+            .commit_all(&first_summary.summary)
+            .expect("should commit initial file operation");
+        Collection::create(graph_conn, "earlier-trial-edit")
+            .expect("should create an unrelated pending edit");
+
+        let error = add_files_operation(
+            &context,
+            &[OperationFile::new("trial.txt")],
+            Some("duplicate file operation"),
+        )
+        .expect_err("should treat a duplicate file operation as a no-op when the branch is dirty");
+
+        assert!(
+            matches!(
+                error,
+                AddFilesOperationError::OperationError(OperationError::NoChanges)
+            ),
+            "duplicate file should return NoChanges, got {error}"
+        );
+        assert_eq!(
+            DoltHistoryStore::new(graph_conn).current_head().unwrap(),
+            Some(first_commit),
+            "rejecting the duplicate should not advance history"
+        );
+        assert_eq!(
+            OperationLog::all(graph_conn).unwrap().len(),
+            1,
+            "rejecting the duplicate should not add an operation log"
+        );
+        assert!(
+            Collection::all(graph_conn)
+                .unwrap()
+                .iter()
+                .any(|collection| collection.name == "earlier-trial-edit"),
+            "rejecting the duplicate should preserve earlier pending graph changes"
+        );
+    }
+
+    #[test]
     fn test_add_files_operation_records_history_without_config_db_rows() {
         let context = setup_gen();
         let graph_conn = context.graph().conn();
         let config_conn = context.config().conn();
+        let history_store = DoltHistoryStore::new(graph_conn);
+        let head_before = history_store.current_head().unwrap();
 
         let repo_root = context.workspace().repo_root().unwrap();
         fs::write(repo_root.join("alpha.fa"), "AAAA").unwrap();
 
-        let operation_hash = add_files_operation(
+        let operation_summary = add_files_operation(
             &context,
             &[OperationFile::new("alpha.fa")],
             Some("import reference"),
         )
         .unwrap();
 
-        let history_store = DoltHistoryStore::new(graph_conn);
+        assert_eq!(
+            history_store.current_head().unwrap(),
+            head_before,
+            "recording the file should not advance Dolt history before the caller commits"
+        );
+        let operation_hash = history_store
+            .commit_all(&operation_summary.summary)
+            .expect("should commit the prepared add-file summary");
         assert_eq!(
             history_store.current_head().unwrap(),
             Some(operation_hash),

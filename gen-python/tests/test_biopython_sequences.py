@@ -1,10 +1,9 @@
 """Exercise import_sequences with Biopython inputs; skipped when Biopython isn't installed."""
 
-from pathlib import Path
-import tempfile
 import unittest
 
 import gen
+from test_api import RepositoryTestCase
 
 try:
     from Bio import SeqIO
@@ -15,11 +14,9 @@ except ImportError:
 
 
 @unittest.skipIf(SeqIO is None, "Biopython is not installed")
-class BiopythonSequencesTest(unittest.TestCase):
+class BiopythonSequencesTest(RepositoryTestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.directory = Path(directory.name)
+        self.directory = self.temporary_root()
         self.repository = gen.Repository(str(self.directory / ".gen"))
 
     def graph_names(self, sample):

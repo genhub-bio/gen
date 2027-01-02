@@ -1,4 +1,4 @@
-.PHONY: python python-wheel py-package-cli jupyter r r-test release-check-js clean build clippy-fix docker-build gif
+.PHONY: python python-wheel py-package-cli jupyter r r-native-test r-test release-check-js clean build clippy-fix docker-build gif
 python:
 	@[ -d .venv ] || python -m venv .venv
 	@.venv/bin/pip show maturin >/dev/null 2>&1 || .venv/bin/pip install maturin
@@ -12,11 +12,11 @@ python-wheel: py-package-cli
 	@[ -d .venv ] || python -m venv .venv
 	@.venv/bin/pip show maturin >/dev/null 2>&1 || .venv/bin/pip install maturin
 	.venv/bin/maturin build --release --manifest-path gen-python/Cargo.toml --features abi3,extension-module
-# The jupyter widget requires a bundled JS file compiled from the TypeScript sources in gen-python/js/.
-# We check in the compiled jupyter_widget.js alongside the TS so npm is not required to build the widget.
+# The Jupyter and R widgets share TypeScript sources in gen-js/js/.
+# The compiled Jupyter and R bundles remain in their respective packages so npm is optional for consumers.
 jupyter: python
 	@if command -v npm >/dev/null 2>&1; then \
-		cd gen-python && npm install && npm run check && npm run build-jupyter; \
+		cd gen-js && npm install && npm run check && npm run build-jupyter; \
 	else \
 		echo "npm not found; using committed gen-python/python/gen/static/jupyter_widget.js"; \
 		test -f gen-python/python/gen/static/jupyter_widget.js || \
@@ -27,7 +27,7 @@ r-test:
 	# CI only: builds and tests inside Linux Docker container
 	@if command -v npm >/dev/null 2>&1; then \
 		mkdir -p gen-r/inst/widget && \
-		cd gen-python && npm install && npm run build-r; \
+		cd gen-js && npm install && npm run build-r; \
 	else \
 		echo "npm not found; using committed gen-r/inst/widget/genplot.esm.js"; \
 		test -f gen-r/inst/widget/genplot.esm.js || \
@@ -40,7 +40,7 @@ r:
 	# Builds JS widget and installs natively on the host machine
 	@if command -v npm >/dev/null 2>&1; then \
 		mkdir -p gen-r/inst/widget && \
-		cd gen-python && npm install && npm run build-r; \
+		cd gen-js && npm install && npm run build-r; \
 	else \
 		echo "npm not found; using committed gen-r/inst/widget/genplot.esm.js"; \
 		test -f gen-r/inst/widget/genplot.esm.js || \
@@ -54,8 +54,12 @@ r:
 	$(if $(filter Darwin,$(shell uname -s)),MACOSX_DEPLOYMENT_TARGET=11.0) R CMD INSTALL gen-r
 	Rscript -e "for (pkg in c('knitr','rmarkdown')) if (!requireNamespace(pkg, quietly=TRUE)) install.packages(pkg, repos='https://cloud.r-project.org', quiet=TRUE)"
 	Rscript -e "tools::buildVignettes(dir='gen-r', tangle=FALSE)"
+# Runs the R test suite against the package `make r` installed, without Docker.
+r-native-test: r
+	Rscript -e "if (!requireNamespace('testthat', quietly=TRUE)) install.packages('testthat', repos='https://cloud.r-project.org')"
+	Rscript -e "library(testthat); testthat::test_dir('gen-r/tests/testthat', stop_on_failure = TRUE)"
 release-check-js:
-	cd gen-python && npm ci && npm run check && npm run build-jupyter
+	cd gen-js && npm ci && npm run check && npm run build-jupyter
 	@echo "Verifying committed jupyter_widget.js/.map match build output..."
 	git diff --exit-code gen-python/python/gen/static/jupyter_widget.js gen-python/python/gen/static/jupyter_widget.js.map
 clean:

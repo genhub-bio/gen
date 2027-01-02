@@ -2,11 +2,12 @@ use core::ops::Range as RustRange;
 use std::{
     collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
+    sync::Arc,
 };
 
 use gen_core::{
     HASH_ID_SIZE, HashId, NodeIntervalBlock, PATH_END_NODE_ID, PATH_START_NODE_ID, PathBlock,
-    Strand, Workspace, calculate_hash, is_end_node, is_start_node,
+    Strand, Workspace, calculate_hash, is_end_node, is_start_node, is_terminal,
     range::{Range, RangeMapping},
     region::{Region, RegionResolutionError, RegionResolver},
     traits::Capnp,
@@ -15,6 +16,7 @@ use intervaltree::IntervalTree;
 use itertools::Itertools;
 use rusqlite::{ToSql, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 
 use crate::{
@@ -24,7 +26,9 @@ use crate::{
     db::GraphConnection,
     edge::{Edge, EdgeData},
     errors::QueryError,
+    foreign_key_cache::ForeignKeyCache,
     gen_models_capnp::path as PathCapnp,
+    interval_tree::IntervalTreeSource,
     node::Node,
     sequence::SequenceError,
 };
@@ -33,6 +37,7 @@ use crate::{
 #[model_select(table = "paths")]
 pub struct Path {
     pub id: HashId,
+    #[model_select(foreign_key(BlockGroup, cache = cached_block_group))]
     pub block_group_id: HashId,
     pub name: String,
     pub created_on: i64,
@@ -40,6 +45,14 @@ pub struct Path {
     #[serde(skip)]
     #[model_select(history_ref)]
     pub history_ref: Option<String>,
+    /// Runtime-only block-group cache loaded from this path's selected model view.
+    #[serde(skip)]
+    #[model_select(skip)]
+    pub cached_block_group: ForeignKeyCache<BlockGroup>,
+    /// Runtime path-coordinate tree, excluded from persisted model identity.
+    #[serde(skip)]
+    #[model_select(skip)]
+    pub cached_interval_tree: Option<Arc<IntervalTree<i64, NodeIntervalBlock>>>,
 }
 
 impl PartialEq for Path {
@@ -115,14 +128,10 @@ impl<'a> Capnp<'a> for Path {
             name,
             created_on,
             history_ref: None,
+            cached_block_group: ForeignKeyCache::default(),
+            cached_interval_tree: None,
         }
     }
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct PathData {
-    pub name: String,
-    pub block_group_id: HashId,
 }
 
 impl PathSelect<'_> {
@@ -208,6 +217,20 @@ impl Path {
             encoded.extend_from_slice(&edge_id.0);
         }
         encoded
+    }
+
+    /// Generates a deterministic path name from its parent and ordered edges.
+    ///
+    /// The parent name distinguishes identical routes reached from differently named parent
+    /// paths. Repeating the same parent and route reuses the name, without copying the recursively
+    /// generated parent name into the new row.
+    pub fn generate_path_name(parent_path_name: &str, edge_ids: &[HashId]) -> String {
+        let mut path_name_digest = Sha256::new();
+        path_name_digest.update(parent_path_name.as_bytes());
+        for edge_id in edge_ids {
+            path_name_digest.update(edge_id.0);
+        }
+        format!("{:x}", path_name_digest.finalize())
     }
 
     fn decode_edge_ids(encoded: &[u8]) -> Vec<HashId> {
@@ -462,6 +485,8 @@ impl Path {
                 block_group_id: *block_group_id,
                 created_on: timestamp,
                 history_ref: None,
+                cached_block_group: ForeignKeyCache::default(),
+                cached_interval_tree: None,
             },
             Err(rusqlite::Error::SqliteFailure(err, _))
                 if err.code == rusqlite::ErrorCode::ConstraintViolation =>
@@ -472,6 +497,8 @@ impl Path {
                     block_group_id: *block_group_id,
                     created_on: timestamp,
                     history_ref: None,
+                    cached_block_group: ForeignKeyCache::default(),
+                    cached_interval_tree: None,
                 }
             }
             Err(e) => {
@@ -564,6 +591,19 @@ impl Path {
         conn: &GraphConnection,
         history_ref: Option<&str>,
     ) -> Result<i64, PathError> {
+        if history_ref.is_none()
+            && let Some(interval_tree) = &self.cached_interval_tree
+        {
+            return Ok(interval_tree
+                .iter()
+                .map(|entry| entry.value)
+                .filter(|block| !is_terminal(block.node_id))
+                .map(|block| block.end)
+                .max()
+                .unwrap_or(0));
+        }
+
+        let history_ref = history_ref.or(self.history_ref());
         let edges = Path::edges_for_path(conn, &self.id, history_ref);
         Ok(edges
             .into_iter()
@@ -582,6 +622,13 @@ impl Path {
         history_ref: Option<&str>,
     ) -> Vec<PathBlock> {
         let edges = Path::edges_for_path(conn, &self.id, history_ref);
+        Self::coordinate_blocks_from_edges(&edges)
+    }
+
+    /// Build path coordinates from ordered edges already loaded with a graph.
+    pub fn coordinate_blocks_from_edges<'a>(
+        edges: impl IntoIterator<Item = &'a Edge>,
+    ) -> Vec<PathBlock> {
         let mut blocks = vec![];
         let mut path_length = 0;
 
@@ -670,25 +717,8 @@ impl Path {
     pub fn intervaltree(
         &self,
         conn: &GraphConnection,
-    ) -> Result<IntervalTree<i64, NodeIntervalBlock>, PathError> {
-        let blocks = self.coordinate_blocks(conn, self.history_ref());
-        let tree: IntervalTree<i64, NodeIntervalBlock> = blocks
-            .into_iter()
-            .map(|block| {
-                (
-                    block.path_start..block.path_end,
-                    NodeIntervalBlock {
-                        node_id: block.node_id,
-                        start: block.path_start,
-                        end: block.path_end,
-                        sequence_start: block.sequence_start,
-                        sequence_end: block.sequence_end,
-                        strand: block.strand,
-                    },
-                )
-            })
-            .collect();
-        Ok(tree)
+    ) -> Result<Arc<IntervalTree<i64, NodeIntervalBlock>>, PathError> {
+        IntervalTreeSource::intervaltree(self, conn)
     }
 
     pub fn find_block_mappings(
@@ -933,7 +963,13 @@ impl Path {
         // Creates a new path from the current one by replacing all edges between path_start and
         // path_end with the input edges that are to and from a new node
         let tree = self.intervaltree(conn)?;
-        let block_with_start = tree.query_point(path_start).next().unwrap().value;
+        // A junction insertion uses the preceding block for the incoming splice.
+        let start_block = tree.query_point(path_start).next().unwrap().value;
+        let block_with_start = if path_start == path_end && start_block.start == path_start {
+            tree.query_point(path_start - 1).next().unwrap().value
+        } else {
+            start_block
+        };
         let block_with_end = tree.query_point(path_end).next().unwrap().value;
 
         let edges = Path::edges_for_path(conn, &self.id, None);
@@ -988,10 +1024,7 @@ impl Path {
             }
         }
 
-        let new_name = format!(
-            "{}-start-{}-end-{}-node-{}",
-            self.name, path_start, path_end, edge_to_new_node.target_node_id
-        );
+        let new_name = Self::generate_path_name(&self.name, &new_edge_ids);
         Path::create(conn, &new_name, &self.block_group_id, &new_edge_ids)
     }
 
@@ -1004,14 +1037,26 @@ impl Path {
         // Creates a new path from the current one by replacing all edges between deletion_start and
         // deletion_end with a single edge spanning the deletion.
         let tree = self.intervaltree(conn)?;
-        let block_with_start = tree.query_point(deletion_start).next().unwrap().value;
+        let block_with_start = tree
+            .query_point(if deletion_start == 0 {
+                -1
+            } else {
+                deletion_start
+            })
+            .next()
+            .unwrap()
+            .value;
         let block_with_end = tree.query_point(deletion_end).next().unwrap().value;
-        let node_deletion_start = if block_with_start.strand == Strand::Forward {
+        let node_deletion_start = if is_terminal(block_with_start.node_id) {
+            0
+        } else if block_with_start.strand == Strand::Forward {
             block_with_start.sequence_start + deletion_start - block_with_start.start
         } else {
             block_with_start.sequence_end - deletion_start + block_with_start.start
         };
-        let node_deletion_end = if block_with_end.strand == Strand::Forward {
+        let node_deletion_end = if is_terminal(block_with_end.node_id) {
+            0
+        } else if block_with_end.strand == Strand::Forward {
             block_with_end.sequence_start + deletion_end - block_with_end.start
         } else {
             block_with_end.sequence_end - deletion_end + block_with_end.start
@@ -1043,38 +1088,48 @@ impl Path {
             .iter()
             .map(|edge| ((edge.target_node_id, edge.target_coordinate), edge))
             .collect::<HashMap<(_, i64), &Edge>>();
-        let edge_before_deletion = edges_by_target
-            .get(&(block_with_start.node_id, block_with_start.sequence_start))
-            .unwrap();
-        let edge_after_deletion = edges_by_source
-            .get(&(block_with_end.node_id, block_with_end.sequence_end))
-            .unwrap();
+        let edge_before_deletion = if is_start_node(block_with_start.node_id) {
+            None
+        } else {
+            Some(
+                edges_by_target
+                    .get(&(block_with_start.node_id, block_with_start.sequence_start))
+                    .unwrap(),
+            )
+        };
+        let edge_after_deletion = if is_end_node(block_with_end.node_id) {
+            None
+        } else {
+            Some(
+                edges_by_source
+                    .get(&(block_with_end.node_id, block_with_end.sequence_end))
+                    .unwrap(),
+            )
+        };
 
         let mut new_edge_ids = vec![];
-        let mut before_deletion = true;
-        let mut after_deletion = false;
-        for edge in &edges {
-            if before_deletion {
+        if let Some(edge_before_deletion) = edge_before_deletion {
+            for edge in &edges {
                 new_edge_ids.push(edge.id);
                 if edge.id == edge_before_deletion.id {
-                    before_deletion = false;
-                    new_edge_ids.push(deletion_edge.id);
+                    break;
                 }
-            } else if after_deletion {
-                new_edge_ids.push(edge.id);
-            } else if edge.id == edge_after_deletion.id {
-                after_deletion = true;
-                new_edge_ids.push(edge.id);
+            }
+        }
+        new_edge_ids.push(deletion_edge.id);
+        if let Some(edge_after_deletion) = edge_after_deletion {
+            let mut after_deletion = false;
+            for edge in &edges {
+                if edge.id == edge_after_deletion.id {
+                    after_deletion = true;
+                }
+                if after_deletion {
+                    new_edge_ids.push(edge.id);
+                }
             }
         }
 
-        let new_name = format!(
-            "{}-start-{}-end-{}-node-{}",
-            self.name,
-            deletion_start,
-            deletion_end,
-            HashId::convert_str("")
-        );
+        let new_name = Self::generate_path_name(&self.name, &new_edge_ids);
 
         Path::create(conn, &new_name, &self.block_group_id, &new_edge_ids)
     }
@@ -1163,6 +1218,45 @@ impl Path {
             }
         }
         Ok(partitioned_nodes)
+    }
+}
+
+impl IntervalTreeSource for Path {
+    type Error = PathError;
+
+    fn cached_interval_tree(&self) -> Option<&Arc<IntervalTree<i64, NodeIntervalBlock>>> {
+        self.cached_interval_tree.as_ref()
+    }
+
+    fn set_cached_interval_tree(
+        &mut self,
+        interval_tree: Option<Arc<IntervalTree<i64, NodeIntervalBlock>>>,
+    ) {
+        self.cached_interval_tree = interval_tree;
+    }
+
+    fn load_interval_tree(
+        &self,
+        conn: &GraphConnection,
+    ) -> Result<Arc<IntervalTree<i64, NodeIntervalBlock>>, Self::Error> {
+        let blocks = self.coordinate_blocks(conn, self.history_ref());
+        let tree: IntervalTree<i64, NodeIntervalBlock> = blocks
+            .into_iter()
+            .map(|block| {
+                (
+                    block.path_start..block.path_end,
+                    NodeIntervalBlock {
+                        node_id: block.node_id,
+                        start: block.path_start,
+                        end: block.path_end,
+                        sequence_start: block.sequence_start,
+                        sequence_end: block.sequence_end,
+                        strand: block.strand,
+                    },
+                )
+            })
+            .collect();
+        Ok(Arc::new(tree))
     }
 }
 
@@ -1543,19 +1637,46 @@ mod tests {
 
     #[test]
     fn test_path_capnp_serialization() {
+        let interval_tree = Arc::new(
+            [(
+                0..4,
+                NodeIntervalBlock {
+                    node_id: HashId::pad_str(20),
+                    start: 0,
+                    end: 4,
+                    sequence_start: 0,
+                    sequence_end: 4,
+                    strand: Strand::Forward,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
         let path = Path {
             id: HashId::pad_str(100),
             block_group_id: HashId::pad_str(50),
             name: "test_path".to_string(),
             created_on: Utc::now().timestamp_nanos_opt().unwrap(),
             history_ref: Some("saved-ref".to_string()),
+            cached_block_group: ForeignKeyCache::default(),
+            cached_interval_tree: Some(Arc::clone(&interval_tree)),
         };
 
         let serialized = serde_json::to_value(&path).expect("should serialize path");
         assert!(serialized.get("history_ref").is_none());
+        assert!(serialized.get("cached_block_group").is_none());
+        assert!(serialized.get("cached_interval_tree").is_none());
         let deserialized_path: Path =
             serde_json::from_value(serialized).expect("should deserialize path");
         assert_eq!(deserialized_path.history_ref(), None);
+        assert!(deserialized_path.cached_interval_tree.is_none());
+
+        let conn = get_connection(None).expect("should create a test connection");
+        let loaded_interval_tree = path
+            .intervaltree(&conn)
+            .expect("should return the attached path interval tree");
+        assert!(Arc::ptr_eq(&loaded_interval_tree, &interval_tree));
+        assert_eq!(path.length(&conn, None).unwrap(), 4);
 
         let mut message = TypedBuilder::<PathCapnp::Owned>::new_default();
         let mut root = message.init_root();
@@ -1564,6 +1685,10 @@ mod tests {
         let deserialized = Path::read_capnp(root.into_reader());
         assert_eq!(path, deserialized);
         assert_eq!(deserialized.history_ref(), None);
+        assert!(
+            std::collections::HashMap::from([(path.clone(), ())]).contains_key(&deserialized),
+            "runtime caches should not change path hash identity"
+        );
     }
 
     #[test]
@@ -4325,6 +4450,7 @@ mod tests {
             path1.sequence(conn, test_workspace(), None).unwrap(),
             "ATCGATCGAAAAAAAA"
         );
+        let base_commit_hash = commit_all(conn, "base path").unwrap().to_string();
 
         let sequence3 = Sequence::new()
             .sequence_type("DNA")
@@ -4370,7 +4496,21 @@ mod tests {
             path2.sequence(conn, test_workspace(), None).unwrap(),
             "ATCGCCCCCCCCAAAAA"
         );
+        assert_ne!(path2.id, path1.id);
+        assert_ne!(path2.name, path1.name);
+        let path2_commit_hash = commit_all(conn, "first replacement path")
+            .unwrap()
+            .to_string();
+        let stored_path2_created_on = Path::get_by_id(conn, &path2.id).created_on;
+        let repeated_path2 = path1.new_path_with(conn, 4, 11, &edge4, &edge5).unwrap();
+        assert_eq!(path2.id, repeated_path2.id);
+        assert_eq!(path2.name, repeated_path2.name);
+        assert_eq!(
+            Path::get_by_id(conn, &path2.id).created_on,
+            stored_path2_created_on
+        );
 
+        // A different edit should become current, while both earlier commits retain their paths.
         let edge6 = Edge::create(
             conn,
             node1_id,
@@ -4409,6 +4549,178 @@ mod tests {
             path3.sequence(conn, test_workspace(), None).unwrap(),
             "ATCGCCCCCCCCGAAAAAAAA"
         );
+        assert_ne!(path3.id, path2.id);
+        commit_all(conn, "second replacement path").unwrap();
+        assert_eq!(
+            BlockGroup::get_current_path(conn, &block_group.id, None)
+                .unwrap()
+                .id,
+            path3.id
+        );
+        let historical_base =
+            BlockGroup::get_current_path(conn, &block_group.id, Some(&base_commit_hash)).unwrap();
+        assert_eq!(historical_base.id, path1.id);
+        assert_eq!(
+            historical_base
+                .sequence(conn, test_workspace(), Some(&base_commit_hash))
+                .unwrap(),
+            "ATCGATCGAAAAAAAA"
+        );
+        let historical_path2 =
+            BlockGroup::get_current_path(conn, &block_group.id, Some(&path2_commit_hash)).unwrap();
+        assert_eq!(historical_path2.id, path2.id);
+        assert_eq!(
+            historical_path2
+                .sequence(conn, test_workspace(), Some(&path2_commit_hash))
+                .unwrap(),
+            "ATCGCCCCCCCCAAAAA"
+        );
+    }
+
+    fn attach_test_edit_edges(conn: &GraphConnection, block_group_id: HashId, edge_ids: &[HashId]) {
+        let edges = edge_ids
+            .iter()
+            .map(|edge_id| BlockGroupEdgeData {
+                block_group_id,
+                edge_id: *edge_id,
+                chromosome_index: 0,
+                phased: 0,
+            })
+            .collect::<Vec<_>>();
+        BlockGroupEdge::bulk_create(conn, &edges);
+    }
+
+    // Original           START -> [AAAAAAAAAA] -> [TTTTTTTTTT] -> [CCCCCCCCCC] -> [GGGGGGGGGG] -> END
+    // Insert at 10       START -> [AAAAAAAAAA] -> [CG] -> [TTTTTTTTTT] -> [CCCCCCCCCC] -> [GGGGGGGGGG] -> END
+    // Insert at 40       START -> [AAAAAAAAAA] -> [TTTTTTTTTT] -> [CCCCCCCCCC] -> [GGGGGGGGGG] -> [CG] -> END
+    #[test]
+    fn test_new_path_with_insertion_at_junction() {
+        let conn = &get_connection(None).unwrap();
+        let (block_group_id, path) = setup_block_group(conn);
+        let edges = Path::edges_for_path(conn, &path.id, None);
+        let sequence = Sequence::new()
+            .sequence_type("DNA")
+            .sequence("CG")
+            .save(conn)
+            .unwrap();
+        let node_id = Node::create(conn, &sequence.hash, &HashId::convert_str("insert")).unwrap();
+
+        for (position, original_junction, expected) in [
+            (10, &edges[1], "AAAAAAAAAACGTTTTTTTTTTCCCCCCCCCCGGGGGGGGGG"),
+            (40, &edges[4], "AAAAAAAAAATTTTTTTTTTCCCCCCCCCCGGGGGGGGGGCG"),
+        ] {
+            let incoming = Edge::create(
+                conn,
+                original_junction.source_node_id,
+                original_junction.source_coordinate,
+                original_junction.source_strand,
+                node_id,
+                0,
+                Strand::Forward,
+            )
+            .unwrap();
+            let outgoing = Edge::create(
+                conn,
+                node_id,
+                sequence.length,
+                Strand::Forward,
+                original_junction.target_node_id,
+                original_junction.target_coordinate,
+                original_junction.target_strand,
+            )
+            .unwrap();
+            attach_test_edit_edges(conn, block_group_id, &[incoming.id, outgoing.id]);
+            let edited = path
+                .new_path_with(conn, position, position, &incoming, &outgoing)
+                .unwrap();
+            assert_eq!(
+                edited.sequence(conn, test_workspace(), None).unwrap(),
+                expected,
+                "insertion at path coordinate {position}"
+            );
+        }
+    }
+
+    // The new first edge skips the first two bases.
+    // Before  [START:0] --> [AAAAAAAAAA] --> [TTTTTTTTTT] --> [CCCCCCCCCC] --> [GGGGGGGGGG] --> [END]
+    // After   [START:0] ----> [AAAAAAAA] --> [TTTTTTTTTT] --> [CCCCCCCCCC] --> [GGGGGGGGGG] --> [END]
+    #[test]
+    fn test_new_path_with_prefix_deletion() {
+        let conn = &get_connection(None).unwrap();
+        let (block_group_id, path) = setup_block_group(conn);
+        let edges = Path::edges_for_path(conn, &path.id, None);
+        let deletion = Edge::create(
+            conn,
+            PATH_START_NODE_ID,
+            0,
+            Strand::Forward,
+            edges[0].target_node_id,
+            2,
+            Strand::Forward,
+        )
+        .unwrap();
+
+        attach_test_edit_edges(conn, block_group_id, &[deletion.id]);
+        let edited = path.new_path_with_deletion(conn, 0, 2).unwrap();
+        let edited_edges = Path::edges_for_path(conn, &edited.id, None);
+        assert_eq!(edited_edges.first().unwrap().id, deletion.id);
+        assert_eq!(
+            edited.sequence(conn, test_workspace(), None).unwrap(),
+            "AAAAAAAATTTTTTTTTTCCCCCCCCCCGGGGGGGGGG"
+        );
+    }
+
+    // The new last edge skips the final two bases.
+    // Before  [START] --> [AAAAAAAAAA] --> [TTTTTTTTTT] --> [CCCCCCCCCC] --> [GGGGGGGGGG] --> [END]
+    // After   [START] --> [AAAAAAAAAA] --> [TTTTTTTTTT] --> [CCCCCCCCCC] --> [GGGGGGGG]   --> [END:0]
+    #[test]
+    fn test_new_path_with_suffix_deletion() {
+        let conn = &get_connection(None).unwrap();
+        let (block_group_id, path) = setup_block_group(conn);
+        let edges = Path::edges_for_path(conn, &path.id, None);
+        let deletion = Edge::create(
+            conn,
+            edges[4].source_node_id,
+            8,
+            Strand::Forward,
+            PATH_END_NODE_ID,
+            0,
+            Strand::Forward,
+        )
+        .unwrap();
+
+        attach_test_edit_edges(conn, block_group_id, &[deletion.id]);
+        let edited = path.new_path_with_deletion(conn, 38, 40).unwrap();
+        let edited_edges = Path::edges_for_path(conn, &edited.id, None);
+        assert_eq!(edited_edges.last().unwrap().id, deletion.id);
+        assert_eq!(
+            edited.sequence(conn, test_workspace(), None).unwrap(),
+            "AAAAAAAAAATTTTTTTTTTCCCCCCCCCCGGGGGGGG"
+        );
+    }
+
+    // Deleting every block leaves only the edge between the markers.
+    // Before  [START] --> [AAAAAAAAAA] --> [TTTTTTTTTT] --> [CCCCCCCCCC] --> [GGGGGGGGGG] --> [END]
+    // After   [START:0] --> [END:0]
+    #[test]
+    fn test_new_path_with_full_deletion() {
+        let conn = &get_connection(None).unwrap();
+        let (block_group_id, path) = setup_block_group(conn);
+        let deletion = Edge::create(
+            conn,
+            PATH_START_NODE_ID,
+            0,
+            Strand::Forward,
+            PATH_END_NODE_ID,
+            0,
+            Strand::Forward,
+        )
+        .unwrap();
+
+        attach_test_edit_edges(conn, block_group_id, &[deletion.id]);
+        let edited = path.new_path_with_deletion(conn, 0, 40).unwrap();
+        assert_eq!(Path::edges_for_path(conn, &edited.id, None), vec![deletion]);
+        assert_eq!(edited.sequence(conn, test_workspace(), None).unwrap(), "");
     }
 
     #[test]
@@ -4476,6 +4788,9 @@ mod tests {
             path1.sequence(conn, test_workspace(), None).unwrap(),
             "ATCGATCGAAAAAAAA"
         );
+        let base_commit_hash = commit_all(conn, "base path before deletion")
+            .unwrap()
+            .to_string();
 
         let deletion_edge = Edge::create(
             conn,
@@ -4500,6 +4815,68 @@ mod tests {
         let path2 = path1.new_path_with_deletion(conn, 4, 11).unwrap();
         assert_eq!(
             path2.sequence(conn, test_workspace(), None).unwrap(),
+            "ATCGAAAAA"
+        );
+        assert_ne!(path2.id, path1.id);
+        assert_ne!(path2.name, path1.name);
+        let path2_commit_hash = commit_all(conn, "first deleted path").unwrap().to_string();
+        let stored_path2_created_on = Path::get_by_id(conn, &path2.id).created_on;
+        let repeated_path2 = path1.new_path_with_deletion(conn, 4, 11).unwrap();
+        assert_eq!(path2.id, repeated_path2.id);
+        assert_eq!(path2.name, repeated_path2.name);
+        assert_eq!(
+            Path::get_by_id(conn, &path2.id).created_on,
+            stored_path2_created_on
+        );
+
+        // A different deletion should become current, while both earlier commits retain their paths.
+        let second_deletion_edge = Edge::create(
+            conn,
+            node1_id,
+            4,
+            Strand::Forward,
+            node2_id,
+            0,
+            Strand::Forward,
+        )
+        .unwrap();
+        let second_block_group_edge = BlockGroupEdgeData {
+            block_group_id: block_group.id,
+            edge_id: second_deletion_edge.id,
+            chromosome_index: 0,
+            phased: 0,
+        };
+        BlockGroupEdge::bulk_create(conn, &[second_block_group_edge]);
+
+        let path3 = path1.new_path_with_deletion(conn, 4, 8).unwrap();
+        assert_eq!(
+            path3.sequence(conn, test_workspace(), None).unwrap(),
+            "ATCGAAAAAAAA"
+        );
+        assert_ne!(path3.id, path2.id);
+        commit_all(conn, "second deleted path").unwrap();
+        assert_eq!(
+            BlockGroup::get_current_path(conn, &block_group.id, None)
+                .unwrap()
+                .id,
+            path3.id
+        );
+        let historical_base =
+            BlockGroup::get_current_path(conn, &block_group.id, Some(&base_commit_hash)).unwrap();
+        assert_eq!(historical_base.id, path1.id);
+        assert_eq!(
+            historical_base
+                .sequence(conn, test_workspace(), Some(&base_commit_hash))
+                .unwrap(),
+            "ATCGATCGAAAAAAAA"
+        );
+        let historical_path2 =
+            BlockGroup::get_current_path(conn, &block_group.id, Some(&path2_commit_hash)).unwrap();
+        assert_eq!(historical_path2.id, path2.id);
+        assert_eq!(
+            historical_path2
+                .sequence(conn, test_workspace(), Some(&path2_commit_hash))
+                .unwrap(),
             "ATCGAAAAA"
         );
     }
@@ -5041,5 +5418,28 @@ mod tests {
             },
         ];
         assert_eq!(node_blocks3, expected_node_blocks3);
+    }
+
+    #[test]
+    fn test_generated_path_names_are_deterministic_for_parent_and_edges() {
+        let edge_ids = [
+            HashId::convert_str("first edge"),
+            HashId::convert_str("second edge"),
+        ];
+        let name = Path::generate_path_name("parent-path", &edge_ids);
+
+        assert_eq!(name, Path::generate_path_name("parent-path", &edge_ids));
+        assert_ne!(
+            name,
+            Path::generate_path_name("different-parent", &edge_ids)
+        );
+        assert_ne!(
+            name,
+            Path::generate_path_name("parent-path", &[edge_ids[1], edge_ids[0]])
+        );
+        assert_ne!(
+            name,
+            Path::generate_path_name("parent-path", &[edge_ids[0]])
+        );
     }
 }

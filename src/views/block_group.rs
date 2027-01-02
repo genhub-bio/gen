@@ -1,23 +1,31 @@
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
+    fmt,
+    io::{self, Write},
     time::{Duration, Instant},
 };
 
-use crossterm::event::{
-    self, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+use crossterm::{
+    queue,
+    terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate},
 };
-use gen_core::{HashId, PATH_START_NODE_ID, Workspace};
-use gen_graph::{GenGraph, GraphNode};
-use gen_models::{block_group::BlockGroup, db::GraphConnection, node::Node};
+use gen_core::{HashId, Workspace, is_end_node, is_start_node};
+use gen_models::{block_group::BlockGroup, db::GraphConnection, history::dolt::active_branch};
 use gen_tui::{
-    LineStyle, graph_controller::GraphController, layout::VisualDetail, plotter::PathStyle,
+    crawl::GraphSource,
+    key_event::{
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+        MouseEventKind,
+    },
+    kitty_graphics::{KittyOverlayPresenter, supports_kitty_graphics},
+    layout_engine::{BatchId, LayoutEngine},
     theme::current_theme,
 };
-use log::{info, warn};
+use log::warn;
 use ratatui::{
     layout::{Constraint, Direction, HorizontalAlignment, Layout, Position, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span, Text},
     widgets::{Block, List, ListItem, Padding, Paragraph, Wrap},
 };
@@ -26,27 +34,30 @@ use crate::{
     progress_bar::{get_handler, get_time_elapsed_bar},
     views::{
         annotation_files::AnnotationFileEntry,
-        annotation_groups::load_annotation_group_entries,
-        annotations::{
-            AnnotationFileTrackRequest, AnnotationGroupTrackRequest, load_annotation_file_track,
-            load_annotations_for_group,
+        annotation_loading::{
+            AnnotationLoadCoordinator, AnnotationLoadIdentity, AnnotationLoadResult,
+            AnnotationLoadSpec,
         },
+        annotations::{AnnotationGroupTrackRequest, load_annotations_for_group},
         collection::{CollectionExplorer, CollectionExplorerState, FocusZone},
-        gen_graph_widget::{
-            GenGraphNodeSizer, create_gen_graph_controller, create_gen_graph_widget,
-            draw_annotation_labels, reapply_overlays,
+        gen_graph_controller::{
+            ClickOutcome, GenGraphController, GraphKeyOutcome, WorldSync,
+            active_neighborhood_node_ids,
         },
+        graph_database::GraphDatabase,
         graph_overlay::{
-            AnnotationColorCache, GraphOverlay, OverlaySource, file_track_key, group_track_key,
-            has_path_overlay, project_path_overlay_nodes, remove_path_overlay,
-            remove_track_overlays, replace_track_overlays, set_path_overlay,
+            GraphOverlay, OverlaySource, file_track_key, group_track_key, remove_track_overlays,
+            replace_track_overlays,
         },
+        input_coalescing::coalesce_movement_events,
+        junction_projection::ProjectedGraph,
         panels::{render_status_bar, render_with_optional_clear},
         region_search::{
-            RegionSearchMatch, RegionSearchRequest, activate_search_match, remove_search_overlay,
-            resolve_region_search_matches,
+            RegionSearchContext, RegionSearchMatch, RegionSearchTask, RegionSearchWorker,
+            RegionSearchWorkerPoll, RegionSearchWorkerResult, activate_search_match,
+            remove_search_overlay,
         },
-        tui_runtime::TuiSession,
+        tui_runtime::{TuiSession, poll_immediate_event, wait_for_event},
     },
 };
 
@@ -55,20 +66,60 @@ struct RegionSearchState {
     query: String,
     matches: Vec<RegionSearchMatch>,
     selected_match: Option<usize>,
+    completed_query: Option<String>,
+    completed_feedback: Option<String>,
     focused: bool,
+    generation: u64,
+    search_due: Option<Instant>,
+    selection_pending: bool,
 }
 
 impl RegionSearchState {
+    fn clear_search_state(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.search_due = None;
+        self.selection_pending = false;
+        self.clear_cached_results();
+    }
+
+    fn schedule_query(&mut self, now: Instant) {
+        self.generation = self.generation.wrapping_add(1);
+        self.clear_cached_results();
+        self.selection_pending = false;
+        self.search_due = (!self.query.trim().is_empty()).then_some(now + REGION_SEARCH_DEBOUNCE);
+    }
+
+    fn blur(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.search_due = None;
+        self.selection_pending = false;
+        self.focused = false;
+    }
+
     fn clear_matches(&mut self) {
         self.matches.clear();
         self.selected_match = None;
     }
 
-    fn set_matches(&mut self, matches: Vec<RegionSearchMatch>) {
-        self.matches = matches;
-        self.selected_match = self.selected_match.and_then(|selected_match| {
-            (selected_match < self.matches.len()).then_some(selected_match)
-        });
+    fn clear_cached_results(&mut self) {
+        self.clear_matches();
+        self.completed_query = None;
+        self.completed_feedback = None;
+    }
+
+    fn complete_query(&mut self, result: Result<Vec<RegionSearchMatch>, String>) {
+        self.completed_query = Some(self.query.trim().to_string());
+        match result {
+            Ok(matches) => {
+                self.matches = matches;
+                self.selected_match = None;
+                self.completed_feedback = None;
+            }
+            Err(feedback) => {
+                self.clear_matches();
+                self.completed_feedback = Some(feedback);
+            }
+        }
     }
 
     fn move_selection(&mut self, delta: isize) {
@@ -84,25 +135,25 @@ impl RegionSearchState {
         });
     }
 
-    fn handle_key(&mut self, key: KeyEvent) -> RegionSearchInputAction {
+    fn handle_key_at(&mut self, key: KeyEvent, now: Instant) -> RegionSearchInputAction {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('u') {
             self.query.clear();
-            self.clear_matches();
+            self.clear_search_state();
             return RegionSearchInputAction::Cleared;
         }
         match key.code {
             KeyCode::Char(character) => {
                 self.query.push(character);
-                self.selected_match = None;
+                self.schedule_query(now);
                 RegionSearchInputAction::Changed
             }
             KeyCode::Backspace => {
                 if self.query.pop().is_some() {
-                    self.selected_match = None;
                     if self.query.is_empty() {
-                        self.clear_matches();
+                        self.clear_search_state();
                         RegionSearchInputAction::Cleared
                     } else {
+                        self.schedule_query(now);
                         RegionSearchInputAction::Changed
                     }
                 } else {
@@ -117,26 +168,64 @@ impl RegionSearchState {
                 self.move_selection(1);
                 RegionSearchInputAction::Ignored
             }
-            KeyCode::Enter => self
+            KeyCode::Enter if !self.selection_pending => self
                 .selected_match
                 .and_then(|selected_match| self.matches.get(selected_match))
                 .cloned()
                 .map_or(RegionSearchInputAction::Ignored, |region_match| {
                     RegionSearchInputAction::Selected(Box::new(region_match))
                 }),
-            KeyCode::Esc => RegionSearchInputAction::Closed,
+            KeyCode::Enter => RegionSearchInputAction::Ignored,
+            KeyCode::Esc => {
+                self.blur();
+                RegionSearchInputAction::Closed
+            }
             _ => RegionSearchInputAction::Ignored,
         }
     }
+
+    fn due_query(&mut self, now: Instant) -> Option<(u64, String)> {
+        if self.search_due.is_some_and(|search_due| now >= search_due) {
+            self.search_due = None;
+            Some((self.generation, self.query.trim().to_string()))
+        } else {
+            None
+        }
+    }
 }
+
+const REGION_SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
 
 fn is_region_search_command(key_code: KeyCode) -> bool {
     key_code == KeyCode::Char('g')
 }
 
-fn focus_region_search(state: &mut RegionSearchState) {
+fn focus_region_search(state: &mut RegionSearchState, now: Instant) {
     state.focused = true;
-    state.clear_matches();
+    if state.completed_query.as_deref() != Some(state.query.trim()) {
+        state.schedule_query(now);
+    }
+}
+
+fn current_region_search_context(
+    workspace: &Workspace,
+    collection_name: &str,
+    current_block_group: Option<&BlockGroup>,
+    history_ref: Option<&str>,
+    annotation_files: &[AnnotationFileEntry],
+    active_annotation_files: &HashSet<HashId>,
+) -> Option<RegionSearchContext> {
+    current_block_group.map(|block_group| {
+        RegionSearchContext::new(
+            workspace,
+            collection_name,
+            block_group.sample_name.as_str(),
+            block_group,
+            history_ref,
+            annotation_files,
+            active_annotation_files,
+        )
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -148,28 +237,41 @@ enum RegionSearchInputAction {
     Ignored,
 }
 
-fn refresh_region_search(
-    state: &mut RegionSearchState,
-    search_error: &mut Option<String>,
-    request: Option<&RegionSearchRequest<'_>>,
-) {
-    state.selected_match = None;
-    *search_error = None;
-    if state.query.trim().is_empty() {
-        state.clear_matches();
-        return;
+fn queue_region_search_task(
+    worker: &RegionSearchWorker,
+    task_in_flight: &mut bool,
+    pending_task: &mut Option<RegionSearchTask>,
+    task: RegionSearchTask,
+) -> Result<(), String> {
+    if *task_in_flight {
+        *pending_task = Some(task);
+        Ok(())
+    } else {
+        worker.submit(task)?;
+        *task_in_flight = true;
+        Ok(())
     }
-    let Some(request) = request else {
-        state.clear_matches();
-        *search_error = Some("select a block group first".to_string());
-        return;
-    };
-    match resolve_region_search_matches(request, state.query.trim()) {
-        Ok(matches) => state.set_matches(matches),
-        Err(error) => {
-            state.clear_matches();
-            *search_error = Some(error);
-        }
+}
+
+fn select_region_search_match(
+    state: &mut RegionSearchState,
+    worker: &RegionSearchWorker,
+    context: Option<RegionSearchContext>,
+    task_in_flight: &mut bool,
+    pending_task: &mut Option<RegionSearchTask>,
+    search_match: RegionSearchMatch,
+) -> Result<Option<RegionSearchMatch>, String> {
+    if state.selection_pending {
+        return Ok(None);
+    }
+    if search_match.needs_selection_resolution() {
+        let context = context.ok_or_else(|| "select a block group first".to_string())?;
+        let task = RegionSearchTask::resolve_selection(state.generation, context, search_match);
+        queue_region_search_task(worker, task_in_flight, pending_task, task)?;
+        state.selection_pending = true;
+        Ok(None)
+    } else {
+        Ok(Some(search_match))
     }
 }
 
@@ -178,6 +280,48 @@ fn search_match_window_start(selected_match: Option<usize>, match_count: usize) 
         .unwrap_or(0)
         .saturating_sub(4)
         .min(match_count.saturating_sub(5))
+}
+
+fn is_current_search_generation(state: &RegionSearchState, generation: u64) -> bool {
+    state.focused && state.generation == generation
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct RegionSearchViewIdentity {
+    collection_name: String,
+    selected_block_group_id: Option<HashId>,
+    current_block_group_id: Option<HashId>,
+    current_block_group_name: Option<String>,
+    current_sample_name: Option<String>,
+    history_ref: Option<String>,
+    active_file_ids: Vec<HashId>,
+    annotation_files: Vec<AnnotationFileEntry>,
+}
+
+impl RegionSearchViewIdentity {
+    fn new(
+        collection_name: &str,
+        selected_block_group_id: Option<HashId>,
+        current_block_group: Option<&BlockGroup>,
+        history_ref: Option<&str>,
+        annotation_files: &[AnnotationFileEntry],
+        active_annotation_files: &HashSet<HashId>,
+    ) -> Self {
+        let mut active_file_ids = active_annotation_files.iter().copied().collect::<Vec<_>>();
+        active_file_ids.sort_unstable();
+        Self {
+            collection_name: collection_name.to_string(),
+            selected_block_group_id,
+            current_block_group_id: current_block_group.map(|block_group| block_group.id),
+            current_block_group_name: current_block_group
+                .map(|block_group| block_group.name.clone()),
+            current_sample_name: current_block_group
+                .map(|block_group| block_group.sample_name.clone()),
+            history_ref: history_ref.map(str::to_string),
+            active_file_ids,
+            annotation_files: annotation_files.to_vec(),
+        }
+    }
 }
 
 // Frequency by which we check for external updates to the db
@@ -190,330 +334,518 @@ enum PanelMode {
     Messages,
 }
 
-fn get_empty_graph() -> GenGraph {
-    let mut g = GenGraph::new();
-    g.add_node(GraphNode {
-        node_id: PATH_START_NODE_ID,
-        sequence_start: 0,
-        sequence_end: 0,
-    });
-    g
-}
-
-/// Get the most recent path for a block group and map it to GraphNodes in the current graph
-fn get_block_group_path_nodes(
-    conn: &GraphConnection,
-    block_group_id: &gen_core::HashId,
-    graph: &GenGraph,
-) -> Result<Vec<gen_graph::GraphNode>, String> {
-    // Query the database for the most recent path for this block group
-    let path = BlockGroup::get_current_path(conn, block_group_id, None)
-        .map_err(|error| format!("Failed to query path: {error}"))?;
-
-    let path_blocks = path.coordinate_blocks(conn, None);
-
-    let path_nodes = project_path_overlay_nodes(graph, &path_blocks);
-    if path_nodes.is_empty() {
-        return Err("Path nodes not found in current graph state".to_string());
-    }
-
-    Ok(path_nodes)
-}
-
-/// Toggle the path overlay for a block group.
-///
-/// The path lives in `overlays` alongside the annotation overlays and is repainted each
-/// frame by the render loop, so this only adds or removes it. Returns whether the path
-/// overlay is now enabled.
-fn toggle_path_highlight(
-    conn: &GraphConnection,
-    controller: &GraphController<GenGraph, GenGraphNodeSizer>,
-    block_group_id: &gen_core::HashId,
-    color: ratatui::style::Color,
-    overlays: &mut Vec<GraphOverlay>,
-) -> Result<bool, String> {
-    if has_path_overlay(overlays) {
-        remove_path_overlay(overlays);
-        Ok(false)
-    } else {
-        let style = PathStyle::new(color)
-            .with_line_style(LineStyle::Bold)
-            .with_merge_glyphs(true);
-        let path_nodes = get_block_group_path_nodes(conn, block_group_id, controller.graph())?;
-        set_path_overlay(overlays, style, path_nodes);
-        Ok(true)
-    }
-}
-
-/// Node IDs present in the current viewport (excluding terminal start/end nodes).
-pub(crate) fn extract_viewport_node_ids(
-    controller: &GraphController<GenGraph, GenGraphNodeSizer>,
-) -> HashSet<HashId> {
-    use gen_core::{is_end_node, is_start_node};
-    use petgraph::visit::NodeIndexable;
-    let graph = controller.graph();
-    controller
-        .get_viewport_graph()
-        .data_nodes()
-        .map(|(_, idx, _)| <&GenGraph as NodeIndexable>::from_index(&graph, idx.index()).node_id)
-        .filter(|&id| !is_start_node(id) && !is_end_node(id))
-        .collect()
-}
-
-/// Compute the coordinate window (min sequence start, max sequence end) of visible blocks
-/// in the current viewport, using the graph controller's viewport graph.
-pub fn current_view_coordinate_window(
-    controller: &GraphController<GenGraph, GenGraphNodeSizer>,
+/// Compute the coordinate window (min sequence start, max sequence end) spanned by the
+/// currently active crawled neighborhood.
+pub(crate) fn active_neighborhood_coordinate_window<S: GraphSource<ProjectedGraph>>(
+    engine: &LayoutEngine<ProjectedGraph, S>,
 ) -> Option<(i64, i64)> {
-    use gen_core::{is_end_node, is_start_node};
-    use petgraph::visit::NodeIndexable;
-
-    let viewport_graph = controller.get_viewport_graph();
-    let graph = controller.graph();
+    let world = engine.active_world()?;
     let mut start = i64::MAX;
     let mut end = i64::MIN;
 
-    for (_world_pos, domain_idx, _layout_node) in viewport_graph.data_nodes() {
-        let block = <&GenGraph as NodeIndexable>::from_index(&graph, domain_idx.index());
-        if is_start_node(block.node_id) || is_end_node(block.node_id) {
+    for node in world.members() {
+        if is_start_node(node.node_id) || is_end_node(node.node_id) {
             continue;
         }
-        start = start.min(block.sequence_start);
-        end = end.max(block.sequence_end);
+        start = start.min(node.sequence_start);
+        end = end.max(node.sequence_end);
     }
 
     (start <= end).then_some((start, end))
 }
 
-pub fn expand_query_window(window: (i64, i64)) -> (i64, i64) {
+pub(crate) fn expand_query_window(window: (i64, i64)) -> (i64, i64) {
     let span = (window.1 - window.0).max(1);
     (window.0.saturating_sub(span), window.1.saturating_add(span))
 }
 
-struct AnnotationViewportRequest<'a> {
-    conn: &'a GraphConnection,
-    workspace: &'a Workspace,
-    history_ref: Option<&'a str>,
-    block_group: &'a BlockGroup,
-    node_ids: &'a HashSet<HashId>,
-}
-
-fn load_annotation_groups_for_viewport(
-    request: AnnotationViewportRequest<'_>,
+/// Mirror a [`GroupReload`](crate::views::gen_graph_controller::GroupReload) into the
+/// sidebar's active annotation groups and the message bar.
+fn apply_group_reload(
+    sync: WorldSync,
     explorer_state: &mut CollectionExplorerState,
-    overlays: &mut Vec<GraphOverlay>,
     messages: &mut crate::views::messages::MessageBuffer,
 ) {
-    for entry in
-        load_annotation_group_entries(request.conn, request.block_group, request.history_ref)
-    {
-        let spans = match load_annotations_for_group(&AnnotationGroupTrackRequest {
-            conn: request.conn,
-            workspace: request.workspace,
-            history_ref: request.history_ref,
-            current_block_group: request.block_group,
-            entry: &entry,
-            node_ids: request.node_ids,
-        }) {
-            Ok(spans) => spans,
-            Err(err) => {
-                messages.push_warn(format!(
-                    "Failed to load annotations for group {}: {err}",
-                    entry.id
-                ));
-                continue;
+    let Some(group_reload) = sync.group_reload else {
+        return;
+    };
+    explorer_state.active_annotation_groups.clear();
+    explorer_state
+        .active_annotation_groups
+        .extend(group_reload.loaded);
+    for warning in group_reload.warnings {
+        messages.push_warn(warning);
+    }
+}
+
+/// Everything `handle_annotation_toggle_requests` needs to service a pending file/group
+/// toggle from the sidebar - grouped into one struct since it's all `&`-borrowed context
+/// gathered from several owning locals in `view_block_group`, shared unchanged between
+/// the keyboard and mouse call sites.
+struct AnnotationToggleContext<'a, S: GraphSource<ProjectedGraph>> {
+    conn: &'a GraphConnection,
+    history_ref: Option<&'a str>,
+    collection_name: &'a str,
+    current_block_group: Option<&'a BlockGroup>,
+    graph_engine: &'a LayoutEngine<ProjectedGraph, S>,
+    explorer: &'a CollectionExplorer,
+    is_loading: bool,
+}
+
+/// Service a pending annotation file or group toggle request left on `explorer_state` by
+/// the sidebar's input/mouse handling. Shared by the keyboard and mouse event branches in
+/// `view_block_group`'s event loop, which both route sidebar interaction through the same
+/// `CollectionExplorerState` toggle-request fields. File tracks load in the background, so
+/// activating one only queues the load; groups still load inline from the active neighborhood.
+fn handle_annotation_toggle_requests<S: GraphSource<ProjectedGraph>>(
+    ctx: &AnnotationToggleContext<S>,
+    explorer_state: &mut CollectionExplorerState,
+    overlays: &mut Vec<GraphOverlay>,
+    annotation_loads: &mut AnnotationLoadCoordinator,
+    annotation_file_index_available: &mut HashMap<HashId, bool>,
+    annotation_file_loaded_windows: &mut HashMap<HashId, (i64, i64)>,
+    messages: &mut crate::views::messages::MessageBuffer,
+) {
+    if let Some(toggled_id) = explorer_state.annotation_file_toggle_requested.take() {
+        if explorer_state.is_annotation_file_active(&toggled_id) {
+            if !ctx.is_loading
+                && let Some(entry) = ctx.explorer.annotation_file_entry(&toggled_id)
+                && let Some(block_group) = ctx.current_block_group
+            {
+                let node_filter = active_neighborhood_node_ids(ctx.graph_engine);
+                let context = AnnotationFileActivationContext {
+                    collection_name: ctx.collection_name,
+                    history_ref: ctx.history_ref,
+                    block_group,
+                    node_filter: &node_filter,
+                    query_window: active_neighborhood_coordinate_window(ctx.graph_engine)
+                        .map(expand_query_window),
+                };
+                annotation_loads.queue_activation(annotation_file_load_spec(&context, entry));
             }
-        };
-        if spans.is_empty() {
-            continue;
+        } else {
+            annotation_loads.cancel_file(toggled_id);
+            remove_track_overlays(overlays, &file_track_key(&toggled_id));
+            annotation_file_index_available.remove(&toggled_id);
+            annotation_file_loaded_windows.remove(&toggled_id);
         }
-        explorer_state
-            .active_annotation_groups
-            .insert(entry.id.clone());
-        replace_track_overlays(overlays, &group_track_key(&entry.id), spans);
+    }
+
+    if let Some(toggled_group) = explorer_state.annotation_group_toggle_requested.take() {
+        if explorer_state.is_annotation_group_active(&toggled_group) {
+            if ctx.current_block_group.is_some() {
+                let node_ids = active_neighborhood_node_ids(ctx.graph_engine);
+                let entry = ctx.explorer.annotation_group_entry(&toggled_group);
+                let spans = match entry.map(|entry| {
+                    load_annotations_for_group(&AnnotationGroupTrackRequest {
+                        conn: ctx.conn,
+                        history_ref: ctx.history_ref,
+                        entry,
+                        projection_graph: ctx.graph_engine.graph(),
+                        node_ids: &node_ids,
+                    })
+                }) {
+                    Some(Ok(spans)) => spans,
+                    Some(Err(err)) => {
+                        messages.push_warn(format!(
+                            "Failed to load annotations for group {toggled_group}: {err}"
+                        ));
+                        Vec::new()
+                    }
+                    None => Vec::new(),
+                };
+                if spans.is_empty() {
+                    explorer_state.deactivate_annotation_group(&toggled_group);
+                } else {
+                    replace_track_overlays(overlays, &group_track_key(&toggled_group), spans);
+                }
+            }
+        } else {
+            remove_track_overlays(overlays, &group_track_key(&toggled_group));
+        }
     }
 }
 
 /// Shared inputs for loading an annotation file's track, common to activating one file
-/// (on checkbox toggle) and auto-activating every available file on load.
+/// (on checkbox toggle) and auto-activating every available file on load. `node_filter` is the
+/// active crawled neighborhood at queue time, so the worker never materializes the full graph.
 struct AnnotationFileActivationContext<'a> {
-    conn: &'a GraphConnection,
-    history_ref: Option<&'a str>,
-    workspace: &'a Workspace,
     collection_name: &'a str,
-    sample_name: &'a str,
-    block_group_name: Option<&'a str>,
-    block_graph: &'a GenGraph,
+    history_ref: Option<&'a str>,
+    block_group: &'a BlockGroup,
+    node_filter: &'a HashSet<HashId>,
     query_window: Option<(i64, i64)>,
 }
 
-/// Load `entry`'s track and record its overlays, index availability, and loaded window.
-/// Shared by the checkbox toggle-on handlers and by automatic activation on load.
-fn activate_annotation_file(
+fn annotation_file_load_spec(
     context: &AnnotationFileActivationContext,
     entry: &AnnotationFileEntry,
-    overlays: &mut Vec<GraphOverlay>,
-    annotation_file_index_available: &mut HashMap<HashId, bool>,
-    annotation_file_loaded_windows: &mut HashMap<HashId, (i64, i64)>,
-) -> Result<(), Box<dyn Error>> {
-    let node_filter: HashSet<HashId> = context
-        .block_graph
-        .nodes()
-        .map(|node| node.node_id)
-        .collect();
-    let request = AnnotationFileTrackRequest {
-        conn: context.conn,
-        history_ref: context.history_ref,
-        workspace: context.workspace,
-        collection_name: context.collection_name,
-        sample_name: context.sample_name,
-        block_group_name: context.block_group_name,
+) -> AnnotationLoadSpec {
+    AnnotationLoadSpec {
+        collection_name: context.collection_name.to_string(),
+        sample_name: context.block_group.sample_name.clone(),
+        block_group_id: context.block_group.id,
+        block_group_name: context.block_group.name.clone(),
+        history_ref: context.history_ref.map(str::to_string),
         query_window: context.query_window,
-        node_filter: &node_filter,
-        entry,
-    };
-    let load = load_annotation_file_track(&request)?;
-    let id = entry.file_addition.id;
-    replace_track_overlays(overlays, &file_track_key(&id), load.track.annotations);
-    annotation_file_index_available.insert(id, load.index_available);
-    if let Some(window) = load.loaded_window {
-        annotation_file_loaded_windows.insert(id, window);
-    } else {
-        annotation_file_loaded_windows.remove(&id);
+        node_filter: context.node_filter.clone(),
+        entry: entry.clone(),
     }
-    Ok(())
 }
 
-/// Activate every annotation file that isn't already active, skipping any whose
-/// underlying file isn't available (deleted, moved, or otherwise unresolvable) so a
-/// missing file doesn't block the rest from showing. Mirrors
-/// `load_annotation_groups_for_viewport`'s auto-activation of DB-derived groups.
+/// Queue automatic file loading without holding up input or redraws.
+/// Files are activated fresh whenever the viewer opens, the collection or block group changes, or
+/// the file list changes, so every listed file is offered to the next activation pass.
+fn annotation_file_ids(entries: &[AnnotationFileEntry]) -> Vec<HashId> {
+    entries.iter().map(|entry| entry.file_addition.id).collect()
+}
+
 fn auto_activate_annotation_files_for_viewport(
     context: &AnnotationFileActivationContext,
     entries: &[AnnotationFileEntry],
     explorer_state: &mut CollectionExplorerState,
-    overlays: &mut Vec<GraphOverlay>,
-    annotation_file_index_available: &mut HashMap<HashId, bool>,
-    annotation_file_loaded_windows: &mut HashMap<HashId, (i64, i64)>,
+    annotation_file_index_available: &HashMap<HashId, bool>,
+    annotation_loads: &mut AnnotationLoadCoordinator,
 ) {
     for entry in entries {
         let id = entry.file_addition.id;
-        if explorer_state.is_annotation_file_active(&id) {
-            continue;
-        }
-        if activate_annotation_file(
-            context,
-            entry,
-            overlays,
-            annotation_file_index_available,
-            annotation_file_loaded_windows,
-        )
-        .is_ok()
-        {
+        let active = explorer_state.is_annotation_file_active(&id);
+        if !active {
             explorer_state.active_annotation_files.insert(id);
+        }
+        if (!active || !annotation_file_index_available.contains_key(&id))
+            && !annotation_loads.has_current_work_for_file(id)
+        {
+            annotation_loads.queue_activation(annotation_file_load_spec(context, entry));
         }
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "CLI entrypoint needs to forward explicit view selection and history state"
-)]
-pub fn view_block_group(
-    conn: &GraphConnection,
-    config_conn: &gen_models::db::ConfigConnection,
-    workspace: &gen_core::config::Workspace,
-    name: Option<String>,
-    sample_name: Option<String>,
-    collection_name: &str,
-    position: Option<String>, // Node ID and offset
+fn annotation_file_result_matches_view(
+    identity: &AnnotationLoadIdentity,
+    current_collection_name: &str,
+    selected_block_group_id: Option<HashId>,
+    current_block_group: Option<&BlockGroup>,
     history_ref: Option<&str>,
+) -> bool {
+    identity.collection_name == current_collection_name
+        && selected_block_group_id == Some(identity.block_group_id)
+        && identity.history_ref.as_deref() == history_ref
+        && current_block_group.is_some_and(|block_group| {
+            identity.block_group_id == block_group.id
+                && identity.block_group_name == block_group.name
+                && identity.sample_name == block_group.sample_name
+        })
+}
+
+fn annotation_result_window_covers(
+    indexed: bool,
+    loaded_window: Option<(i64, i64)>,
+    visible_window: Option<(i64, i64)>,
+) -> bool {
+    if !indexed || visible_window.is_none() {
+        return true;
+    }
+    let (Some((loaded_start, loaded_end)), Some((visible_start, visible_end))) =
+        (loaded_window, visible_window)
+    else {
+        return false;
+    };
+    loaded_start <= visible_start && loaded_end >= visible_end
+}
+
+struct AnnotationLoadView<'a> {
+    collection_name: &'a str,
+    selected_block_group_id: Option<HashId>,
+    block_group: Option<&'a BlockGroup>,
+    history_ref: Option<&'a str>,
+    visible_window: Option<(i64, i64)>,
+    explorer: &'a CollectionExplorer,
+}
+
+struct AnnotationLoadUiState<'a> {
+    explorer_state: &'a mut CollectionExplorerState,
+    overlays: &'a mut Vec<GraphOverlay>,
+    index_available: &'a mut HashMap<HashId, bool>,
+    loaded_windows: &'a mut HashMap<HashId, (i64, i64)>,
+    messages: &'a mut crate::views::messages::MessageBuffer,
+}
+
+fn apply_annotation_load_result(
+    result: AnnotationLoadResult,
+    annotation_loads: &mut AnnotationLoadCoordinator,
+    view: AnnotationLoadView<'_>,
+    state: AnnotationLoadUiState<'_>,
+) {
+    let file_id = result.identity.entry.file_addition.id;
+    if !annotation_loads.is_current(&result.identity)
+        || !state.explorer_state.is_annotation_file_active(&file_id)
+        || !annotation_file_result_matches_view(
+            &result.identity,
+            view.collection_name,
+            view.selected_block_group_id,
+            view.block_group,
+            view.history_ref,
+        )
+        || view.explorer.annotation_file_entry(&file_id) != Some(&result.identity.entry)
+    {
+        return;
+    }
+
+    match result.result {
+        Ok(load) => {
+            state.index_available.insert(file_id, load.index_available);
+            if !annotation_result_window_covers(
+                load.index_available,
+                load.loaded_window,
+                view.visible_window,
+            ) {
+                return;
+            }
+            replace_track_overlays(
+                state.overlays,
+                &file_track_key(&file_id),
+                load.track.annotations,
+            );
+            if let Some(window) = load.loaded_window {
+                state.loaded_windows.insert(file_id, window);
+                annotation_loads.cancel_pending_reloads(file_id);
+            } else {
+                state.loaded_windows.remove(&file_id);
+            }
+        }
+        Err(error) => {
+            state.messages.push_warn(format!(
+                "Failed to load annotation file {}: {error}",
+                result.identity.entry.display_name
+            ));
+            annotation_loads.cancel_file(file_id);
+            state.explorer_state.deactivate_annotation_file(&file_id);
+            remove_track_overlays(state.overlays, &file_track_key(&file_id));
+            state.index_available.remove(&file_id);
+            state.loaded_windows.remove(&file_id);
+        }
+    }
+}
+
+/// How long the event loop may sleep before background work needs another look. Annotation
+/// loads and region searches finish on worker threads, and a debounced search query comes due
+/// on a timer, so neither produces an input event of its own.
+fn background_work_wait(
+    annotation_loads: &AnnotationLoadCoordinator,
+    search_state: &RegionSearchState,
+    search_is_working: bool,
+) -> Duration {
+    let mut wait = if annotation_loads.is_busy() {
+        Duration::from_millis(75)
+    } else {
+        Duration::from_secs(3600)
+    };
+    if let Some(search_due) = search_state.search_due {
+        wait = wait.min(search_due.saturating_duration_since(Instant::now()));
+    }
+    if search_is_working || search_state.selection_pending {
+        wait = wait.min(Duration::from_millis(75));
+    }
+    wait
+}
+
+/// Read and drop every input event already waiting, returning whether one was a resize. The
+/// viewers call it after drawing the world a door led into, since input that queued up while
+/// that world loaded was aimed at the screen the user left.
+pub(crate) fn discard_pending_input() -> std::io::Result<bool> {
+    let mut resized = false;
+    while let Some(input_event) = poll_immediate_event()? {
+        resized |= matches!(input_event, Event::Resize(..));
+    }
+    Ok(resized)
+}
+
+/// Initial graph selection and navigation for the full-screen viewer.
+pub struct BlockGroupViewOptions<'a> {
+    /// Graph to select when opening the viewer.
+    pub name: Option<String>,
+    /// Sample containing the selected graph.
+    pub sample_name: Option<String>,
+    /// Collection to browse.
+    pub collection_name: &'a str,
+    /// Requested node ID and offset.
+    pub position: Option<String>,
+    /// Historical revision to display, if requested.
+    pub history_ref: Option<&'a str>,
+    /// A graph already on screen, such as the inline widget's, to keep drawing instead of
+    /// loading the selected graph again.
+    pub controller: Option<Box<GenGraphController>>,
+}
+
+/// The controller the full-screen viewer starts on: `handed_over` when given, otherwise a new
+/// one, with `selected` open unless it already is.
+///
+/// A handed-over controller keeps its loaded batches, overlays and annotation groups. Its
+/// camera was placed for the previous viewer's area, so it is reframed on the cursor node.
+fn starting_controller(
+    conn: &GraphConnection,
+    workspace: &Workspace,
+    history_ref: Option<&str>,
+    handed_over: Option<Box<GenGraphController>>,
+    selected: Option<&BlockGroup>,
+) -> Result<GenGraphController, Box<dyn Error>> {
+    let mut controller = match handed_over {
+        Some(controller) => *controller,
+        None => GenGraphController::new(
+            GraphDatabase::for_connection(conn, workspace)?,
+            history_ref.map(String::from),
+        ),
+    };
+    if let Some(selected) = selected
+        && controller.block_group().map(|open| open.id) != Some(selected.id)
+    {
+        controller.open_block_group(&selected.id)?;
+    }
+    controller.reframe_on_cursor();
+    Ok(controller)
+}
+
+/// Where a user-typed graph name should be found.
+pub struct BlockGroupLookup<'a> {
+    pub collection_name: &'a str,
+    pub sample_name: &'a str,
+    pub name: &'a str,
+    pub history_ref: Option<&'a str>,
+}
+
+/// A graph name typed on the command line that matches nothing; the message lists the graphs
+/// that do exist so a collection name given in place of a graph name is easy to spot.
+#[derive(Debug)]
+pub struct MissingBlockGroupError {
+    message: String,
+}
+
+impl fmt::Display for MissingBlockGroupError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl Error for MissingBlockGroupError {}
+
+/// Looks up the graph a user asked to view, turning a miss into an error that names the graph,
+/// sample and collection and lists the graphs available for that sample and collection.
+pub fn find_block_group(
+    conn: &GraphConnection,
+    lookup: &BlockGroupLookup<'_>,
+) -> Result<BlockGroup, MissingBlockGroupError> {
+    let BlockGroupLookup {
+        collection_name,
+        sample_name,
+        name,
+        history_ref,
+    } = *lookup;
+    BlockGroup::get_by_name(conn, collection_name, sample_name, name, history_ref).map_err(|_| {
+        let mut message = format!(
+            "No graph named {name:?} for sample {sample_name:?} in collection {collection_name:?}."
+        );
+        let mut available: Vec<String> = BlockGroup::select(conn)
+            .collection_name(collection_name)
+            .sample_name(sample_name)
+            .with_ref(history_ref)
+            .load()
+            .map(|block_groups| {
+                block_groups
+                    .into_iter()
+                    .map(|block_group| block_group.name)
+                    .collect()
+            })
+            .unwrap_or_default();
+        available.sort();
+        available.dedup();
+        if !available.is_empty() {
+            message.push_str(&format!(
+                " Graphs available for that sample and collection: {}.",
+                available.join(", ")
+            ));
+        }
+        MissingBlockGroupError { message }
+    })
+}
+
+/// Send overlay escapes to the terminal and flush them. Without the flush, the escapes that
+/// delete the curve images sit in the backend's buffer until the next frame draws, so
+/// switching back to the rectilinear layout would leave the curves on screen.
+fn write_overlay_escapes(output: &mut impl Write, escapes: &[u8]) -> io::Result<()> {
+    if escapes.is_empty() {
+        return Ok(());
+    }
+    output.write_all(escapes)?;
+    output.flush()
+}
+
+/// Close the synchronized update opened before a curved frame and flush it, so the terminal
+/// presents the cells and the curves together. Terminals bound how long they hold a
+/// synchronized update and show whatever has arrived when it runs out, so the frame's
+/// work between the two markers has to stay short.
+fn end_synchronized_update(output: &mut impl Write) -> io::Result<()> {
+    queue!(output, EndSynchronizedUpdate)?;
+    output.flush()
+}
+
+pub fn view_block_group<'a>(
+    conn: &'a GraphConnection,
+    config_conn: &gen_models::db::ConfigConnection,
+    workspace: &'a Workspace,
+    options: BlockGroupViewOptions<'a>,
 ) -> Result<(), Box<dyn Error>> {
-    let mut current_collection_name = collection_name.to_string();
+    let BlockGroupViewOptions {
+        name,
+        sample_name,
+        collection_name,
+        position,
+        history_ref,
+        controller: handed_over,
+    } = options;
     let progress_bar = get_handler();
     let bar = progress_bar.add(get_time_elapsed_bar());
     let _ = progress_bar.println("Loading block group");
 
-    // Get the node object corresponding to the position given by the user
-    let origin = if let Some(position_str) = position {
-        let parts = position_str.split(":").collect::<Vec<&str>>();
-        if parts.len() != 2 {
-            panic!("Invalid position: {}", position_str);
-        }
-        let node_id = HashId::try_from(parts[0])?;
-        let offset = parts[1].parse::<i64>().unwrap();
-        let node = Node::select(conn)
-            .id(node_id)
-            .load()?
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("node {node_id} was not found"),
-                )
-            })?;
-        Some((node, offset))
-    } else {
-        None
-    };
-
-    let mut block_graph;
-    let mut block_group_id: Option<gen_core::HashId> = None;
     let mut focus_zone = FocusZone::Sidebar;
     let mut explorer_state = CollectionExplorerState::new();
     if let Some(ref s) = sample_name {
         explorer_state.set_sample_expanded(s, true);
     }
 
-    if let (Some(name), Some(sample_name)) = (name, sample_name.as_ref()) {
-        let block_group = BlockGroup::get_by_name(
+    let selected = match (name, sample_name.as_ref()) {
+        (Some(name), Some(sample_name)) => Some(find_block_group(
             conn,
-            &current_collection_name,
-            sample_name,
-            &name,
-            history_ref,
-        );
-
-        if block_group.is_err() {
-            panic!(
-                "No block group found with name {:?} and sample {:?} in collection {} ",
-                name,
-                sample_name.clone(),
-                current_collection_name
-            );
-        }
-
-        let block_group = block_group.unwrap();
-        block_group_id = Some(block_group.id);
-        block_graph = BlockGroup::get_graph(conn, workspace, &block_group.id, history_ref)?;
-        explorer_state.selected_block_group_id = Some(block_group.id);
+            &BlockGroupLookup {
+                collection_name,
+                sample_name,
+                name: &name,
+                history_ref,
+            },
+        )?),
+        _ => None,
+    };
+    // The graph, its view, dimming and overlays; drawn into the canvas area each frame.
+    let mut controller =
+        starting_controller(conn, workspace, history_ref, handed_over, selected.as_ref())?;
+    let block_group_id = controller.block_group().map(|block_group| block_group.id);
+    if block_group_id.is_some() {
+        explorer_state.selected_block_group_id = block_group_id;
         focus_zone = FocusZone::Canvas;
-    } else {
-        block_graph = get_empty_graph();
     }
+    explorer_state.active_annotation_groups.extend(
+        controller
+            .loaded_annotation_groups()
+            .map(ToString::to_string),
+    );
 
     bar.finish();
 
     let mut messages = crate::views::messages::MessageBuffer::new(MESSAGE_BUFFER_LIMIT);
-    // Every annotation currently painted on the canvas, from both loaded files and
-    // loaded groups, keyed by track (see `graph_overlay::file_track_key`/`group_track_key`).
-    let mut overlays: Vec<GraphOverlay> = Vec::new();
-    let mut annotation_colors = AnnotationColorCache::new();
-    let mut annotation_file_index_available: std::collections::HashMap<HashId, bool> =
-        std::collections::HashMap::new();
-    let mut annotation_file_loaded_windows: std::collections::HashMap<HashId, (i64, i64)> =
-        std::collections::HashMap::new();
-    let mut current_block_group =
-        block_group_id.map(
-            |bg_id| match BlockGroup::get_by_id(conn, &bg_id, history_ref) {
-                Ok(bg) => bg,
-                Err(err) => {
-                    // TODO: Handle these with messages instead of panic'ing
-                    panic!("Failed to load block group {bg_id}: {err}");
-                }
-            },
-        );
+    let mut annotation_file_index_available: HashMap<HashId, bool> = HashMap::new();
+    let mut annotation_file_loaded_windows: HashMap<HashId, (i64, i64)> = HashMap::new();
+    let mut current_block_group = controller.block_group().cloned();
+    let mut current_collection_name = collection_name.to_string();
 
     // Create explorer and its state that persists across frames
     let mut explorer = CollectionExplorer::new(
@@ -521,25 +853,38 @@ pub fn view_block_group(
         config_conn,
         sample_name.as_deref(),
         current_block_group.as_ref(),
-        &current_collection_name,
+        collection_name,
         history_ref,
     );
 
+    let mut pending_annotation_file_loads = annotation_file_ids(&explorer.data.annotation_files);
+
     // Create the graph controller and initial graph
     let bar = progress_bar.add(get_time_elapsed_bar());
-    let _ = progress_bar.println("Pre-computing layout in chunks");
-
-    let mut graph_controller = create_gen_graph_controller(block_graph.clone());
 
     // TODO: Handle origin positioning - not directly supported in new widget yet
-    if origin.is_some() {
-        warn!("Origin positioning not yet supported in GenGraphWidget");
+    if position.is_some() {
+        warn!("Origin positioning not yet supported in GenGraphController");
     }
 
     bar.finish();
 
-    let mut annotation_groups_loaded = false;
-    let mut annotation_files_loaded = false;
+    let worker_branch = if history_ref.is_none() {
+        Some(active_branch(conn)?)
+    } else {
+        None
+    };
+    let mut annotation_loads = AnnotationLoadCoordinator::new(
+        workspace.graph_db_path()?,
+        workspace.clone(),
+        worker_branch.clone(),
+        history_ref.map(str::to_string),
+    )?;
+    let region_search_worker = RegionSearchWorker::new(
+        workspace.graph_db_path()?,
+        worker_branch,
+        history_ref.map(str::to_string),
+    )?;
 
     // Setup terminal
     let mut session = TuiSession::enter()?;
@@ -547,9 +892,12 @@ pub fn view_block_group(
     let terminal = session.terminal_mut();
 
     // Basic event loop
-    let tick_rate = Duration::from_millis(16); // ~60fps
-    let mut last_tick = Instant::now();
-    let mut last_frame_time = Instant::now();
+    let mut kitty_overlay = KittyOverlayPresenter::default();
+    // The terminal is asked once, in raw mode and before any event is read, because its answer
+    // arrives on standard input. Curved edges are drawn through the Kitty graphics protocol, so
+    // a terminal without it keeps the rectilinear style.
+    let curved_layout_available = supports_kitty_graphics();
+    controller.set_curved_layout_available(curved_layout_available);
     let mut show_panel = false;
     let mut panel_mode = PanelMode::Details;
     let show_sidebar = true;
@@ -563,6 +911,9 @@ pub fn view_block_group(
     let mut last_search_dropdown_area = Rect::default();
     let mut search_state = RegionSearchState::default();
     let mut search_error: Option<String> = None;
+    let mut search_task_in_flight = false;
+    let mut pending_search_task: Option<RegionSearchTask> = None;
+    let mut search_view_identity: Option<RegionSearchViewIdentity> = None;
 
     // Track the last selected block group to detect changes
     let mut last_selected_block_group_id = block_group_id;
@@ -570,52 +921,108 @@ pub fn view_block_group(
     let mut is_loading = false;
     let mut last_refresh = Instant::now();
     let mut should_quit = false;
+    // Mouse capture reports every pointer movement; only events that can change the screen
+    // earn a redraw.
+    let mut needs_redraw = true;
+    let mut annotation_loads_were_busy = false;
+    // The batch the active annotation files were last projected onto.
+    let mut annotation_files_batch: Option<BatchId> = None;
+    // Set when a key or click takes a door. Input after it is left unread until the new world
+    // is drawn, then discarded.
+    let mut entered_door = false;
     loop {
-        // Drain ALL pending input events before doing any work
-        while crossterm::event::poll(Duration::from_millis(0))? {
-            match event::read()? {
-                event::Event::Key(key) if key.kind == KeyEventKind::Press => {
+        // Drain ALL pending input events before doing any work. Key repeats that piled up
+        // during a slow frame are trimmed so the camera does not jump to catch up.
+        let mut queued_events = Vec::new();
+        while !entered_door && let Some(input_event) = poll_immediate_event()? {
+            queued_events.push(input_event);
+        }
+        let queued_events = coalesce_movement_events(
+            queued_events,
+            focus_zone == FocusZone::Canvas && !search_state.focused,
+        );
+        for input_event in queued_events.events {
+            // A door's world is loaded before any input after it is read, so the rest of the
+            // batch goes unapplied.
+            if entered_door {
+                break;
+            }
+            if !matches!(
+                input_event,
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Moved,
+                    ..
+                })
+            ) {
+                needs_redraw = true;
+            }
+            if let Event::Mouse(mouse) = &input_event
+                && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                && search_state.focused
+                && !last_search_area.contains(Position {
+                    x: mouse.column,
+                    y: mouse.row,
+                })
+                && !last_search_dropdown_area.contains(Position {
+                    x: mouse.column,
+                    y: mouse.row,
+                })
+            {
+                search_state.blur();
+                pending_search_task = None;
+                search_error = None;
+            }
+            match input_event {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
                     if search_state.focused && !matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
                     {
-                        match search_state.handle_key(key) {
-                            RegionSearchInputAction::Changed => {
-                                let request = current_block_group.as_ref().map(|block_group| {
-                                    RegionSearchRequest {
-                                        conn,
-                                        collection_name: &current_collection_name,
-                                        sample_name: block_group.sample_name.as_str(),
-                                    }
-                                });
-                                refresh_region_search(
-                                    &mut search_state,
-                                    &mut search_error,
-                                    request.as_ref(),
-                                );
-                            }
+                        match search_state.handle_key_at(key, Instant::now()) {
+                            RegionSearchInputAction::Changed => search_error = None,
                             RegionSearchInputAction::Cleared => {
                                 search_error = None;
-                                remove_search_overlay(&mut overlays);
+                                pending_search_task = None;
+                                remove_search_overlay(controller.overlays_mut());
                             }
                             RegionSearchInputAction::Selected(search_match) => {
-                                match activate_search_match(
-                                    &mut graph_controller,
-                                    &mut overlays,
-                                    search_match.as_ref(),
-                                    conn,
+                                let context = current_region_search_context(
                                     workspace,
+                                    &current_collection_name,
+                                    current_block_group.as_ref(),
+                                    history_ref,
+                                    &explorer.data.annotation_files,
+                                    &explorer_state.active_annotation_files,
+                                );
+                                match select_region_search_match(
+                                    &mut search_state,
+                                    &region_search_worker,
+                                    context,
+                                    &mut search_task_in_flight,
+                                    &mut pending_search_task,
+                                    *search_match,
                                 ) {
-                                    Ok(()) => {
-                                        search_state.focused = false;
-                                        search_state.clear_matches();
-                                        search_error = None;
-                                        focus_zone = FocusZone::Canvas;
+                                    Ok(Some(search_match)) => {
+                                        match activate_search_match(
+                                            &mut controller,
+                                            &search_match,
+                                            conn,
+                                            workspace,
+                                        ) {
+                                            Ok(()) => {
+                                                search_state.blur();
+                                                pending_search_task = None;
+                                                search_error = None;
+                                                focus_zone = FocusZone::Canvas;
+                                            }
+                                            Err(error) => search_error = Some(error),
+                                        }
                                     }
+                                    Ok(None) => search_error = None,
                                     Err(error) => search_error = Some(error),
                                 }
                             }
                             RegionSearchInputAction::Closed => {
-                                search_state.focused = false;
-                                search_state.clear_matches();
+                                search_state.blur();
+                                pending_search_task = None;
                                 search_error = None;
                             }
                             RegionSearchInputAction::Ignored => {}
@@ -624,42 +1031,31 @@ pub fn view_block_group(
                     }
 
                     if search_state.focused {
-                        search_state.focused = false;
-                        search_state.clear_matches();
+                        search_state.blur();
+                        pending_search_task = None;
                         search_error = None;
                     }
 
                     if is_region_search_command(key.code) {
                         if !search_state.focused {
-                            focus_region_search(&mut search_state);
-                            let request = current_block_group.as_ref().map(|block_group| {
-                                RegionSearchRequest {
-                                    conn,
-                                    collection_name: &current_collection_name,
-                                    sample_name: block_group.sample_name.as_str(),
-                                }
-                            });
-                            refresh_region_search(
-                                &mut search_state,
-                                &mut search_error,
-                                request.as_ref(),
-                            );
+                            focus_region_search(&mut search_state, Instant::now());
+                            search_error = search_state.completed_feedback.clone();
                         }
                         continue;
                     }
 
                     // Any keyboard navigation shows the cursor.
-                    if !graph_controller.is_cursor_visible()
+                    if !controller.view_state().is_cursor_visible()
                         && matches!(
                             key.code,
                             KeyCode::Left
                                 | KeyCode::Right
                                 | KeyCode::Up
                                 | KeyCode::Down
-                                | KeyCode::Char('h' | 'j' | 'k' | 'l')
+                                | KeyCode::Char('h' | 'j' | 'k' | 'l' | 'w' | 'b' | 'e')
                         )
                     {
-                        graph_controller.show_cursor();
+                        controller.view_state_mut().show_cursor();
                     }
 
                     // Global handlers
@@ -714,56 +1110,33 @@ pub fn view_block_group(
                     match focus_zone {
                         FocusZone::Canvas => match key.code {
                             KeyCode::Enter => {
-                                if graph_controller.cursor.is_coarse_mode() {
-                                    graph_controller.cursor.set_coarse_mode(false);
-                                } else {
-                                    // TODO: Node selection not yet supported, always show panel for now
-                                    show_panel = true;
-                                    panel_mode = PanelMode::Details;
-                                    focus_zone = FocusZone::Panel;
-                                    tui_layout_change = true;
-                                }
+                                // TODO: Node selection not yet supported, always show panel for now
+                                show_panel = true;
+                                panel_mode = PanelMode::Details;
+                                focus_zone = FocusZone::Panel;
+                                tui_layout_change = true;
                             }
                             KeyCode::Esc => {
-                                if !graph_controller.is_cursor_visible() {
-                                    graph_controller.show_cursor();
-                                } else if !graph_controller.cursor.is_coarse_mode() {
-                                    graph_controller.cursor.set_coarse_mode(true);
+                                if !controller.view_state().is_cursor_visible() {
+                                    controller.view_state_mut().show_cursor();
                                 } else if !show_panel {
                                     focus_zone = FocusZone::Sidebar;
                                 }
                             }
-                            KeyCode::Char('p') => {
-                                if let Some(ref block_group_id) =
-                                    explorer_state.selected_block_group_id
-                                {
-                                    match toggle_path_highlight(
-                                        conn,
-                                        &graph_controller,
-                                        block_group_id,
-                                        Color::Red,
-                                        &mut overlays,
-                                    ) {
-                                        Ok(highlighting_enabled) => {
-                                            if highlighting_enabled {
-                                                info!(
-                                                    "Path highlighting enabled for block group {}",
-                                                    block_group_id
-                                                );
-                                            } else {
-                                                info!("Path highlighting disabled");
-                                            }
-                                        }
-                                        Err(err) => {
-                                            warn!("Failed to toggle path highlighting: {}", err);
-                                        }
-                                    }
-                                } else {
-                                    warn!("No block group selected for path highlighting");
-                                }
-                            }
+                            // Zoom, the path toggle, annotation stops and navigation
+                            // behave the same in every viewer.
                             _ => {
-                                graph_controller.handle_key_event(key).ok();
+                                let outcome = controller.handle_key(key);
+                                if key.code == KeyCode::Char('s')
+                                    && outcome == GraphKeyOutcome::Ignore
+                                {
+                                    messages.push_warn(
+                                        "curved edges need a terminal that supports the Kitty graphics protocol"
+                                            .to_string(),
+                                    );
+                                    needs_redraw = true;
+                                }
+                                entered_door = outcome == GraphKeyOutcome::EnteredDoor;
                             }
                         },
                         FocusZone::Panel => match key.code {
@@ -784,107 +1157,28 @@ pub fn view_block_group(
                                 focus_zone = requested_zone;
                                 explorer_state.focus_change_requested = None;
                             }
-                            // Handle annotation file toggle requests
-                            if let Some(toggled_id) =
-                                explorer_state.annotation_file_toggle_requested.take()
-                            {
-                                if explorer_state.is_annotation_file_active(&toggled_id) {
-                                    if let Some(entry) = explorer.annotation_file_entry(&toggled_id)
-                                        && let Some(bg) = current_block_group.as_ref()
-                                    {
-                                        let query_window =
-                                            current_view_coordinate_window(&graph_controller)
-                                                .map(expand_query_window);
-                                        let context = AnnotationFileActivationContext {
-                                            conn,
-                                            history_ref,
-                                            workspace,
-                                            collection_name: &current_collection_name,
-                                            sample_name: bg.sample_name.as_str(),
-                                            block_group_name: Some(&bg.name),
-                                            block_graph: &block_graph,
-                                            query_window,
-                                        };
-                                        if let Err(err) = activate_annotation_file(
-                                            &context,
-                                            entry,
-                                            &mut overlays,
-                                            &mut annotation_file_index_available,
-                                            &mut annotation_file_loaded_windows,
-                                        ) {
-                                            messages.push_warn(format!("{err}"));
-                                            explorer_state.deactivate_annotation_file(&toggled_id);
-                                            remove_track_overlays(
-                                                &mut overlays,
-                                                &file_track_key(&toggled_id),
-                                            );
-                                            annotation_file_index_available.remove(&toggled_id);
-                                            annotation_file_loaded_windows.remove(&toggled_id);
-                                        }
-                                    }
-                                } else {
-                                    remove_track_overlays(
-                                        &mut overlays,
-                                        &file_track_key(&toggled_id),
-                                    );
-                                    annotation_file_index_available.remove(&toggled_id);
-                                    annotation_file_loaded_windows.remove(&toggled_id);
-                                }
-                            }
-                            // Handle annotation group toggle requests
-                            if let Some(toggled_group) =
-                                explorer_state.annotation_group_toggle_requested.take()
-                            {
-                                if explorer_state.is_annotation_group_active(&toggled_group) {
-                                    if current_block_group.is_some() {
-                                        let node_ids = extract_viewport_node_ids(&graph_controller);
-                                        let entry = explorer.annotation_group_entry(&toggled_group);
-                                        let spans = match entry.map(|entry| {
-                                            load_annotations_for_group(
-                                                &AnnotationGroupTrackRequest {
-                                                    conn,
-                                                    workspace,
-                                                    history_ref,
-                                                    current_block_group: current_block_group
-                                                        .as_ref()
-                                                        .expect("current block group should exist"),
-                                                    entry,
-                                                    node_ids: &node_ids,
-                                                },
-                                            )
-                                        }) {
-                                            Some(Ok(spans)) => spans,
-                                            Some(Err(err)) => {
-                                                messages.push_warn(format!(
-                                                    "Failed to load annotations for group {}: {err}",
-                                                    toggled_group
-                                                ));
-                                                Vec::new()
-                                            }
-                                            None => Vec::new(),
-                                        };
-                                        if spans.is_empty() {
-                                            explorer_state
-                                                .deactivate_annotation_group(&toggled_group);
-                                        } else {
-                                            replace_track_overlays(
-                                                &mut overlays,
-                                                &group_track_key(&toggled_group),
-                                                spans,
-                                            );
-                                        }
-                                    }
-                                } else {
-                                    remove_track_overlays(
-                                        &mut overlays,
-                                        &group_track_key(&toggled_group),
-                                    );
-                                }
-                            }
+                            let (graph_engine, overlays) = controller.engine_and_overlays_mut();
+                            handle_annotation_toggle_requests(
+                                &AnnotationToggleContext {
+                                    conn,
+                                    history_ref,
+                                    collection_name: &current_collection_name,
+                                    current_block_group: current_block_group.as_ref(),
+                                    graph_engine,
+                                    explorer: &explorer,
+                                    is_loading,
+                                },
+                                &mut explorer_state,
+                                overlays,
+                                &mut annotation_loads,
+                                &mut annotation_file_index_available,
+                                &mut annotation_file_loaded_windows,
+                                &mut messages,
+                            );
                         }
                     }
                 }
-                event::Event::Mouse(mouse)
+                Event::Mouse(mouse)
                     if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
                         && (last_search_area.contains(Position {
                             x: mouse.column,
@@ -897,20 +1191,8 @@ pub fn view_block_group(
                 {
                     let was_focused = search_state.focused;
                     if !was_focused {
-                        focus_region_search(&mut search_state);
-                        let request =
-                            current_block_group
-                                .as_ref()
-                                .map(|block_group| RegionSearchRequest {
-                                    conn,
-                                    collection_name: &current_collection_name,
-                                    sample_name: block_group.sample_name.as_str(),
-                                });
-                        refresh_region_search(
-                            &mut search_state,
-                            &mut search_error,
-                            request.as_ref(),
-                        );
+                        focus_region_search(&mut search_state, Instant::now());
+                        search_error = search_state.completed_feedback.clone();
                     }
                     focus_zone = FocusZone::Canvas;
                     if last_search_dropdown_area.contains(Position {
@@ -928,141 +1210,98 @@ pub fn view_block_group(
                         if row < search_state.matches.len() {
                             search_state.selected_match = Some(row);
                             let search_match = search_state.matches[row].clone();
-                            match activate_search_match(
-                                &mut graph_controller,
-                                &mut overlays,
-                                &search_match,
-                                conn,
+                            let context = current_region_search_context(
                                 workspace,
+                                &current_collection_name,
+                                current_block_group.as_ref(),
+                                history_ref,
+                                &explorer.data.annotation_files,
+                                &explorer_state.active_annotation_files,
+                            );
+                            match select_region_search_match(
+                                &mut search_state,
+                                &region_search_worker,
+                                context,
+                                &mut search_task_in_flight,
+                                &mut pending_search_task,
+                                search_match,
                             ) {
-                                Ok(()) => {
-                                    search_state.focused = false;
-                                    search_state.clear_matches();
-                                    search_error = None;
-                                    focus_zone = FocusZone::Canvas;
+                                Ok(Some(search_match)) => {
+                                    match activate_search_match(
+                                        &mut controller,
+                                        &search_match,
+                                        conn,
+                                        workspace,
+                                    ) {
+                                        Ok(()) => {
+                                            search_state.blur();
+                                            pending_search_task = None;
+                                            search_error = None;
+                                            focus_zone = FocusZone::Canvas;
+                                        }
+                                        Err(error) => search_error = Some(error),
+                                    }
                                 }
+                                Ok(None) => search_error = None,
                                 Err(error) => search_error = Some(error),
                             }
                         }
                     }
                 }
-                event::Event::Mouse(mouse)
+                Event::Mouse(mouse)
                     if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
                         && last_sidebar_area.contains(Position {
                             x: mouse.column,
                             y: mouse.row,
                         }) =>
                 {
+                    mouse_last_pos = None;
+                    mouse_is_dragging = false;
                     focus_zone = FocusZone::Sidebar;
                     explorer.handle_mouse(&mut explorer_state, mouse.column, mouse.row);
                     if let Some(requested_zone) = explorer_state.focus_change_requested {
                         focus_zone = requested_zone;
                         explorer_state.focus_change_requested = None;
                     }
-                    // Handle annotation file toggle requests
-                    if let Some(toggled_id) = explorer_state.annotation_file_toggle_requested.take()
-                    {
-                        if explorer_state.is_annotation_file_active(&toggled_id) {
-                            if let Some(entry) = explorer.annotation_file_entry(&toggled_id)
-                                && let Some(bg) = current_block_group.as_ref()
-                            {
-                                let query_window =
-                                    current_view_coordinate_window(&graph_controller)
-                                        .map(expand_query_window);
-                                let context = AnnotationFileActivationContext {
-                                    conn,
-                                    history_ref,
-                                    workspace,
-                                    collection_name: &current_collection_name,
-                                    sample_name: bg.sample_name.as_str(),
-                                    block_group_name: Some(&bg.name),
-                                    block_graph: &block_graph,
-                                    query_window,
-                                };
-                                if let Err(err) = activate_annotation_file(
-                                    &context,
-                                    entry,
-                                    &mut overlays,
-                                    &mut annotation_file_index_available,
-                                    &mut annotation_file_loaded_windows,
-                                ) {
-                                    messages.push_warn(format!("{err}"));
-                                    explorer_state.deactivate_annotation_file(&toggled_id);
-                                    remove_track_overlays(
-                                        &mut overlays,
-                                        &file_track_key(&toggled_id),
-                                    );
-                                    annotation_file_index_available.remove(&toggled_id);
-                                    annotation_file_loaded_windows.remove(&toggled_id);
-                                }
-                            }
-                        } else {
-                            remove_track_overlays(&mut overlays, &file_track_key(&toggled_id));
-                            annotation_file_index_available.remove(&toggled_id);
-                            annotation_file_loaded_windows.remove(&toggled_id);
-                        }
-                    }
-                    // Handle annotation group toggle requests
-                    if let Some(toggled_group) =
-                        explorer_state.annotation_group_toggle_requested.take()
-                    {
-                        if explorer_state.is_annotation_group_active(&toggled_group) {
-                            if let Some(bg) = current_block_group.as_ref() {
-                                let node_ids = extract_viewport_node_ids(&graph_controller);
-                                let entry = explorer.annotation_group_entry(&toggled_group);
-                                let spans = match entry.map(|entry| {
-                                    load_annotations_for_group(&AnnotationGroupTrackRequest {
-                                        conn,
-                                        workspace,
-                                        history_ref,
-                                        current_block_group: bg,
-                                        entry,
-                                        node_ids: &node_ids,
-                                    })
-                                }) {
-                                    Some(Ok(spans)) => spans,
-                                    Some(Err(err)) => {
-                                        messages.push_warn(format!(
-                                            "Failed to load annotations for group {}: {err}",
-                                            toggled_group
-                                        ));
-                                        Vec::new()
-                                    }
-                                    None => Vec::new(),
-                                };
-                                if spans.is_empty() {
-                                    explorer_state.deactivate_annotation_group(&toggled_group);
-                                } else {
-                                    replace_track_overlays(
-                                        &mut overlays,
-                                        &group_track_key(&toggled_group),
-                                        spans,
-                                    );
-                                }
-                            }
-                        } else {
-                            remove_track_overlays(&mut overlays, &group_track_key(&toggled_group));
-                        }
-                    }
+                    let (graph_engine, overlays) = controller.engine_and_overlays_mut();
+                    handle_annotation_toggle_requests(
+                        &AnnotationToggleContext {
+                            conn,
+                            history_ref,
+                            collection_name: &current_collection_name,
+                            current_block_group: current_block_group.as_ref(),
+                            graph_engine,
+                            explorer: &explorer,
+                            is_loading,
+                        },
+                        &mut explorer_state,
+                        overlays,
+                        &mut annotation_loads,
+                        &mut annotation_file_index_available,
+                        &mut annotation_file_loaded_windows,
+                        &mut messages,
+                    );
                 }
-                event::Event::Mouse(mouse) if focus_zone == FocusZone::Canvas => match mouse.kind {
+                Event::Mouse(mouse) if focus_zone == FocusZone::Canvas => match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
                         mouse_last_pos = Some((mouse.column, mouse.row));
                         mouse_is_dragging = false;
                     }
                     MouseEventKind::Drag(MouseButton::Left) => {
-                        if let Some((lx, ly)) = mouse_last_pos {
-                            let dx = mouse.column as i16 - lx as i16;
-                            let dy = mouse.row as i16 - ly as i16;
-                            graph_controller.move_by_terminal(dx, dy);
-                            graph_controller.sync_cursor_to_closest_node();
+                        if let Some((last_x, last_y)) = mouse_last_pos {
+                            let dx = mouse.column as i16 - last_x as i16;
+                            let dy = mouse.row as i16 - last_y as i16;
+                            controller.pan(dx, dy);
                             mouse_is_dragging = true;
                         }
                         mouse_last_pos = Some((mouse.column, mouse.row));
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
-                        if !mouse_is_dragging {
-                            graph_controller.handle_click(mouse.column, mouse.row);
+                        if !mouse_is_dragging
+                            && controller.click(mouse.column, mouse.row)
+                                == ClickOutcome::EnteredDoor
+                        {
+                            entered_door = true;
                         }
                         mouse_last_pos = None;
                         mouse_is_dragging = false;
@@ -1077,12 +1316,16 @@ pub fn view_block_group(
         }
 
         if let Some(selected_collection) = explorer_state.collection_change_requested.take() {
+            annotation_loads.invalidate_view();
             current_collection_name = selected_collection;
             explorer_state.selected_block_group_id = None;
             last_selected_block_group_id = None;
             current_block_group = None;
-            block_graph = get_empty_graph();
-            graph_controller = create_gen_graph_controller(block_graph.clone());
+            controller = GenGraphController::new(
+                GraphDatabase::for_connection(conn, workspace)?,
+                history_ref.map(String::from),
+            );
+            controller.set_curved_layout_available(curved_layout_available);
             explorer.refresh(
                 conn,
                 config_conn,
@@ -1094,21 +1337,23 @@ pub fn view_block_group(
             explorer.force_reload(&mut explorer_state);
             explorer_state.list_state.select(Some(0));
             explorer_state.retain_annotation_files(&explorer.data.annotation_files);
+            pending_annotation_file_loads = annotation_file_ids(&explorer.data.annotation_files);
             explorer_state.retain_annotation_groups(&explorer.data.annotation_groups);
-            overlays.clear();
             annotation_file_index_available.clear();
             annotation_file_loaded_windows.clear();
             explorer_state.active_annotation_groups.clear();
-            annotation_groups_loaded = false;
             is_loading = false;
             last_refresh = Instant::now();
-            search_state.clear_matches();
             search_state.focused = false;
+            search_state.clear_search_state();
+            pending_search_task = None;
             search_error = None;
+            needs_redraw = true;
         }
 
         // Trigger reload if selection changed to a new block group
         if explorer_state.selected_block_group_id != last_selected_block_group_id {
+            annotation_loads.invalidate_view();
             is_loading = true;
             last_selected_block_group_id = explorer_state.selected_block_group_id;
         }
@@ -1118,6 +1363,7 @@ pub fn view_block_group(
         // indicator is shown without any extra latency.
         // I do this every REFRESH_INTERVAL seconds.
         if !is_loading && last_refresh.elapsed() >= Duration::from_secs(REFRESH_INTERVAL) {
+            let previous_annotation_files = explorer.data.annotation_files.clone();
             let selected_sample = current_block_group
                 .as_ref()
                 .map(|bg| bg.sample_name.as_str());
@@ -1129,9 +1375,12 @@ pub fn view_block_group(
                 &current_collection_name,
                 history_ref,
             ) {
+                let annotation_files_changed =
+                    previous_annotation_files != explorer.data.annotation_files;
                 explorer.force_reload(&mut explorer_state);
                 explorer_state.retain_annotation_files(&explorer.data.annotation_files);
                 explorer_state.retain_annotation_groups(&explorer.data.annotation_groups);
+                needs_redraw = true;
                 annotation_file_index_available
                     .retain(|id, _| explorer_state.is_annotation_file_active(id));
                 annotation_file_loaded_windows
@@ -1141,34 +1390,49 @@ pub fn view_block_group(
                     .iter()
                     .map(file_track_key)
                     .collect();
-                overlays.retain(|o| match &o.source {
-                    OverlaySource::Track(key) if key.starts_with("file:") => {
-                        active_file_keys.contains(key)
-                    }
-                    OverlaySource::Track(key) => {
-                        key.strip_prefix("group:").is_some_and(|group_id| {
-                            explorer_state.is_annotation_group_active(group_id)
-                        })
-                    }
-                    _ => true,
-                });
+                controller
+                    .overlays_mut()
+                    .retain(|overlay| match &overlay.source {
+                        OverlaySource::Track(key) if key.starts_with("file:") => {
+                            active_file_keys.contains(key)
+                        }
+                        OverlaySource::Track(key) => {
+                            key.strip_prefix("group:").is_some_and(|group_id| {
+                                explorer_state.is_annotation_group_active(group_id)
+                            })
+                        }
+                        _ => true,
+                    });
+                if annotation_files_changed {
+                    annotation_loads.invalidate_view();
+                    annotation_file_index_available.clear();
+                    annotation_file_loaded_windows.clear();
+                    pending_annotation_file_loads =
+                        annotation_file_ids(&explorer.data.annotation_files);
+                }
             }
             last_refresh = Instant::now();
         }
 
-        // Reload indexed annotation file tracks when the user scrolls past the loaded window.
-        // Annotation group reload piggybacks on the viewport-rebuild signal: when the camera has
-        // moved far enough that the cropped-graph node set changes, invalidate and re-load.
+        // Queue indexed file reloads after the viewport leaves their loaded window. Only one
+        // request per file can wait behind the worker, so repeated pan events replace that file's
+        // queued window instead of building a backlog. The neighborhood's window and node ids
+        // are only worth computing while an indexed file is active.
+        let has_indexed_annotation_file = explorer.data.annotation_files.iter().any(|entry| {
+            let id = entry.file_addition.id;
+            explorer_state.is_annotation_file_active(&id)
+                && annotation_file_index_available
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(false)
+        });
         if !is_loading
-            && let Some(bg) = current_block_group.as_ref()
-            && let Some(visible_window) = current_view_coordinate_window(&graph_controller)
+            && has_indexed_annotation_file
+            && let Some(block_group) = current_block_group.as_ref()
+            && let Some(visible_window) = active_neighborhood_coordinate_window(controller.engine())
         {
-            if graph_controller.detect_motion() {
-                annotation_groups_loaded = false;
-            }
             let query_window = expand_query_window(visible_window);
-            let node_filter: std::collections::HashSet<HashId> =
-                block_graph.nodes().map(|node| node.node_id).collect();
+            let node_filter = active_neighborhood_node_ids(controller.engine());
             for entry in &explorer.data.annotation_files {
                 let id = entry.file_addition.id;
                 if !explorer_state.is_annotation_file_active(&id) {
@@ -1192,50 +1456,213 @@ pub fn view_block_group(
                 if !needs_reload {
                     continue;
                 }
-
-                let request = AnnotationFileTrackRequest {
-                    conn,
+                if annotation_loads.has_current_request_covering(id, visible_window) {
+                    continue;
+                }
+                let context = AnnotationFileActivationContext {
                     history_ref,
-                    workspace,
                     collection_name: &current_collection_name,
-                    sample_name: bg.sample_name.as_str(),
-                    block_group_name: Some(&bg.name),
-                    query_window: Some(query_window),
+                    block_group,
                     node_filter: &node_filter,
-                    entry,
+                    query_window: Some(query_window),
                 };
-                match load_annotation_file_track(&request) {
-                    Ok(load) => {
-                        replace_track_overlays(
-                            &mut overlays,
-                            &file_track_key(&id),
-                            load.track.annotations,
-                        );
-                        if let Some(window) = load.loaded_window {
-                            annotation_file_loaded_windows.insert(id, window);
-                        } else {
-                            annotation_file_loaded_windows.remove(&id);
-                        }
-                        annotation_file_index_available.insert(id, load.index_available);
-                    }
-                    Err(err) => {
-                        messages.push_warn(format!("{err}"));
-                        explorer_state.deactivate_annotation_file(&id);
-                        remove_track_overlays(&mut overlays, &file_track_key(&id));
-                        annotation_file_index_available.remove(&id);
-                        annotation_file_loaded_windows.remove(&id);
-                    }
+                annotation_loads.queue_reload(annotation_file_load_spec(&context, entry));
+            }
+        }
+
+        // A file's features are projected onto the nodes of the batch that was active when it
+        // loaded, so entering another batch through a door reloads every active file against
+        // the new batch. Indexed files need this too: their loaded window can still cover the
+        // new batch's coordinates while its nodes are not the ones that were projected.
+        let active_batch = controller.engine().active_batch();
+        if !is_loading
+            && active_batch.is_some()
+            && active_batch != annotation_files_batch
+            && let Some(block_group) = current_block_group.as_ref()
+        {
+            annotation_files_batch = active_batch;
+            let node_filter = active_neighborhood_node_ids(controller.engine());
+            let query_window =
+                active_neighborhood_coordinate_window(controller.engine()).map(expand_query_window);
+            let context = AnnotationFileActivationContext {
+                history_ref,
+                collection_name: &current_collection_name,
+                block_group,
+                node_filter: &node_filter,
+                query_window,
+            };
+            for entry in &explorer.data.annotation_files {
+                let id = entry.file_addition.id;
+                if explorer_state.is_annotation_file_active(&id) {
+                    annotation_file_loaded_windows.remove(&id);
+                    annotation_loads.queue_reload(annotation_file_load_spec(&context, entry));
                 }
             }
         }
 
-        // Calculate frame delta for smooth animations
-        let now = Instant::now();
-        let frame_delta = now.duration_since(last_frame_time);
-        last_frame_time = now;
+        let visible_window = active_neighborhood_coordinate_window(controller.engine());
+        while let Some(result) = annotation_loads.try_receive() {
+            needs_redraw = true;
+            apply_annotation_load_result(
+                result,
+                &mut annotation_loads,
+                AnnotationLoadView {
+                    collection_name: &current_collection_name,
+                    selected_block_group_id: explorer_state.selected_block_group_id,
+                    block_group: current_block_group.as_ref(),
+                    history_ref,
+                    visible_window,
+                    explorer: &explorer,
+                },
+                AnnotationLoadUiState {
+                    explorer_state: &mut explorer_state,
+                    overlays: controller.overlays_mut(),
+                    index_available: &mut annotation_file_index_available,
+                    loaded_windows: &mut annotation_file_loaded_windows,
+                    messages: &mut messages,
+                },
+            );
+        }
+        annotation_loads.dispatch_pending();
+        if annotation_loads.is_busy() != annotation_loads_were_busy {
+            annotation_loads_were_busy = annotation_loads.is_busy();
+            needs_redraw = true;
+        }
+
+        let current_search_view_identity = RegionSearchViewIdentity::new(
+            &current_collection_name,
+            explorer_state.selected_block_group_id,
+            current_block_group.as_ref(),
+            history_ref,
+            &explorer.data.annotation_files,
+            &explorer_state.active_annotation_files,
+        );
+        if search_view_identity.as_ref() != Some(&current_search_view_identity) {
+            search_view_identity = Some(current_search_view_identity);
+            search_state.clear_search_state();
+            search_error = None;
+            pending_search_task = None;
+            if search_state.focused {
+                search_state.schedule_query(Instant::now());
+            }
+        }
+
+        loop {
+            let response = match region_search_worker.try_receive() {
+                RegionSearchWorkerPoll::Response(response) => *response,
+                RegionSearchWorkerPoll::Empty => break,
+                RegionSearchWorkerPoll::Disconnected => {
+                    search_task_in_flight = false;
+                    pending_search_task = None;
+                    if search_state.focused {
+                        search_state.selection_pending = false;
+                        search_state.search_due = None;
+                        search_state.clear_cached_results();
+                        search_error = Some("region search worker stopped".to_string());
+                        needs_redraw = true;
+                    }
+                    break;
+                }
+            };
+            search_task_in_flight = false;
+            if is_current_search_generation(&search_state, response.generation) {
+                needs_redraw = true;
+                match response.result {
+                    RegionSearchWorkerResult::Matches(result) => {
+                        search_state.complete_query(result);
+                        search_error = search_state.completed_feedback.clone();
+                    }
+                    RegionSearchWorkerResult::Selection(Ok(search_match)) => {
+                        search_state.selection_pending = false;
+                        match activate_search_match(
+                            &mut controller,
+                            search_match.as_ref(),
+                            conn,
+                            workspace,
+                        ) {
+                            Ok(()) => {
+                                search_state.blur();
+                                pending_search_task = None;
+                                search_error = None;
+                                focus_zone = FocusZone::Canvas;
+                            }
+                            Err(error) => search_error = Some(error),
+                        }
+                    }
+                    RegionSearchWorkerResult::Selection(Err(error)) => {
+                        search_state.selection_pending = false;
+                        search_error = Some(error);
+                    }
+                }
+            }
+            if let Some(task) = pending_search_task.take()
+                && search_state.focused
+                && task.generation() == search_state.generation
+            {
+                match region_search_worker.submit(task) {
+                    Ok(()) => search_task_in_flight = true,
+                    Err(error) => search_error = Some(error),
+                }
+            }
+        }
+
+        if let Some((generation, query)) = search_state.due_query(Instant::now()) {
+            needs_redraw = true;
+            if let Some(context) = current_region_search_context(
+                workspace,
+                &current_collection_name,
+                current_block_group.as_ref().filter(|_| !is_loading),
+                history_ref,
+                &explorer.data.annotation_files,
+                &explorer_state.active_annotation_files,
+            ) {
+                let task = RegionSearchTask::query(generation, context, query);
+                if let Err(error) = queue_region_search_task(
+                    &region_search_worker,
+                    &mut search_task_in_flight,
+                    &mut pending_search_task,
+                    task,
+                ) {
+                    search_error = Some(error);
+                }
+            } else {
+                search_error = Some(if is_loading {
+                    "loading selected block group".to_string()
+                } else {
+                    "select a block group first".to_string()
+                });
+            }
+        }
+
+        // A teleport or jump handled above may already have grown the graph, or moved it into
+        // another batch whose annotation groups are loaded here.
+        let pre_draw_sync = controller.sync_active_world();
+        if pre_draw_sync.changed {
+            needs_redraw = true;
+        }
+        apply_group_reload(pre_draw_sync, &mut explorer_state, &mut messages);
+
+        // Nothing that reaches the screen changed (e.g. only the mouse moved): wait for the
+        // next event instead of redrawing an identical frame.
+        if !needs_redraw {
+            let _ = wait_for_event(background_work_wait(
+                &annotation_loads,
+                &search_state,
+                search_task_in_flight || pending_search_task.is_some(),
+            ));
+            continue;
+        }
+        needs_redraw = false;
+
+        // Curved edges are separate images sent after the cells; the terminal holds both back
+        // until the frame is complete so it never shows new cells with the old curves.
+        let synchronized = curved_layout_available && controller.layout_mode().is_curved();
+        if synchronized {
+            queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
+        }
 
         // Draw the UI
-        terminal.draw(|frame| {
+        let draw_result = terminal.draw(|frame| {
             let status_bar_height: u16 = 1;
 
             // The outer layout is a vertical split between the main area, optional message bar, and status bar
@@ -1268,10 +1695,20 @@ pub fn view_block_group(
             last_sidebar_area = sidebar_area;
             let viewer_root_area = sidebar_layout[1];
 
-            let visible_search_matches = search_state.matches.len().min(5);
+            let search_is_pending = search_state.focused
+                && !search_state.query.trim().is_empty()
+                && (search_state.search_due.is_some()
+                    || search_state.selection_pending
+                    || search_task_in_flight
+                    || pending_search_task.is_some());
+            let visible_search_matches = if search_state.focused {
+                search_state.matches.len().min(5)
+            } else {
+                0
+            };
             let search_dropdown_rows = if visible_search_matches > 0 {
                 visible_search_matches as u16 + 2
-            } else if search_state.focused && search_error.is_some() {
+            } else if search_state.focused && (search_error.is_some() || search_is_pending) {
                 3
             } else {
                 0
@@ -1306,12 +1743,6 @@ pub fn view_block_group(
             } else {
                 viewer_content_area
             };
-
-            // Set viewport bounds to the actual canvas area before updating animations
-            graph_controller.viewport_state.viewport_bounds = canvas_area;
-
-            // Update animations with frame delta for smooth camera and cursor animations
-            graph_controller.update_animations(frame_delta);
 
             // Sidebar
             explorer_state.has_focus = focus_zone == FocusZone::Sidebar;
@@ -1362,20 +1793,17 @@ pub fn view_block_group(
                 );
             frame.render_widget(search_input, search_input_area);
 
-            let visible_search_matches = search_state.matches.len().min(5);
-            let search_dropdown_rows = if visible_search_matches > 0 {
-                visible_search_matches as u16 + 2
-            } else if search_error.is_some() && search_state.focused {
-                3
-            } else {
-                0
-            };
             if search_state.focused && search_dropdown_rows > 0 {
                 let dropdown_items = if search_state.matches.is_empty() {
+                    let feedback = search_error.as_deref().unwrap_or(if search_state
+                        .selection_pending
+                    {
+                        "Resolving selected annotation…"
+                    } else {
+                        "Searching…"
+                    });
                     vec![ListItem::new(Line::from(Span::styled(
-                        search_error
-                            .as_deref()
-                            .unwrap_or("no matching regions"),
+                        feedback,
                         Style::default().fg(current_theme()[0x04]),
                     )))]
                 } else {
@@ -1432,12 +1860,11 @@ pub fn view_block_group(
             } else {
                 match focus_zone {
                     FocusZone::Canvas => {
-                        if !graph_controller.is_cursor_visible() {
-                            "*drag* pan | *click* select | *↑↓←→* show cursor | *g* search".to_string()
-                        } else if graph_controller.cursor.is_coarse_mode() {
-                            "*←→↑↓* navigate by block | *enter* by character | *+/-* zoom | *p* path | *m* messages | *g* search".to_string()
+                        let tab_dest = if show_panel { "to panel" } else { "to sidebar" };
+                        if !controller.view_state().is_cursor_visible() {
+                            format!("*drag* pan | *click* select | *↑↓←→* show cursor | *g* search | *tab* {tab_dest}")
                         } else {
-                            "*←→↑↓* navigate by character | *enter* details | *+/-* zoom | *p* path | *m* messages | *g* search".to_string()
+                            format!("*←↓↑→/hjkl* move | *wbe* annotations | *enter* details | *+/-* zoom | *p* align path | *m* messages | *g* search | *tab* {tab_dest}")
                         }
                     }
                     FocusZone::Panel => match panel_mode {
@@ -1449,6 +1876,14 @@ pub fn view_block_group(
             };
             if let Some(error) = search_error.as_deref() {
                 status_message = format!("search: {error}");
+            }
+            if let Some(status) = annotation_loads.status() {
+                let loading_message = if status.waiting {
+                    format!("Waiting to load annotation {}", status.display_name)
+                } else {
+                    format!("Loading annotation {}", status.display_name)
+                };
+                status_message = format!("{loading_message} | {status_message}");
             }
             if !search_state.focused && focus_zone != FocusZone::Canvas {
                 status_message.push_str(" | *g* search");
@@ -1516,43 +1951,17 @@ pub fn view_block_group(
 
                 render_with_optional_clear(frame, canvas_area, splash_area, true, splash_para);
             } else {
-                graph_controller.viewport_state.focus();
-
-                // Re-register overlay highlights before rendering. This reruns every frame
-                // because `overlays` can change between frames (file/group toggles,
-                // scroll-triggered reloads).
-                reapply_overlays(&mut graph_controller, &mut overlays, &mut annotation_colors);
-
                 let canvas_style = Style::default().bg(current_theme()[0x00]);
-                let widget = create_gen_graph_widget(conn, workspace)
-                    .detail_level(graph_controller.get_detail_level())
-                    .style(canvas_style)
-                    .cursor();
-                frame.render_stateful_widget(widget, canvas_area, &mut graph_controller);
 
-                // Draw floating labels after the graph, then a single hint if any were hidden.
-                let detail_level = graph_controller.get_detail_level();
-                let any_hidden = draw_annotation_labels(
-                    frame.buffer_mut(),
-                    canvas_area,
-                    &graph_controller,
-                    &overlays,
+                let main_canvas_area = canvas_area;
+
+                // At full detail annotations are drawn as flags under their nodes, so only the
+                // names that found no room there still float.
+                controller.render(
+                    frame,
+                    main_canvas_area,
+                    canvas_style,
                 );
-                if any_hidden {
-                    let note = if detail_level == VisualDetail::Full {
-                        " some annotations hidden due to space constraints "
-                    } else {
-                        " only annotations spanning a variant (edge) or filling a full node are shown "
-                    };
-                    let note_style =
-                        Style::default().fg(current_theme()[0x09]).bg(current_theme()[0x00]);
-                    frame.buffer_mut().set_string(
-                        canvas_area.x,
-                        canvas_area.bottom().saturating_sub(1),
-                        note,
-                        note_style,
-                    );
-                }
             }
 
             // Panel
@@ -1575,40 +1984,23 @@ pub fn view_block_group(
 
                 let panel_text = match panel_mode {
                     PanelMode::Details => {
-                        use petgraph::visit::NodeIndexable;
-
                         let mut lines = vec![];
 
-                        if let Some(node_idx) = graph_controller.cursor.node_idx() {
-                            let graph_node = <&GenGraph as NodeIndexable>::from_index(
-                                &graph_controller.graph(),
-                                node_idx.index(),
-                            );
+                        let cursor = controller.view_state().cursor;
+                        if let Some(graph_node) = cursor.node {
                             let node_id_short =
                                 graph_node.node_id.to_string().chars().take(12).collect::<String>();
-                            let block_spec = if graph_controller.get_detail_level()
-                                == VisualDetail::Full
-                            {
-                                let (frac_x, _) = graph_controller.cursor.fractional_pos();
-                                let block_width =
-                                    graph_node.sequence_end - graph_node.sequence_start;
-                                let pos_on_node = graph_node.sequence_start
-                                    + (frac_x * block_width as f64).round() as i64;
-                                format!(
-                                    "{}:{}-{} (cursor at {})",
-                                    node_id_short,
-                                    graph_node.sequence_start,
-                                    graph_node.sequence_end,
-                                    pos_on_node
-                                )
-                            } else {
-                                format!(
-                                    "{}:{}-{}",
-                                    node_id_short,
-                                    graph_node.sequence_start,
-                                    graph_node.sequence_end
-                                )
-                            };
+                            let (frac_x, _) = cursor.fractional;
+                            let block_width = graph_node.sequence_end - graph_node.sequence_start;
+                            let pos_on_node = graph_node.sequence_start
+                                + (frac_x * block_width as f64).round() as i64;
+                            let block_spec = format!(
+                                "{}:{}-{} (cursor at {})",
+                                node_id_short,
+                                graph_node.sequence_start,
+                                graph_node.sequence_end,
+                                pos_on_node
+                            );
                             lines.push(Line::from(vec![
                                 Span::styled(
                                     "Block: ",
@@ -1664,64 +2056,80 @@ pub fn view_block_group(
                 // Reset the layout change flag
                 tui_layout_change = false;
             }
-        })?;
+        });
 
-        // After the first draw the viewport is populated. Load (or reload) annotation groups
-        // using the viewport node IDs so only on-screen segments are fetched.
-        let mut annotation_groups_loaded_after_draw = false;
-        if !annotation_groups_loaded && let Some(block_group) = current_block_group.as_ref() {
-            let node_ids = extract_viewport_node_ids(&graph_controller);
-            if !node_ids.is_empty() {
-                overlays.retain(
-                    |o| !matches!(&o.source, OverlaySource::Track(k) if k.starts_with("group:")),
-                );
-                explorer_state.active_annotation_groups.clear();
-                load_annotation_groups_for_viewport(
-                    AnnotationViewportRequest {
-                        conn,
-                        workspace,
-                        history_ref,
-                        block_group,
-                        node_ids: &node_ids,
-                    },
-                    &mut explorer_state,
-                    &mut overlays,
-                    &mut messages,
-                );
-                annotation_groups_loaded = true;
-                annotation_groups_loaded_after_draw = true;
+        // Edges drawn through the Kitty graphics protocol go out after the cells, as one image.
+        let overlay_result = match draw_result {
+            Ok(completed_frame) if curved_layout_available => {
+                let mut escapes = Vec::new();
+                let presented = if controller.layout_mode().is_curved() {
+                    kitty_overlay.update(
+                        &mut escapes,
+                        completed_frame.buffer,
+                        controller.graph_area(),
+                        controller.overlay_primitives(),
+                    )
+                } else {
+                    kitty_overlay.clear(&mut escapes)
+                };
+                presented.and_then(|()| write_overlay_escapes(terminal.backend_mut(), &escapes))
             }
-        }
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        };
+        // The closing marker goes out on every path, or the terminal would hold the screen
+        // until its own timeout.
+        let ended = if synchronized {
+            end_synchronized_update(terminal.backend_mut())
+        } else {
+            Ok(())
+        };
+        overlay_result?;
+        ended?;
 
-        // After the first draw the viewport is populated. Activate every available
-        // annotation file (one that resolves on disk) the same way DB-derived groups are
-        // auto-activated above; a file that fails to resolve is skipped rather than
-        // blocking the rest. Already-active files are left untouched here — panning past
-        // their loaded window is handled separately below.
-        if !annotation_files_loaded && let Some(block_group) = current_block_group.as_ref() {
-            let query_window =
-                current_view_coordinate_window(&graph_controller).map(expand_query_window);
-            if query_window.is_some() {
+        // The render just above may have claimed a new world, growing the graph and needing
+        // that batch's annotation groups; if anything drawn changed, the frame is redrawn
+        // below.
+        let post_draw_sync = controller.sync_active_world();
+        let changed_after_draw = post_draw_sync.changed;
+        apply_group_reload(post_draw_sync, &mut explorer_state, &mut messages);
+
+        // Rendering claims the initial graph neighborhood. File projection needs those nodes,
+        // so load defaults only after that first draw (also after changing block groups).
+        if !is_loading
+            && controller.engine().active_world().is_some()
+            && let Some(block_group) = current_block_group.as_ref()
+        {
+            let pending_entries: Vec<AnnotationFileEntry> = explorer
+                .data
+                .annotation_files
+                .iter()
+                .filter(|entry| {
+                    let id = entry.file_addition.id;
+                    pending_annotation_file_loads.contains(&id)
+                })
+                .cloned()
+                .collect();
+            pending_annotation_file_loads.clear();
+            if !pending_entries.is_empty() {
+                let node_filter = active_neighborhood_node_ids(controller.engine());
                 let context = AnnotationFileActivationContext {
-                    conn,
-                    history_ref,
-                    workspace,
                     collection_name: &current_collection_name,
-                    sample_name: block_group.sample_name.as_str(),
-                    block_group_name: Some(&block_group.name),
-                    block_graph: &block_graph,
-                    query_window,
+                    history_ref,
+                    block_group,
+                    node_filter: &node_filter,
+                    query_window: active_neighborhood_coordinate_window(controller.engine())
+                        .map(expand_query_window),
                 };
                 auto_activate_annotation_files_for_viewport(
                     &context,
-                    &explorer.data.annotation_files,
+                    &pending_entries,
                     &mut explorer_state,
-                    &mut overlays,
-                    &mut annotation_file_index_available,
-                    &mut annotation_file_loaded_windows,
+                    &annotation_file_index_available,
+                    &mut annotation_loads,
                 );
-                annotation_files_loaded = true;
-                annotation_groups_loaded_after_draw = true;
+                annotation_loads.dispatch_pending();
+                needs_redraw = true;
             }
         }
 
@@ -1729,19 +2137,9 @@ pub fn view_block_group(
         // This runs after terminal.draw() so the loading indicator is visible
         // for the full duration of the blocking DB work.
         if is_loading && let Some(ref new_block_group_id) = explorer_state.selected_block_group_id {
-            // Create a new graph for the selected block group
-            block_graph = BlockGroup::get_graph(conn, workspace, new_block_group_id, history_ref)?;
-            // Update the graph controller
-            graph_controller = create_gen_graph_controller(block_graph.clone());
-            let block_group = match BlockGroup::get_by_id(conn, new_block_group_id, history_ref) {
-                Ok(bg) => bg,
-                Err(err) => {
-                    // TODO: Handle these with messages instead of panic'ing
-                    panic!("Failed to load block group {}: {err}", new_block_group_id);
-                }
-            };
-
-            current_block_group = Some(block_group);
+            // Replace the graph, its view and its overlays with the selected block group's.
+            controller.open_block_group(new_block_group_id)?;
+            current_block_group = controller.block_group().cloned();
             let selected_sample = current_block_group
                 .as_ref()
                 .map(|bg| bg.sample_name.as_str());
@@ -1754,62 +2152,87 @@ pub fn view_block_group(
                 history_ref,
             ) {
                 explorer.force_reload(&mut explorer_state);
-                explorer_state.retain_annotation_files(&explorer.data.annotation_files);
                 explorer_state.retain_annotation_groups(&explorer.data.annotation_groups);
             }
-            overlays.clear();
             annotation_file_index_available.clear();
             annotation_file_loaded_windows.clear();
             explorer_state.active_annotation_groups.clear();
-            annotation_groups_loaded = false;
-            // Files are re-activated fresh for the new block group by the auto-activation
-            // pass above (it runs again once `annotation_files_loaded` is reset), the same
-            // way groups are re-activated fresh on every block group switch.
             explorer_state.active_annotation_files.clear();
-            annotation_files_loaded = false;
+            pending_annotation_file_loads = annotation_file_ids(&explorer.data.annotation_files);
 
             is_loading = false;
-            search_state.clear_matches();
             search_state.focused = false;
+            search_state.clear_search_state();
+            pending_search_task = None;
             search_error = None;
+            needs_redraw = true;
             continue;
         }
 
-        // The overlays were populated after the frame was rendered. Draw them immediately
-        // instead of waiting for the next keyboard or mouse event to wake the idle viewer.
-        if annotation_groups_loaded_after_draw {
+        // The overlays, dimming, or loaded graph changed after the frame was rendered. Draw
+        // them immediately instead of waiting for another input event.
+        if changed_after_draw || needs_redraw {
+            needs_redraw = true;
             continue;
         }
 
-        // If an animation is running, wake up after tick_rate to advance it.
-        // If the display is idle, block indefinitely — the next input event will wake us.
-        let wait = if graph_controller.is_animating() {
-            tick_rate
-                .checked_sub(last_tick.elapsed())
-                .unwrap_or(Duration::ZERO)
-        } else {
-            Duration::from_secs(3600)
-        };
-        let _ = crossterm::event::poll(wait);
-
-        // Update tick
-        if last_tick.elapsed() >= tick_rate {
-            last_tick = Instant::now();
+        // The door's world is fully drawn; drop what was typed or clicked while it loaded.
+        if entered_door {
+            entered_door = false;
+            needs_redraw = discard_pending_input()?;
+            if needs_redraw {
+                continue;
+            }
         }
+
+        // Rendering is event-driven (no animation to advance): sleep until the next input event
+        // or until background annotation loads and region searches need another look.
+        let _ = wait_for_event(background_work_wait(
+            &annotation_loads,
+            &search_state,
+            search_task_in_flight || pending_search_task.is_some(),
+        ));
     }
 
+    if curved_layout_available {
+        let mut escapes = Vec::new();
+        kitty_overlay.clear(&mut escapes)?;
+        write_overlay_escapes(terminal.backend_mut(), &escapes)?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::time::{Duration, Instant};
+
+    use gen_core::{HashId, Workspace};
+    use gen_graph::{GenGraph, GraphNode};
+    use gen_models::{
+        block_group::{BlockGroup, NewBlockGroup},
+        db::get_connection,
+        path::Path,
+    };
+    use gen_tui::{
+        graph_view::GraphViewState,
+        key_event::{KeyCode, KeyEvent, KeyModifiers},
+        layout_engine::LayoutEngine,
+    };
+    use ratatui::{Terminal, backend::TestBackend, style::Style};
 
     use super::{
-        RegionSearchInputAction, RegionSearchState, focus_region_search, is_region_search_command,
-        refresh_region_search,
+        BlockGroupLookup, REGION_SEARCH_DEBOUNCE, RegionSearchInputAction, RegionSearchState,
+        find_block_group, focus_region_search, is_current_search_generation,
+        is_region_search_command, starting_controller,
     };
-    use crate::views::region_search::{resolve_region_search_matches, search_request_fixture};
+    use crate::views::{
+        gen_graph_controller::{GenGraphController, teleport_through_wormhole},
+        graph_database::GraphDatabase,
+        graph_overlay::has_path_overlay,
+        junction_projection::ProjectedGraph,
+        lazy_graph_source::tests::setup_labelled_chain_block_group,
+        region_search::{resolve_region_search_matches, search_request_fixture},
+    };
 
     #[test]
     fn test_region_search_state_handles_dropdown_selection_without_default() {
@@ -1825,11 +2248,15 @@ mod tests {
             .expect("fixture should provide a search match");
         let matches = vec![match_template.clone(), match_template];
 
-        let mut state = RegionSearchState::default();
-        state.set_matches(matches);
+        let mut state = RegionSearchState {
+            focused: true,
+            ..RegionSearchState::default()
+        };
+        state.complete_query(Ok(matches.clone()));
         assert_eq!(state.selected_match, None);
+        let now = Instant::now();
         assert!(matches!(
-            state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            state.handle_key_at(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), now),
             RegionSearchInputAction::Ignored
         ));
         state.move_selection(1);
@@ -1837,17 +2264,27 @@ mod tests {
         state.move_selection(1);
         assert_eq!(state.selected_match, Some(1));
         assert!(matches!(
-            state.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            state.handle_key_at(
+                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                now + Duration::from_millis(10),
+            ),
             RegionSearchInputAction::Changed
         ));
         assert_eq!(state.selected_match, None);
         assert!(matches!(
-            state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            state.handle_key_at(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                now + Duration::from_millis(10),
+            ),
             RegionSearchInputAction::Ignored
         ));
+        state.complete_query(Ok(matches));
         state.move_selection(1);
         assert!(matches!(
-            state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            state.handle_key_at(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                now + Duration::from_millis(10),
+            ),
             RegionSearchInputAction::Selected(_)
         ));
     }
@@ -1857,57 +2294,386 @@ mod tests {
         let request = search_request_fixture();
         let mut state = RegionSearchState {
             query: "chr1:5-10".to_string(),
-            matches: resolve_region_search_matches(&request.request(), "chr1:5-10")
-                .expect("should resolve the clear-action fixture query"),
-            selected_match: Some(0),
             focused: true,
+            ..RegionSearchState::default()
         };
+        state.complete_query(Ok(resolve_region_search_matches(
+            &request.request(),
+            "chr1:5-10",
+        )
+        .expect("should resolve the clear-action fixture query")));
+        state.selected_match = Some(0);
 
         assert!(matches!(
-            state.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+            state.handle_key_at(
+                KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+                Instant::now(),
+            ),
             RegionSearchInputAction::Cleared
         ));
         assert!(state.query.is_empty());
         assert!(state.matches.is_empty());
+        assert_eq!(state.completed_query, None);
+        assert_eq!(state.completed_feedback, None);
         assert_eq!(state.selected_match, None);
         assert!(state.focused);
 
         state.query = "x".to_string();
-        state.matches = resolve_region_search_matches(&request.request(), "chr1:5-10")
-            .expect("should resolve the query before backspace clears it");
+        state.complete_query(Ok(resolve_region_search_matches(
+            &request.request(),
+            "chr1:5-10",
+        )
+        .expect("should resolve the query before backspace clears it")));
         state.selected_match = Some(0);
         assert!(matches!(
-            state.handle_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
+            state.handle_key_at(
+                KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                Instant::now(),
+            ),
             RegionSearchInputAction::Cleared
         ));
         assert!(state.query.is_empty());
         assert!(state.matches.is_empty());
+        assert_eq!(state.completed_query, None);
     }
 
     #[test]
-    fn test_region_search_refocus_preserves_query_without_default_selection() {
+    fn test_region_search_refocus_reuses_matches_and_selected_index() {
         let request = search_request_fixture();
         let mut state = RegionSearchState {
             query: "chr1:5-10".to_string(),
+            focused: true,
             ..RegionSearchState::default()
         };
-        state.set_matches(
-            resolve_region_search_matches(&request.request(), &state.query)
-                .expect("should resolve the preserved query"),
-        );
+        state.complete_query(Ok(resolve_region_search_matches(
+            &request.request(),
+            &state.query,
+        )
+        .expect("should resolve the preserved query")));
+        let matches = state.matches.clone();
         state.selected_match = Some(0);
-        state.focused = false;
+        let completed_generation = state.generation;
+        state.blur();
+        let blurred_generation = state.generation;
+        assert!(!is_current_search_generation(&state, completed_generation));
 
-        focus_region_search(&mut state);
+        let now = Instant::now();
+        focus_region_search(&mut state, now);
         assert_eq!(state.query, "chr1:5-10");
-        assert_eq!(state.selected_match, None);
+        assert_eq!(state.matches.len(), matches.len());
+        assert_eq!(state.selected_match, Some(0));
+        assert!(state.search_due.is_none());
+        assert_eq!(state.generation, blurred_generation);
+        assert!(state.due_query(now + REGION_SEARCH_DEBOUNCE).is_none());
+    }
+
+    #[test]
+    fn test_region_search_refocus_reuses_completed_not_found_feedback() {
+        let mut state = RegionSearchState {
+            query: "missing-region".to_string(),
+            focused: true,
+            ..RegionSearchState::default()
+        };
+        state.complete_query(Err("no region matched missing-region".to_string()));
+        state.blur();
+
+        let now = Instant::now();
+        focus_region_search(&mut state, now);
         assert!(state.matches.is_empty());
+        assert_eq!(
+            state.completed_feedback.as_deref(),
+            Some("no region matched missing-region")
+        );
+        assert!(state.search_due.is_none());
+        assert!(state.due_query(now + REGION_SEARCH_DEBOUNCE).is_none());
+    }
 
-        let mut search_error = None;
-        refresh_region_search(&mut state, &mut search_error, Some(&request.request()));
-        assert_eq!(state.query, "chr1:5-10");
-        assert_eq!(state.matches.len(), 1);
-        assert_eq!(state.selected_match, None);
-        assert!(search_error.is_none());
+    #[test]
+    fn test_region_search_refocus_retries_query_cancelled_before_completion() {
+        let now = Instant::now();
+        let mut state = RegionSearchState {
+            focused: true,
+            ..RegionSearchState::default()
+        };
+        state.handle_key_at(KeyEvent::new(KeyCode::Char('U'), KeyModifiers::NONE), now);
+        let cancelled_generation = state.generation;
+        state.blur();
+        assert!(!is_current_search_generation(&state, cancelled_generation));
+        assert!(state.search_due.is_none());
+
+        focus_region_search(&mut state, now + Duration::from_millis(50));
+        assert_eq!(state.due_query(now + Duration::from_millis(199)), None);
+        assert_eq!(
+            state.due_query(now + Duration::from_millis(200)),
+            Some((state.generation, "U".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_region_search_debounce_only_sends_the_final_query() {
+        let now = Instant::now();
+        let mut state = RegionSearchState {
+            focused: true,
+            ..RegionSearchState::default()
+        };
+        assert!(matches!(
+            state.handle_key_at(KeyEvent::new(KeyCode::Char('U'), KeyModifiers::NONE), now,),
+            RegionSearchInputAction::Changed
+        ));
+        assert!(matches!(
+            state.handle_key_at(
+                KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+                now + Duration::from_millis(100),
+            ),
+            RegionSearchInputAction::Changed
+        ));
+        assert!(state.due_query(now + Duration::from_millis(249)).is_none());
+        assert_eq!(
+            state.due_query(now + Duration::from_millis(250)),
+            Some((state.generation, "U2".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_region_search_clear_and_escape_cancel_debounced_lookup() {
+        let now = Instant::now();
+        let mut state = RegionSearchState {
+            focused: true,
+            ..RegionSearchState::default()
+        };
+        state.handle_key_at(KeyEvent::new(KeyCode::Char('U'), KeyModifiers::NONE), now);
+        let cancelled_generation = state.generation;
+        assert!(matches!(
+            state.handle_key_at(
+                KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+                now + Duration::from_millis(50),
+            ),
+            RegionSearchInputAction::Cleared
+        ));
+        assert!(state.due_query(now + Duration::from_secs(1)).is_none());
+        assert!(state.generation > cancelled_generation);
+
+        state.handle_key_at(
+            KeyEvent::new(KeyCode::Char('U'), KeyModifiers::NONE),
+            now + Duration::from_secs(2),
+        );
+        assert!(matches!(
+            state.handle_key_at(
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                now + Duration::from_secs(2) + Duration::from_millis(50),
+            ),
+            RegionSearchInputAction::Closed
+        ));
+        assert!(state.due_query(now + Duration::from_secs(3)).is_none());
+    }
+
+    #[test]
+    fn test_region_search_discards_results_from_a_stale_generation() {
+        let now = Instant::now();
+        let mut state = RegionSearchState {
+            focused: true,
+            ..RegionSearchState::default()
+        };
+        state.handle_key_at(KeyEvent::new(KeyCode::Char('U'), KeyModifiers::NONE), now);
+        let old_generation = state.generation;
+        assert!(is_current_search_generation(&state, old_generation));
+
+        state.handle_key_at(
+            KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+            now + Duration::from_millis(20),
+        );
+        assert!(!is_current_search_generation(&state, old_generation));
+    }
+
+    fn three_node_chain() -> (LayoutEngine<ProjectedGraph>, [GraphNode; 3]) {
+        let nodes = ["left", "middle", "right"].map(|label| GraphNode {
+            node_id: HashId::convert_str(label),
+            sequence_start: 0,
+            sequence_end: 5,
+        });
+        let mut graph = GenGraph::new();
+        graph.add_edge(nodes[0], nodes[1], Vec::new());
+        graph.add_edge(nodes[1], nodes[2], Vec::new());
+        (
+            LayoutEngine::new(crate::views::junction_projection::project_seed(&graph)),
+            nodes,
+        )
+    }
+
+    #[test]
+    fn test_wormhole_entry_lands_on_the_door_back_without_highlighting_it() {
+        let (mut predecessor_engine, predecessor_nodes) = three_node_chain();
+        let mut predecessor_state = GraphViewState::default();
+        teleport_through_wormhole(
+            &mut predecessor_engine,
+            &mut predecessor_state,
+            predecessor_nodes[1],
+            predecessor_nodes[0],
+        );
+
+        assert_eq!(predecessor_state.cursor.node, None);
+        assert_eq!(
+            predecessor_state.cursor.door,
+            Some((predecessor_nodes[0], predecessor_nodes[1])),
+            "the cursor lands on the door back to where it came from"
+        );
+        assert!(predecessor_state.highlights.styles.is_empty());
+
+        let (mut successor_engine, successor_nodes) = three_node_chain();
+        successor_engine
+            .activate_batch_containing(successor_nodes[2], 10)
+            .expect("should preload the successor's world");
+        let mut successor_state = GraphViewState::default();
+        teleport_through_wormhole(
+            &mut successor_engine,
+            &mut successor_state,
+            successor_nodes[1],
+            successor_nodes[2],
+        );
+
+        assert_eq!(successor_state.cursor.node, None);
+        assert_eq!(
+            successor_state.cursor.door,
+            Some((successor_nodes[2], successor_nodes[1]))
+        );
+        assert!(successor_state.highlights.styles.is_empty());
+    }
+
+    /// Draw `controller` once into a narrow terminal, so it crawls its first batch.
+    fn draw_first_batch(controller: &mut GenGraphController) {
+        let mut terminal =
+            Terminal::new(TestBackend::new(12, 12)).expect("should create a test terminal");
+        controller.sync_active_world();
+        terminal
+            .draw(|frame| {
+                controller.render(frame, frame.area(), Style::default());
+            })
+            .expect("should draw the first batch");
+        controller.sync_active_world();
+    }
+
+    #[test]
+    fn test_starting_controller_keeps_a_handed_over_controller_without_reloading() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("graph.db");
+        let labels: Vec<String> = (0..80).map(|index| format!("n{index}")).collect();
+        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let (block_group_id, edge_ids) = setup_labelled_chain_block_group(&db_path, &label_refs);
+        let conn = get_connection(&db_path).unwrap();
+        let path = Path::create(&conn, "chain", &block_group_id, &edge_ids).unwrap();
+        let block_group = BlockGroup::get_by_id(&conn, &block_group_id, None).unwrap();
+        let workspace = Workspace::from_current_dir();
+        let mut inline = GenGraphController::for_block_group(
+            GraphDatabase::for_connection(&conn, &workspace)
+                .expect("should open the graph database"),
+            &block_group_id,
+            None,
+        )
+        .expect("should load the block group");
+        inline.view_state_mut().show_cursor();
+        inline.add_path(&path);
+        assert!(inline.toggle_path());
+        draw_first_batch(&mut inline);
+        let anchor = inline
+            .engine()
+            .active_world()
+            .expect("should have an active world after drawing")
+            .anchor();
+        let anchor_batch = inline.engine().batch_of(anchor);
+        let active_batch = inline.engine().active_batch();
+        let node_count = inline.engine().graph().node_count();
+        let cursor = inline.view_state().cursor;
+        assert!(node_count > 2 && node_count < labels.len());
+        assert!(cursor.node.is_some());
+
+        let full = starting_controller(
+            &conn,
+            &workspace,
+            None,
+            Some(Box::new(inline)),
+            Some(&block_group),
+        )
+        .expect("should start the full viewer");
+
+        assert_eq!(full.engine().batch_of(anchor), anchor_batch);
+        assert_eq!(full.engine().active_batch(), active_batch);
+        assert_eq!(full.engine().graph().node_count(), node_count);
+        assert_eq!(full.view_state().cursor.node, cursor.node);
+        assert_eq!(full.view_state().cursor.fractional, cursor.fractional);
+        assert!(has_path_overlay(full.overlays()));
+    }
+
+    #[test]
+    fn test_starting_controller_opens_another_selected_block_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("graph.db");
+        let labels: Vec<String> = (0..80).map(|index| format!("n{index}")).collect();
+        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let (block_group_id, _) = setup_labelled_chain_block_group(&db_path, &label_refs);
+        let conn = get_connection(&db_path).unwrap();
+        let other = BlockGroup::create(
+            &conn,
+            NewBlockGroup {
+                collection_name: "test",
+                sample_name: "test",
+                name: "chr2",
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let workspace = Workspace::from_current_dir();
+        let mut inline = GenGraphController::for_block_group(
+            GraphDatabase::for_connection(&conn, &workspace)
+                .expect("should open the graph database"),
+            &block_group_id,
+            None,
+        )
+        .expect("should load the block group");
+        draw_first_batch(&mut inline);
+        assert!(inline.engine().graph().node_count() > 2);
+
+        let full = starting_controller(
+            &conn,
+            &workspace,
+            None,
+            Some(Box::new(inline)),
+            Some(&other),
+        )
+        .expect("should start the full viewer");
+
+        assert_eq!(full.block_group().map(|open| open.id), Some(other.id));
+        assert!(full.engine().graph().node_count() <= 2);
+        assert_eq!(full.engine().active_batch(), None);
+        assert!(full.overlays().is_empty());
+    }
+
+    #[test]
+    fn test_find_block_group_reports_available_graphs_on_a_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("graph.db");
+        setup_labelled_chain_block_group(&db_path, &["a", "b"]);
+        let conn = get_connection(&db_path).unwrap();
+
+        let lookup = BlockGroupLookup {
+            collection_name: "test",
+            sample_name: "test",
+            name: "chr1",
+            history_ref: None,
+        };
+        assert_eq!(find_block_group(&conn, &lookup).unwrap().name, "chr1");
+
+        let error = find_block_group(
+            &conn,
+            &BlockGroupLookup {
+                name: "test",
+                ..lookup
+            },
+        )
+        .expect_err("a collection name is not a graph name");
+        assert_eq!(
+            error.to_string(),
+            "No graph named \"test\" for sample \"test\" in collection \"test\". \
+             Graphs available for that sample and collection: chr1."
+        );
     }
 }

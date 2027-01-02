@@ -9,7 +9,9 @@ import_library(
   library_name,
   parts_list,
   sample = NULL,
-  collection = NULL
+  collection = NULL,
+  merge_ends = FALSE,
+  annotate_parts = TRUE
 )
 }
 \arguments{
@@ -22,6 +24,10 @@ import_library(
 \item{sample}{Character or \code{NULL}.}
 
 \item{collection}{Character or \code{NULL}.}
+
+\item{merge_ends}{Share common prefixes and suffixes at internal column boundaries.}
+
+\item{annotate_parts}{Annotate each full part, including shared ends on other nodes.}
 }
 \value{
 The imported \code{SequenceGraph}.
@@ -29,5 +35,5 @@ The imported \code{SequenceGraph}.
 \description{
 Thin wrapper around \code{repo$import_library()}.
 Each column in \code{parts_list} must be a named character vector or
-\code{DNAStringSet}; names become annotation names.
+\code{DNAStringSet}; names become annotation names by default.
 }

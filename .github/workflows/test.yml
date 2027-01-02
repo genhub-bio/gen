@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v5
     - uses: taiki-e/install-action@cargo-llvm-cov
     - name: Set up sccache
       uses: mozilla-actions/sccache-action@v0.0.10
@@ -25,7 +25,7 @@ jobs:
       run: sudo apt-get update && sudo apt-get install capnproto clang mold
     - name: Generate code coverage
       run: cargo llvm-cov --workspace --html
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v6
       with:
         name: coverage
         path: target/llvm-cov/html/*

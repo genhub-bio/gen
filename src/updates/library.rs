@@ -20,7 +20,7 @@ use crate::{
         BlockGroupChunk, NodePoint,
         combinatorial_library::{
             CombinatorialLibraryCreationError, CombinatorialLibraryParseError, SequencePart,
-            create_library, create_part_annotations,
+            build_library, create_part_annotations,
         },
         operators::{GraphOperationError, derive_chunks, make_stitch_from_block_groups},
         stitch,
@@ -143,6 +143,42 @@ pub fn update_with_library(
     library_file_path: Option<&str>,
     parts_file_path: Option<&str>,
 ) -> Result<OperationSummary, UpdateWithLibraryError> {
+    update_with_library_options(
+        context,
+        collection_name,
+        parent_sample_name,
+        new_sample_name,
+        region_name,
+        parts_list,
+        LibraryUpdateOptions {
+            library_file_path,
+            parts_file_path,
+            merge_ends: false,
+        },
+    )
+}
+
+/// File provenance and graph construction settings for a library update.
+#[derive(Default)]
+pub struct LibraryUpdateOptions<'a> {
+    /// CSV layout recorded in the operation history.
+    pub library_file_path: Option<&'a str>,
+    /// FASTA parts recorded in the operation history.
+    pub parts_file_path: Option<&'a str>,
+    /// Share common ends at internal column boundaries.
+    pub merge_ends: bool,
+}
+
+/// Splice a library into a region with optional sharing between adjacent columns.
+pub fn update_with_library_options(
+    context: &DbContext,
+    collection_name: &str,
+    parent_sample_name: &str,
+    new_sample_name: &str,
+    region_name: &str,
+    parts_list: Vec<Vec<SequencePart>>,
+    options: LibraryUpdateOptions<'_>,
+) -> Result<OperationSummary, UpdateWithLibraryError> {
     let conn = context.graph().conn();
     let parsed_region = Region::parse(region_name).map_err(GenRegionError::from)?;
     let resolved_region =
@@ -155,9 +191,10 @@ pub fn update_with_library(
         new_sample_name,
         &resolved_region,
         parts_list,
+        options.merge_ends,
     )?;
 
-    let files = operation_files(library_file_path, parts_file_path);
+    let files = operation_files(options.library_file_path, options.parts_file_path);
     let summary_str = format!("{region_name} created.\n");
     Ok(OperationSummary::new(
         OperationInfo {
@@ -175,6 +212,7 @@ fn update_graph_with_library(
     new_sample_name: &str,
     resolved_region: &ResolvedGenRegion,
     parts_list: Vec<Vec<SequencePart>>,
+    merge_ends: bool,
 ) -> Result<(), UpdateWithLibraryError> {
     let conn = context.graph().conn();
     let target_block_groups = target_library_block_groups(
@@ -187,7 +225,7 @@ fn update_graph_with_library(
 
     for target_block_group in target_block_groups {
         let mut target_region = resolved_region.clone();
-        target_region.block_group = target_block_group.clone();
+        target_region.block_group = target_block_group;
 
         match target_region.kind {
             ResolvedRegionKind::Path => update_path_library(
@@ -196,8 +234,8 @@ fn update_graph_with_library(
                 parent_sample_name,
                 new_sample_name,
                 &target_region,
-                &target_block_group,
                 parts_list.clone(),
+                merge_ends,
             )?,
             ResolvedRegionKind::Annotation | ResolvedRegionKind::Accession => {
                 update_graph_native_library(
@@ -205,8 +243,8 @@ fn update_graph_with_library(
                     context.workspace(),
                     new_sample_name,
                     &target_region,
-                    &target_block_group,
                     parts_list.clone(),
+                    merge_ends,
                 )?;
             }
             kind => {
@@ -265,9 +303,10 @@ fn update_path_library(
     parent_sample_name: &str,
     new_sample_name: &str,
     resolved_region: &ResolvedGenRegion,
-    target_block_group: &BlockGroup,
     parts_list: Vec<Vec<SequencePart>>,
+    merge_ends: bool,
 ) -> Result<(), UpdateWithLibraryError> {
+    let target_block_group = &resolved_region.block_group;
     let conn = context.graph().conn();
     let parent_path = resolved_region.path.clone().unwrap();
     let parent_path_length = parent_path.length(conn, None)?;
@@ -297,18 +336,19 @@ fn update_path_library(
         parent_sample_name,
         new_sample_name,
         &resolved_region.block_group.name,
-        None,
+        Some(&parent_path.name),
         chunk_ranges,
         Some(target_block_group.id),
         false,
     )?;
 
-    let (library_block_group_chunk, part_nodes) = create_library(
+    let (library_block_group_chunk, part_nodes) = build_library(
         conn,
         target_block_group.id,
         new_sample_name,
         parts_list,
         false,
+        merge_ends,
     )?;
 
     let resolved_with_positions = resolved_region
@@ -387,20 +427,22 @@ fn update_graph_native_library(
     workspace: &gen_core::Workspace,
     new_sample_name: &str,
     resolved_region: &ResolvedGenRegion,
-    target_block_group: &BlockGroup,
     parts_list: Vec<Vec<SequencePart>>,
+    merge_ends: bool,
 ) -> Result<(), UpdateWithLibraryError> {
+    let target_block_group = &resolved_region.block_group;
     let resolved = resolved_region
         .find_graph_positions(conn, workspace, 0, 0)
         .map_err(UpdateWithLibraryError::from)?;
     let start_positions = resolved.start_anchors.as_ref().unwrap();
     let end_positions = resolved.end_anchors.as_ref().unwrap();
-    let (library_chunk, part_nodes) = create_library(
+    let (library_chunk, part_nodes) = build_library(
         conn,
         target_block_group.id,
         new_sample_name,
         parts_list,
         false,
+        merge_ends,
     )?;
 
     let location_accession =
@@ -510,9 +552,80 @@ mod tests {
 
     use super::*;
     use crate::{
-        graphs::combinatorial_library::parse_library, imports::fasta::import_fasta,
-        test_helpers::setup_gen,
+        graphs::combinatorial_library::parse_library,
+        imports::fasta::import_fasta,
+        test_helpers::{get_sample_bg, setup_gen},
+        updates::sequence::update_with_sequence,
     };
+
+    #[test]
+    fn test_library_updates_use_selected_path_coordinates() {
+        for (path_name, reference, edited) in [
+            (None, "ATTAACCCC", "ATTAGGCCC"),
+            (Some("historical"), "AAAACCCC", "AAAAGGCC"),
+        ] {
+            let context = setup_gen();
+            let conn = context.graph().conn();
+            let original = tempfile::Builder::new().suffix(".fa").tempfile().unwrap();
+            std::fs::write(original.path(), ">chr1\nAAAACCCC\n").unwrap();
+            import_fasta(
+                &context,
+                &original.path().to_string_lossy().into_owned(),
+                "test",
+                "original",
+                None,
+                None,
+            )
+            .unwrap();
+            let block_group = get_sample_bg(conn, "test", "original");
+            let path = BlockGroup::get_current_path(conn, &block_group.id, None).unwrap();
+            let edge_ids = Path::edges_for_path(conn, &path.id, None)
+                .iter()
+                .map(|edge| edge.id)
+                .collect::<Vec<_>>();
+            Path::create(conn, "historical", &block_group.id, &edge_ids).unwrap();
+            update_with_sequence(
+                &context, "test", "original", "extended", "chr1:1-2", "TT", false,
+            )
+            .unwrap();
+
+            let extended = get_sample_bg(conn, "test", "extended");
+            let current = BlockGroup::get_current_path(conn, &extended.id, None).unwrap();
+            let region = format!("{}:4-6", path_name.unwrap_or(&current.name));
+
+            // The same in-bounds range selects AC on the current path and CC on
+            // the historical path. Resolution and chunk extraction must agree.
+            update_with_library(
+                &context,
+                "test",
+                "extended",
+                "library",
+                &region,
+                vec![vec![SequencePart {
+                    name: "patch".to_string(),
+                    sequence: "GG".to_string(),
+                    sequence_length: 2,
+                }]],
+                None,
+                None,
+            )
+            .unwrap();
+            let block_group = get_sample_bg(conn, "test", "library");
+            let path = BlockGroup::get_current_path(conn, &block_group.id, None).unwrap();
+            assert_eq!(
+                path.sequence(conn, context.workspace(), None).unwrap(),
+                reference,
+                "{region} should preserve the selected reference route",
+            );
+            let sequences =
+                BlockGroup::get_all_sequences(conn, context.workspace(), &block_group.id, false)
+                    .unwrap();
+            assert!(
+                sequences.contains(edited),
+                "{region} should create {edited}; found {sequences:?}",
+            );
+        }
+    }
 
     #[test]
     fn makes_a_pool() -> Result<()> {

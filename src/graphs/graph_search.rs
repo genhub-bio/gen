@@ -1,15 +1,19 @@
+use core::ops::ControlFlow;
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
 };
 
 use gen_core::{HashId, PATH_END_NODE_ID, PATH_START_NODE_ID, Strand, Workspace};
-use gen_graph::{GenGraph, GraphNode, GraphNodeSlice};
+use gen_graph::{GenGraph, GraphNode, GraphNodeSlice, all_reachable_nodes};
 use gen_models::{
     block_group::BlockGroup, db::GraphConnection, locus::GraphLocus, node::Node,
     sequence::reverse_complement,
 };
-use petgraph::{Direction, visit::IntoEdgeReferences as _};
+use petgraph::{
+    Direction,
+    visit::{IntoEdgeReferences as _, NodeFiltered},
+};
 use serde::{Deserialize, Serialize};
 
 /// A position in the graph: a GraphNode (aka Block) plus a local byte offset
@@ -135,6 +139,47 @@ fn degenerate_matches(query_byte: u8, graph_byte: u8) -> bool {
         b'V' => matches!(graph_byte, b'A' | b'C' | b'G'),
         other => graph_byte == other,
     }
+}
+
+// A local match on a cycle may have no simple completion. Only the part
+// of the prefix reachable from the first matched block can conflict with
+// the match or its suffix. Outside it, any live prefix is disjoint.
+fn has_completion(graph: &GenGraph, locus: &GraphLocus, end: GraphNode) -> bool {
+    let first = locus.slices[0].block;
+    let last = locus
+        .slices
+        .last()
+        .expect("should have matched a nonempty query")
+        .block;
+    let matched = locus
+        .slices
+        .iter()
+        .map(|slice| slice.block)
+        .collect::<HashSet<_>>();
+    if matched.len() != locus.slices.len() {
+        return false;
+    }
+    let reachable = all_reachable_nodes(graph, &[first]);
+    let mut prefixes = vec![(first, matched)];
+    while let Some((head, visited)) = prefixes.pop() {
+        for parent in graph.neighbors_directed(head, Direction::Incoming) {
+            if visited.contains(&parent) {
+                continue;
+            }
+            if !reachable.contains(&parent) || parent.node_id == PATH_START_NODE_ID {
+                let remaining =
+                    NodeFiltered::from_fn(graph, |node| node == last || !visited.contains(&node));
+                if all_reachable_nodes(&remaining, &[last]).contains(&end) {
+                    return true;
+                }
+            } else {
+                let mut extended = visited.clone();
+                extended.insert(parent);
+                prefixes.push((parent, extended));
+            }
+        }
+    }
+    false
 }
 
 pub struct GenGraphMatcher {
@@ -267,20 +312,47 @@ impl GenGraphMatcher {
     /// records which orientation matched - `Forward` for the query as-provided,
     /// `Reverse` for the reverse-complement.
     pub fn find_all(&self, query: &[u8]) -> Vec<GraphLocus> {
+        let mut hits = Vec::new();
+        let _ = self.visit_matches(query, |locus| {
+            hits.push(locus);
+            ControlFlow::Continue(())
+        });
+        hits
+    }
+
+    /// Return whether a nonempty query occurs on a path from a graph start
+    /// to `end` without visiting any block twice. The matcher already prunes
+    /// blocks unreachable from the start. Only local hits need a completion check.
+    pub fn contains_on_simple_path(&self, query: &[u8], end: GraphNode) -> bool {
+        self.visit_matches(query, |locus| {
+            if has_completion(&self.graph, &locus, end) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+    }
+
+    fn visit_matches(
+        &self,
+        query: &[u8],
+        mut visit: impl FnMut(GraphLocus) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         if query.is_empty() {
-            return Vec::new();
+            return ControlFlow::Continue(());
         }
-
-        let matcher = self.sequence_kind.matcher_for_query(query);
-
+        let mut search = |sequence: &[u8], strand| {
+            let matcher = self.sequence_kind.matcher_for_query(sequence);
+            self.all_start_positions().try_for_each(|start| {
+                self.visit_matches_from(start, sequence, matcher, strand, &mut visit)
+            })
+        };
         if self.sequence_kind == SequenceKind::Dna {
-            let mut out = self.find_all_query_orientation(query, matcher, Strand::Forward);
-            let rc = reverse_complement(query);
-            let rc_matcher = self.sequence_kind.matcher_for_query(&rc);
-            out.append(&mut self.find_all_query_orientation(&rc, rc_matcher, Strand::Reverse));
-            out
+            search(query, Strand::Forward)?;
+            search(&reverse_complement(query), Strand::Reverse)
         } else {
-            self.find_all_query_orientation(query, matcher, Strand::Unknown)
+            search(query, Strand::Unknown)
         }
     }
 
@@ -332,8 +404,16 @@ impl GenGraphMatcher {
         matcher: fn(u8, u8) -> bool,
         strand: Strand,
     ) -> Vec<GraphLocus> {
+        let mut hits = Vec::new();
+        let mut collect = |start| {
+            let _ = self.visit_matches_from(start, query, matcher, strand, &mut |locus| {
+                hits.push(locus);
+                ControlFlow::Continue(())
+            });
+        };
         if query.len() < seed_index.k {
-            return self.find_all_forward(query, matcher, strand);
+            self.all_start_positions().for_each(collect);
+            return hits;
         }
 
         let seed: Vec<u8> = if seed_index.normalized {
@@ -349,47 +429,17 @@ impl GenGraphMatcher {
             return Vec::new();
         };
 
-        let mut out = Vec::new();
-        for &pos in positions {
-            if self.graph.contains_node(pos.block) {
-                self.collect_matches_from(pos, query, matcher, &mut out, strand);
+        for &position in positions {
+            if self.graph.contains_node(position.block) {
+                collect(position);
             }
         }
-        out
-    }
-
-    fn find_all_forward(
-        &self,
-        query: &[u8],
-        matcher: fn(u8, u8) -> bool,
-        strand: Strand,
-    ) -> Vec<GraphLocus> {
-        if query.is_empty() {
-            return Vec::new();
-        }
-
-        self.find_all_query_orientation(query, matcher, strand)
+        hits
     }
 
     fn contains_query_orientation(&self, query: &[u8], matcher: fn(u8, u8) -> bool) -> bool {
         self.all_start_positions()
-            .into_iter()
             .any(|start| self.contains_from(start, query, matcher))
-    }
-
-    fn find_all_query_orientation(
-        &self,
-        query: &[u8],
-        matcher: fn(u8, u8) -> bool,
-        strand: Strand,
-    ) -> Vec<GraphLocus> {
-        let mut out = Vec::new();
-
-        for start in self.all_start_positions() {
-            self.collect_matches_from(start, query, matcher, &mut out, strand);
-        }
-
-        out
     }
 
     /// DFS from a single start position; returns `true` on the first complete match.
@@ -401,43 +451,64 @@ impl GenGraphMatcher {
         };
 
         let mut stack = vec![initial];
-        let mut dead: HashSet<State> = HashSet::new();
+        let mut visited = HashSet::new();
 
         while let Some(state) = stack.pop() {
             if state.q_idx == query.len() {
                 return true;
             }
 
-            if dead.contains(&state) {
+            // Zero-width routing cycles can revisit a state without consuming
+            // any query bytes. Its continuations are already on the stack.
+            if state.block.length() == 0 && !visited.insert(state) {
                 continue;
             }
 
             match self.step(state, query[state.q_idx], matcher) {
                 StepResult::Advance(next) => stack.push(next),
                 StepResult::Branch(nexts) => stack.extend(nexts),
-                StepResult::Dead => {
-                    dead.insert(state);
-                }
+                StepResult::Dead => {}
             }
         }
 
         false
     }
 
-    /// DFS from a single start position; appends every complete match to `out`.
-    fn collect_matches_from(
+    fn visit_matches_from(
         &self,
         start: GraphPos,
         query: &[u8],
         matcher: fn(u8, u8) -> bool,
-        out: &mut Vec<GraphLocus>,
         strand: Strand,
-    ) {
+        visit: &mut impl FnMut(GraphLocus) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         #[derive(Clone, Debug)]
         struct TraceState {
             state: State,
             start_offset: usize,
             path: Vec<GraphNode>,
+        }
+
+        impl TraceState {
+            fn advance(mut self, next: State) -> Option<Self> {
+                if next.offset == 0 {
+                    // A zero-width cycle yields infinitely many copies of one hit.
+                    // Consuming a byte starts a new stretch of routing blocks.
+                    if next.block.length() == 0
+                        && self
+                            .path
+                            .iter()
+                            .rev()
+                            .take_while(|block| block.length() == 0)
+                            .any(|block| *block == next.block)
+                    {
+                        return None;
+                    }
+                    self.path.push(next.block);
+                }
+                self.state = next;
+                Some(self)
+            }
         }
 
         let initial = TraceState {
@@ -470,36 +541,23 @@ impl GenGraphMatcher {
                         strand,
                     })
                     .collect();
-                out.push(GraphLocus { slices });
+                visit(GraphLocus { slices })?;
                 continue;
             }
 
             match self.step(ts.state, query[ts.state.q_idx], matcher) {
-                StepResult::Advance(next) => {
-                    let mut next_ts = ts;
-
-                    if next.block != next_ts.state.block {
-                        next_ts.path.push(next.block);
-                    }
-
-                    next_ts.state = next;
-                    stack.push(next_ts);
-                }
+                StepResult::Advance(next) => stack.extend(ts.advance(next)),
                 StepResult::Branch(nexts) => {
-                    for next in nexts {
-                        let mut next_ts = ts.clone();
-
-                        if next.block != next_ts.state.block {
-                            next_ts.path.push(next.block);
-                        }
-
-                        next_ts.state = next;
-                        stack.push(next_ts);
-                    }
+                    stack.extend(
+                        nexts
+                            .into_iter()
+                            .filter_map(|next| ts.clone().advance(next)),
+                    );
                 }
                 StepResult::Dead => {}
             }
         }
+        ControlFlow::Continue(())
     }
 
     fn step(&self, state: State, query_byte: u8, matcher: fn(u8, u8) -> bool) -> StepResult {
@@ -538,20 +596,10 @@ impl GenGraphMatcher {
 
     /// Enumerate every valid starting position: every byte offset inside every
     /// non-empty node slice.
-    fn all_start_positions(&self) -> Vec<GraphPos> {
-        let mut starts = Vec::new();
-
-        for node in self.graph.nodes() {
-            let len = self.graph_node_text(node).len();
-            for offset in 0..len {
-                starts.push(GraphPos {
-                    block: node,
-                    offset,
-                });
-            }
-        }
-
-        starts
+    fn all_start_positions(&self) -> impl Iterator<Item = GraphPos> {
+        self.graph.nodes().flat_map(|block| {
+            (0..self.graph_node_text(block).len()).map(move |offset| GraphPos { block, offset })
+        })
     }
 
     /// Get GraphNode sequence from the local sequence store.
@@ -955,6 +1003,36 @@ mod tests {
     }
 
     #[test]
+    fn test_search_terminates_on_zero_width_routing_cycles() {
+        let mut matcher = build_ssdna_matcher();
+        let first = matcher
+            .graph
+            .nodes()
+            .find(|node| matcher.graph_node_text(*node) == b"AAAAAAAAAA")
+            .expect("should have the first block");
+        let second = matcher
+            .graph
+            .neighbors(first)
+            .next()
+            .expect("should have a successor");
+        let left = GraphNode {
+            sequence_end: first.sequence_start,
+            ..first
+        };
+        let right = GraphNode {
+            sequence_end: second.sequence_start,
+            ..second
+        };
+        matcher.graph.remove_edge(first, second);
+        for (source, target) in [(first, left), (left, right), (right, left), (right, second)] {
+            matcher.graph.add_edge(source, target, Vec::new());
+        }
+        assert!(!matcher.contains(b"AAG"));
+        assert!(matcher.contains(b"AAY"));
+        assert_eq!(matcher.find_all(b"AAY").len(), 1);
+    }
+
+    #[test]
     fn contains_exact_within_single_node() {
         let matcher = test_matcher();
 
@@ -1022,6 +1100,38 @@ mod tests {
         assert!(hits.iter().any(|hit| {
             hit.slices.len() == 1 && hit.slices[0].start == 0 && hit.slices[0].end == 10
         }));
+    }
+
+    #[test]
+    fn test_simple_path_excludes_hits_requiring_a_revisit() {
+        let mut matcher = build_ssdna_matcher();
+        let first = matcher.find_all(b"AAAAAAAAAA")[0].slices[0].block;
+        let end = matcher
+            .graph
+            .nodes()
+            .find(|node| node.node_id == PATH_END_NODE_ID)
+            .unwrap();
+        matcher.graph.add_edge(first, first, Vec::new());
+        assert!(matcher.contains(b"AAAAAAAAAAA"));
+        assert!(!matcher.contains_on_simple_path(b"AAAAAAAAAAA", end));
+        assert!(matcher.contains_on_simple_path(b"AAAATTT", end));
+    }
+
+    #[test]
+    fn test_visit_matches_stops_at_first_accepted_hit() {
+        let matcher = test_matcher();
+        let mut strands = Vec::new();
+        let result = matcher.visit_matches(b"AAAAAAAAA", |locus| {
+            let first = locus.slices[0];
+            strands.push(first.strand);
+            if first.strand == Strand::Reverse {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        assert!(result.is_break());
+        assert_eq!(strands, [Strand::Forward, Strand::Forward, Strand::Reverse]);
     }
 
     #[test]

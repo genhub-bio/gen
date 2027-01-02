@@ -4,9 +4,12 @@ use std::{
 };
 
 use gb_io::seq::{Feature, Location, Seq};
-use gen_core::Strand;
+use gen_core::{HashId, NO_CHROMOSOME_INDEX, PATH_END_NODE_ID, PATH_START_NODE_ID, Strand};
 use gen_models::{
     annotations::{AnnotationExtra, GenBankExtra, GenBankLocationOperator, GenBankQualifier},
+    block_group_edge::{BlockGroupEdge, BlockGroupEdgeData},
+    db::GraphConnection,
+    edge::Edge,
     errors::{
         AccessionError, AccessionNodeError, AnnotationError, BlockGroupError, CollectionError,
         EdgeError, NodeError, OperationError, PathError, SampleError, SequenceError,
@@ -275,6 +278,48 @@ fn annotation_for_feature(feature: &Feature) -> Option<GenBankAnnotation> {
         segments,
         extra: Some(genbank_extra_for_feature(feature)),
     })
+}
+
+/// Closes a newly created block group into a circle, for GenBank records with circular topology.
+///
+/// The block group's path stays linear, so the sequence and its coordinates still read from the
+/// record's first base to its last. Both edges carry `NO_CHROMOSOME_INDEX`, which keeps the closure
+/// from competing with the path exit during pruning.
+pub(crate) fn close_circular_block_group(
+    conn: &GraphConnection,
+    block_group_id: &HashId,
+    node_id: &HashId,
+    sequence_length: i64,
+) -> Result<(), GenBankError> {
+    let closure = Edge::create(
+        conn,
+        *node_id,
+        sequence_length,
+        Strand::Forward,
+        *node_id,
+        0,
+        Strand::Forward,
+    )?;
+    // Match the GFA marker the viewer uses to hide sentinel attachments.
+    let marker = Edge::create(
+        conn,
+        PATH_END_NODE_ID,
+        0,
+        Strand::Forward,
+        PATH_START_NODE_ID,
+        0,
+        Strand::Forward,
+    )?;
+    BlockGroupEdge::bulk_create(
+        conn,
+        &[closure.id, marker.id].map(|edge_id| BlockGroupEdgeData {
+            block_group_id: *block_group_id,
+            edge_id,
+            chromosome_index: NO_CHROMOSOME_INDEX,
+            phased: 0,
+        }),
+    );
+    Ok(())
 }
 
 pub fn process_sequence(seq: Seq) -> Result<GenBankLocus, GenBankError> {
