@@ -1,3 +1,33 @@
+# Install skill
+
+Install the `gen-sequences` skill bundled with this version of Gen. The command
+works offline from any directory.
+
+```sh
+gen install skill
+gen install skill .claude/skills
+```
+
+Gen appends `gen-sequences` to the supplied skills directory. The default is
+`.agents/skills` in the current directory. The command prints the absolute path
+to the installed skill.
+
+The installed `SKILL.md` names the Gen version that supplied it and asks the
+agent to refresh that copy if `gen.__version__` differs. Gen keeps no registry
+of installations. To customize a copy, replace the refresh line with an
+instruction to leave the files alone. Explicitly reinstalling into the same
+directory overwrites bundled files, including local edits, and leaves other
+files in place.
+
+The Python API returns the absolute path as a `pathlib.Path`.
+
+```python
+import gen
+
+path = gen.install_skill()
+path = gen.install_skill(".claude/skills")
+```
+
 # Defaults
 
 This controls default choices for the `gen` command line
@@ -28,6 +58,40 @@ Metadata reading is off by default. Values are inferred as booleans (`true` or
 A later update replaces an existing value for the same sample and key. Only samples
 updated by the operation receive metadata; a fixed sample receives fields only from a
 matching header ID.
+
+# GenBank import
+
+`gen import genbank records.gb` reads the topology of each record from its
+`LOCUS` line. For circular records, the graph connects the last base to the
+first. The saved path still reads the sequence once in file order, so feature
+coordinates keep their original meaning.
+
+`gen update genbank records.gb --create-missing` uses the same rule for new
+graphs. It leaves the topology of existing graphs unchanged.
+
+# Library import
+
+Each column of the headerless layout CSV lists alternative names from the parts FASTA.
+Every path chooses one part per column.
+
+```sh
+gen import library cassette parts.fa layout.csv --sample designs --merge-ends
+```
+
+Use the same option when replacing a region in an existing sample. Sharing stays within the library.
+
+```sh
+gen update library --sample backbone --new-sample designs --region-name vector:106-539 --parts parts.fa --library layout.csv --merge-ends
+```
+
+By default, each part occupies a single block. With `--merge-ends`, the left column's
+common suffix and the right column's common prefix are each routed through the first
+alternative at that boundary. Original node IDs and all combinations are preserved.
+Fixed columns and the two outer ends stay intact. If sharing leaves an alternative
+with no middle, the import or update fails. Omit `--merge-ends` for that layout.
+
+Each part gets one annotation covering its entire sequence, including any shared
+blocks.
 
 # Sample metadata import
 
@@ -92,6 +156,28 @@ This will revert a branch to a given commit ID and detach operations made after 
 done when work after a given point is no longer desired and you wish to start at a fresh point in the branch.
 
 To reset the database to a given commit, run the command `gen reset commit_id`.
+
+# Squash
+
+This command collapses all commits back to the specified reference into a single
+one, similar to the git squash command.  For instance, `gen squash
+c1cd7e66273969b53c9e230792b949f6b155bcf5` squashes all the commits from the
+specified ref up to the current one.
+
+Alternatively, `gen squash 'HEAD~100' -m 'Batch VCF updates'` replaces the
+last 100 commits on the active branch with one commit and compacts the graph
+database.
+
+Squashing preserves the current graph, operation records, and asset references.
+The replaced commits cease to be checkout points on the active branch. Other
+branches and tags can keep those commits and their chunks reachable. If the
+branch was already pushed, coordinate the history rewrite before force-pushing it.
+
+For repeated batches, use `gen squash 'HEAD~100' --no-gc` to defer compaction.
+Garbage collection copies the chunks still reachable from the retained history,
+so running it less often avoids repeatedly rewriting the growing database.
+Omit `--no-gc` on a later batch or run
+`doltlite .gen/default.db 'SELECT dolt_gc();'` separately to reclaim unused space.
 
 # Operations
 

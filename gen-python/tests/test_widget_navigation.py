@@ -17,22 +17,24 @@ class WidgetNavigationTests(RepositoryTestCase):
         self.sample = self.repository.import_fasta(str(FIXTURES / "simple.fa"))
         self.graph = self.sample[0]
         [self.locus] = self.graph.search("GGAACACA", sequence_kind="exact")
-        self.widget = self.graph.plot()
+        self.widget = self.graph.plot(renderer="text")
 
     def test_go_to_and_show_center_their_target_by_default(self):
         for name in ("go_to", "show"):
             with self.subTest(name=name):
 
                 def frame(**options):
-                    widget = self.graph.plot(rows=16, cols=30, detail="full")
+                    widget = self.graph.plot(
+                        renderer="text", rows=16, cols=30, detail="full"
+                    )
                     return getattr(widget, name)(self.locus, **options).frame
 
                 self.assertEqual(frame(), frame(center=True))
                 self.assertNotEqual(frame(), frame(center=False))
 
     def test_go_to_accepts_a_position(self):
-        self.widget.go_to(self.locus.start())
-        self.widget.go_to(self.locus.start(), center=True)
+        self.widget.go_to(self.locus.start)
+        self.widget.go_to(self.locus.start, center=True)
 
     def test_show_hides_cursor_until_shown_again(self):
         self.widget.show(self.locus, center=True)
@@ -46,11 +48,13 @@ class WidgetNavigationTests(RepositoryTestCase):
         )
 
     def test_show_accepts_a_position(self):
-        self.widget = self.graph.plot(rows=16, cols=90, detail="full").hide_cursor()
-        self.widget.go_to(self.locus.start(), center=True)
+        self.widget = self.graph.plot(
+            renderer="text", rows=16, cols=90, detail="full"
+        ).hide_cursor()
+        self.widget.go_to(self.locus.start, center=True)
         before = {(cell["x"], cell["y"]): cell for cell in self.widget.frame["cells"]}
 
-        self.widget.show(self.locus.start(), color="cyan", center=True)
+        self.widget.show(self.locus.start, color="cyan", center=True)
         changed = [
             cell
             for cell in self.widget.frame["cells"]
@@ -61,15 +65,17 @@ class WidgetNavigationTests(RepositoryTestCase):
         self.assertEqual(changed[0]["bg"], "#00cccc")
 
     def test_go_to_accepts_a_superposition(self):
-        arm_ends = gen.SuperPosition(self.locus.start(), self.locus.end())
+        arm_ends = gen.SuperPosition(self.locus.start, self.locus.end)
 
         self.widget.go_to(arm_ends)
         self.widget.go_to(arm_ends, center=True)
 
     def test_show_accepts_a_superposition(self):
-        self.widget = self.graph.plot(rows=16, cols=90, detail="full").hide_cursor()
-        arm_ends = gen.SuperPosition(self.locus.start(), self.locus.end())
-        self.widget.go_to(self.locus.start(), center=True)
+        self.widget = self.graph.plot(
+            renderer="text", rows=16, cols=90, detail="full"
+        ).hide_cursor()
+        arm_ends = gen.SuperPosition(self.locus.start, self.locus.end)
+        self.widget.go_to(self.locus.start, center=True)
         before = {(cell["x"], cell["y"]): cell for cell in self.widget.frame["cells"]}
 
         self.widget.show(arm_ends, color="cyan", center=True)
@@ -88,7 +94,9 @@ class WidgetNavigationTests(RepositoryTestCase):
         self.assertEqual({cell["bg"] for cell in changed}, {"#00cccc"})
 
     def test_show_locus_highlights_only_its_sequence_cells(self):
-        self.widget = self.graph.plot(rows=16, cols=90, detail="full").hide_cursor()
+        self.widget = self.graph.plot(
+            renderer="text", rows=16, cols=90, detail="full"
+        ).hide_cursor()
         self.widget.go_to(self.locus, center=True)
         before = {(cell["x"], cell["y"]): cell for cell in self.widget.frame["cells"]}
 
@@ -110,7 +118,9 @@ class WidgetNavigationTests(RepositoryTestCase):
         self.assertEqual(self.widget.frame["cells"], list(before.values()))
 
     def test_show_annotation_highlights_its_sequence_cells(self):
-        self.widget = self.graph.plot(rows=16, cols=90, detail="full").hide_cursor()
+        self.widget = self.graph.plot(
+            renderer="text", rows=16, cols=90, detail="full"
+        ).hide_cursor()
         annotation = gen.Annotation(self.locus, "temporary")
 
         self.widget.show(annotation, color="yellow", center=True)
@@ -137,7 +147,9 @@ class WidgetNavigationTests(RepositoryTestCase):
             name="truncated_highlight",
         )
         [locus] = graph.search("CGTACGTT", sequence_kind="exact")
-        widget = graph.plot(rows=16, cols=90, detail="compact").hide_cursor()
+        widget = graph.plot(
+            renderer="text", rows=16, cols=90, detail="compact"
+        ).hide_cursor()
         widget.go_to(locus, center=True)
         before = {(cell["x"], cell["y"]): cell for cell in widget.frame["cells"]}
 
@@ -155,7 +167,7 @@ class WidgetNavigationTests(RepositoryTestCase):
         [locus] = graph.search("cde", sequence_kind="exact")
         graph.add_annotation(locus, "bar")
 
-        widget = graph.plot().show_labels()
+        widget = graph.plot(renderer="text").show_labels()
         cells = widget.frame["cells"]
         self.assertIn("bar", "".join(cell["text"] for cell in cells))
         self.assertIn("h", [cell["text"] for cell in cells])
@@ -173,7 +185,9 @@ class WidgetLabelTests(RepositoryTestCase):
         self.graph = self.repository.import_sequence(sequence, name="labelled")
         self.locus = self.graph.region("labelled:40-60")
         self.graph.add_annotation(self.locus, self.NAME)
-        self.widget = self.graph.plot(rows=16, cols=90, detail="compact").hide_cursor()
+        self.widget = self.graph.plot(
+            renderer="text", rows=16, cols=90, detail="compact"
+        ).hide_cursor()
 
     def text(self):
         return "".join(cell["text"] for cell in self.widget.frame["cells"])
@@ -232,7 +246,7 @@ class WidgetCursorAndZoomTests(RepositoryTestCase):
         graph = self.graph = self.repository.import_sequence(self.sequence, name="long")
         self.needle = self.sequence[self.NEEDLE_START : self.NEEDLE_START + 12]
         [self.locus] = graph.search(self.needle, sequence_kind="exact")
-        self.widget = graph.plot(rows=10, cols=90)
+        self.widget = graph.plot(renderer="text", rows=10, cols=90)
 
     def cells(self):
         return {(cell["x"], cell["y"]): cell for cell in self.widget.frame["cells"]}
@@ -256,36 +270,36 @@ class WidgetCursorAndZoomTests(RepositoryTestCase):
         return "".join(cells.get((x, y), {}).get("text") or " " for x in range(90))
 
     def test_go_to_draws_an_accent_cursor_with_an_arrow_above_it(self):
-        self.widget.go_to(self.locus.start(), center=True)
+        self.widget.go_to(self.locus.start, center=True)
         [cursor] = self.cursor_cells()
         self.assertEqual(self.arrows(), [(cursor[0], cursor[1] - 1)])
 
     def test_cursor_rests_on_the_hidden_column_that_holds_the_target(self):
-        self.widget.go_to(self.locus.start(), center=True)
+        self.widget.go_to(self.locus.start, center=True)
         [cursor] = self.cursor_cells()
         self.assertEqual(self.cells()[cursor]["text"], "\u2026")
-        self.widget.show(self.locus.start(), center=True)
+        self.widget.show(self.locus.start, center=True)
         self.assertEqual(self.cursor_cells(), [])
         self.widget.show_cursor()
         [cursor] = self.cursor_cells()
         self.assertEqual(self.cells()[cursor]["text"], "\u2026")
 
     def test_hide_cursor_keeps_the_cursor_out_until_show_cursor(self):
-        self.widget.hide_cursor().go_to(self.locus.start())
+        self.widget.hide_cursor().go_to(self.locus.start)
         self.assertEqual(self.cursor_cells(), [])
         self.assertEqual(self.arrows(), [])
         self.widget.show_cursor()
         self.assertEqual(len(self.cursor_cells()), 1)
 
     def test_zooming_in_from_truncated_lands_on_the_target(self):
-        self.widget.go_to(self.locus.start(), center=True)
+        self.widget.go_to(self.locus.start, center=True)
         self.widget.zoom_in().zoom_in()
         [cursor] = self.cursor_cells()
         self.assertEqual(self.row_text(cursor[1]).find(self.needle), cursor[0])
 
     def test_zooming_out_and_back_keeps_the_target_in_place(self):
         self.widget.show(
-            self.locus.start(), center=True
+            self.locus.start, center=True
         ).show_cursor().zoom_in().zoom_in()
         [before] = self.cursor_cells()
         self.widget.zoom_out().zoom_out().zoom_in().zoom_in()
@@ -293,7 +307,7 @@ class WidgetCursorAndZoomTests(RepositoryTestCase):
         self.assertEqual(self.row_text(before[1]).find(self.needle), before[0])
 
     def test_zooming_after_a_scroll_keeps_the_node_on_screen(self):
-        self.widget.go_to(self.locus.start()).zoom_in().scroll_right()
+        self.widget.go_to(self.locus.start).zoom_in().scroll_right()
         rows = range(10)
         before = [self.row_text(y) for y in rows]
         self.widget.zoom_out()

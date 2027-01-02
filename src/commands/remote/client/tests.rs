@@ -17,7 +17,7 @@ use super::{
     RemoteClientError, RemoteOperation, RepositoryRemote, SessionScope,
     acquire_capability_with_store, acquire_capability_with_store_and_token,
     authentication::{RequestAuthorization, TokenStore},
-    normalized_origin, send_asset_transfers,
+    normalized_origin, same_repository_origin, send_asset_transfers,
 };
 use crate::commands::remote::server::AuthTokens;
 
@@ -394,6 +394,7 @@ fn test_push_capability_sends_idempotency_token_and_parses_direct_gcs_grant() {
                 session_scope,
                 publish_url: "https://genhub.bio/api/publish?token=publish-secret".to_string(),
                 abort_url: "https://genhub.bio/api/retire?token=abort-secret".to_string(),
+                write_credentials: None,
             })
         );
     let debug = format!("{capability:?}");
@@ -459,6 +460,9 @@ fn test_asset_transfer_decode_error_has_safe_endpoint_context() {
         branch: "main",
         from_commit: None,
         to_commit: None,
+        transfer_id: None,
+        upload_sizes: None,
+        max_part_size_bytes: None,
     };
     let error = send_asset_transfers(
         &Client::new(),
@@ -470,4 +474,46 @@ fn test_asset_transfer_decode_error_has_safe_endpoint_context() {
     server.join().expect("mock GenHub should finish");
 
     assert_response_decode_context(&error, "asset transfers", response_body);
+}
+
+#[test]
+fn test_push_asset_request_binds_lease_and_bounded_part_size() {
+    let upload_sizes = HashMap::new();
+    let request = AssetTransferRequest {
+        operation: RemoteOperation::Push,
+        branch: "main",
+        from_commit: None,
+        to_commit: None,
+        transfer_id: Some(TEST_TRANSFER_ID),
+        upload_sizes: Some(&upload_sizes),
+        max_part_size_bytes: Some(1024 * 1024 * 1024),
+    };
+    let value = serde_json::to_value(request).expect("should serialize multipart planning fields");
+
+    assert_eq!(value["transfer_id"], TEST_TRANSFER_ID.to_string());
+    assert_eq!(value["upload_sizes"], serde_json::json!({}));
+    assert_eq!(value["max_part_size_bytes"], 1024 * 1024 * 1024_u64);
+}
+
+#[test]
+fn test_multipart_part_grant_endpoint_is_bound_to_repository_origin() {
+    let repository = RepositoryRemote::parse("https://genhub.bio/api/repos/alice/example")
+        .expect("should parse repository URL");
+
+    assert!(same_repository_origin(
+        &repository,
+        "https://genhub.bio/api/repos/alice/example/asset-transfers/parts"
+    ));
+    assert!(!same_repository_origin(
+        &repository,
+        "https://attacker.example/api/repos/alice/example/asset-transfers/parts"
+    ));
+    assert!(!same_repository_origin(
+        &repository,
+        "https://user:password@genhub.bio/api/repos/alice/example/asset-transfers/parts"
+    ));
+    assert!(!same_repository_origin(
+        &repository,
+        "https://genhub.bio/api/repos/alice/example/asset-transfers/parts#fragment"
+    ));
 }

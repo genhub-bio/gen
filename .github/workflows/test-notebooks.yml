@@ -21,8 +21,8 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -98,4 +98,7 @@ jobs:
       - name: Install notebook test dependencies
         run: $VENV_BIN/python -m pip install pytest nbmake anywidget traitlets
       - name: Test notebooks
-        run: $VENV_BIN/pytest --nbmake --nbmake-timeout=120 .
+        # The Pichia notebook needs gen[codon] and downloads a codon table, so run it by hand.
+        run: >-
+          $VENV_BIN/pytest --nbmake --nbmake-timeout=120
+          --ignore=gen-python/examples/pichia_codon_optimization.ipynb .

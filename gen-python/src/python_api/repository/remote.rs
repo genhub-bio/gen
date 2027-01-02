@@ -9,15 +9,18 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 use super::{PyRepository, history::branch_name};
 
-/// A configured Gen repository remote.
+/// Another copy of the repository to push changes to and pull changes from.
+///
+/// Add one with `Repository.add_remote` and list them with `Repository.remotes`. Methods that take
+/// a remote accept either a `Remote` or its name. ``str(remote)`` is its name.
 #[gen_stub_pyclass]
 #[pyclass(name = "Remote", from_py_object)]
 #[derive(Clone, Debug)]
 pub struct PyRemote {
-    /// Remote name, such as `origin`.
+    /// Name of the remote, such as ``"origin"``.
     #[pyo3(get)]
     pub name: String,
-    /// Remote URL.
+    /// Address of the remote.
     #[pyo3(get)]
     pub url: String,
 }
@@ -89,7 +92,8 @@ impl PyRepository {
             .collect()
     }
 
-    /// The repository's default remote, if one is configured.
+    /// The remote that `push`, `pull` and `fetch` use when none is given and the branch tracks
+    /// none, or ``None``.
     #[getter]
     fn default_remote(&self) -> PyResult<Option<PyRemote>> {
         Defaults::get_default_remote(self.context.config().conn())
@@ -99,15 +103,48 @@ impl PyRepository {
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))
     }
 
-    /// Adds a named repository remote. `name` is how you refer to it afterwards (for example
-    /// `origin`) and `url` is where it lives.
+    /// Add a remote.
+    ///
+    /// Parameters
+    /// ----------
+    /// name : str
+    ///     Name to refer to the remote by, such as ``"origin"``.
+    /// url : str
+    ///     Address of the remote: an HTTP(S) or SSH URL, such as a GenHub repository, or a local
+    ///     folder.
+    ///
+    /// Returns
+    /// -------
+    /// Remote
+    ///     The new remote.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If the URL is not valid or a remote of this name exists.
+    ///
+    /// Examples
+    /// --------
+    /// >>> repo.add_remote("origin", "https://genhub.bio/namespace/plasmids")
+    /// >>> repo.set_default_remote("origin")
+    /// >>> repo.push()
     fn add_remote(&self, name: &str, url: &str) -> PyResult<PyRemote> {
         ModelRemote::create(self.context.config().conn(), name, url)
             .map(PyRemote::from)
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))
     }
 
-    /// Removes a configured remote and clears references to it.
+    /// Remove a remote, and stop branches from tracking it.
+    ///
+    /// Parameters
+    /// ----------
+    /// remote : str or Remote
+    ///     The remote to remove.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If there is no such remote.
     fn remove_remote(
         &self,
         #[gen_stub(override_type(type_repr = "str | Remote", imports = ()))] remote: &Bound<
@@ -120,7 +157,12 @@ impl PyRepository {
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))
     }
 
-    /// Sets the repository default remote, or clears it when omitted.
+    /// Set the remote used when none is given and the branch tracks none.
+    ///
+    /// Parameters
+    /// ----------
+    /// remote : str or Remote, optional
+    ///     The new default remote. Omit it to clear the default.
     #[pyo3(signature = (remote=None))]
     fn set_default_remote(
         &self,
@@ -133,7 +175,12 @@ impl PyRepository {
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))
     }
 
-    /// Associates a remote with the current branch, or clears it when omitted.
+    /// Make the current branch track a remote, or stop tracking one.
+    ///
+    /// Parameters
+    /// ----------
+    /// remote : str or Remote, optional
+    ///     The remote to track. Omit it to stop tracking.
     #[pyo3(signature = (remote=None))]
     fn set_branch_remote(
         &self,
@@ -155,10 +202,25 @@ impl PyRepository {
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))
     }
 
-    /// Pushes a local branch using the same remote workflow as the Gen CLI.
+    /// Send a branch's new operations to a remote.
     ///
-    /// `force=True` overwrites the remote branch even when its history has diverged; it
-    /// discards remote work, so use it only when asked.
+    /// Remotes that need authentication, such as GenHub, use the ``GENHUB_API_KEY`` environment
+    /// variable when it is set, and otherwise the login of the ``gen`` command-line client.
+    ///
+    /// Parameters
+    /// ----------
+    /// remote : str or Remote, optional
+    ///     Where to push. Defaults to the branch's remote, then the default remote.
+    /// branch : str or Branch, optional
+    ///     The branch to push. Defaults to the current branch.
+    /// force : bool, default False
+    ///     Overwrite the remote branch even if its history has diverged from yours. This discards
+    ///     the operations only the remote has.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If no remote is given or configured, or the push is rejected.
     #[pyo3(signature = (remote=None, branch=None, force=false))]
     fn push(
         &mut self,
@@ -186,7 +248,22 @@ impl PyRepository {
         self.finish_remote_operation("push", result)
     }
 
-    /// Pulls a remote branch using the same merge and asset workflow as the Gen CLI.
+    /// Fetch a branch from a remote and merge it into the local branch.
+    ///
+    /// Remotes that need authentication, such as GenHub, use the ``GENHUB_API_KEY`` environment
+    /// variable when it is set, and otherwise the login of the ``gen`` command-line client.
+    ///
+    /// Parameters
+    /// ----------
+    /// remote : str or Remote, optional
+    ///     Where to pull from. Defaults to the branch's remote, then the default remote.
+    /// branch : str or Branch, optional
+    ///     The branch to pull. Defaults to the current branch.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If no remote is given or configured, or the pull fails.
     #[pyo3(signature = (remote=None, branch=None))]
     fn pull(
         &mut self,
@@ -212,7 +289,22 @@ impl PyRepository {
         self.finish_remote_operation("pull", result)
     }
 
-    /// Fetches a branch into its remote-tracking ref without changing the checkout.
+    /// Download a branch from a remote without changing the local branch.
+    ///
+    /// Remotes that need authentication, such as GenHub, use the ``GENHUB_API_KEY`` environment
+    /// variable when it is set, and otherwise the login of the ``gen`` command-line client.
+    ///
+    /// Parameters
+    /// ----------
+    /// remote : str or Remote, optional
+    ///     Where to fetch from. Defaults to the branch's remote, then the default remote.
+    /// branch : str or Branch, optional
+    ///     The branch to fetch. Defaults to the current branch.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If no remote is given or configured, or the fetch fails.
     #[pyo3(signature = (remote=None, branch=None))]
     fn fetch(
         &mut self,

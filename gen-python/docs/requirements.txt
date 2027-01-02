@@ -1,0 +1,11 @@
+# Packages for building the gen Python API docs, locally (`make -C gen-python docs`) and on Read the
+# Docs. The docs are generated from the committed type stub and the pure-Python sources, so neither
+# the Rust extension nor its toolchain is needed. The widget packages are imported to document
+# `gen.freeze_all_widgets`.
+sphinx==8.2.3
+myst-parser==5.2.0
+furo==2025.12.19
+sphinx-copybutton==0.5.2
+anywidget==0.11.0
+ipywidgets==8.1.9
+traitlets==5.16.1

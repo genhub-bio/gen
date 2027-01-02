@@ -156,6 +156,14 @@ impl Node {
             .collect::<HashMap<HashId, Sequence>>()
     }
 
+    /// Read the stored molecule type without loading the node's sequence text.
+    pub fn sequence_type(
+        conn: &GraphConnection,
+        node_id: HashId,
+    ) -> Result<Option<String>, SequenceError> {
+        Ok(node_sequence_info(conn, node_id)?.map(|info| info.sequence_type))
+    }
+
     /// Bases `start..end` of the sequence backing `node_id`, or `None` if the node doesn't
     /// exist. A sequence stored in the database is read in cached chunks rather than whole, so a
     /// viewer can show short slices of chromosome-length nodes cheaply.

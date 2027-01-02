@@ -23,29 +23,24 @@ import anywidget
 import ipywidgets
 import traitlets
 
-from .ascii_render import frame_text
+from .png_image import PngImage
 
 # Default viewport dimensions (terminal columns × rows).
 DEFAULT_COLS = 60
 DEFAULT_ROWS = 12
 
 
-_ESM = pathlib.Path(__file__).parent / "static" / "jupyter_widget.js"
+# Pass anywidget the script's text, not its path. For a path, anywidget subscribes every widget to
+# file changes for the life of the process, so closed widgets would keep their repository open.
+_ESM = (pathlib.Path(__file__).parent / "static" / "jupyter_widget.js").read_text(
+    encoding="utf-8"
+)
 
-# Prefixed onto the text/plain fallback of a frozen widget only (not the live
-# widget's __repr__): a frozen output has no kernel or JS behind it, so unlike
-# an interactive display, there is nothing to inspect except this text. It
-# orients a reader (human or LLM) skimming the raw notebook JSON who has never
-# seen a Gen graph widget before.
-_FREEZE_TEXT_HINT = (
-    "# Gen graph widget, frozen to a static image for GitHub viewing.\n"
-    "# The text below is an ASCII rendering of the same frame: each character is one\n"
-    "# terminal cell from the Rust layout engine; UPPERCASE marks a highlighted\n"
-    "# annotation region, lowercase is unhighlighted sequence/graph structure.\n"
-    "# To interact with this graph instead of reading the ASCII, rerun the notebook's\n"
-    "# own cell (e.g. `sg.plot()` or `sample.plot()`) in a live Jupyter kernel; the\n"
-    "# returned GraphWidget supports .zoom_in()/.zoom_out(), .scroll_left()/.scroll_right()/\n"
-    "# .scroll_up()/.scroll_down(), and .next_page()/.prev_page() for multi-page samples.\n"
+# The widget's text/plain output. Notebooks store it next to the picture people see, so it says how
+# to get a readable drawing instead of repeating the graph as text.
+_WIDGET_TEXT = (
+    "Gen graph widget, shown as a picture in the notebook. To read the graph as text, use "
+    'plot(renderer="text"); for a PNG image, use plot(renderer="image").'
 )
 
 
@@ -88,9 +83,6 @@ class GraphWidget(anywidget.AnyWidget):
 
     # ── Traitlets synced with the frontend ────────────────────────────────────
 
-    # Keep the text fallback in Python; the Jupyter browser receives the PNG.
-    frame: dict = traitlets.Dict({})
-
     # Native PNG bytes preserve the renderer's cell geometry and graph details.
     # Anywidget sends synced bytes as a Jupyter binary buffer, not base64 JSON.
     viewport_png: bytes = traitlets.Bytes(b"").tag(sync=True)
@@ -122,7 +114,7 @@ class GraphWidget(anywidget.AnyWidget):
         ----------
         controller:
             A ``gen.PyGraphController`` instance.  Normally obtained via
-            ``sg.plot()``, ``sg.plot()``, or ``sample.plot()``.
+            ``sg.plot()`` or ``sample.plot()``.
         colors : callable | dict | list, optional
             Controls annotation colours loaded from the repository.
 
@@ -159,15 +151,8 @@ class GraphWidget(anywidget.AnyWidget):
     # ── Display ───────────────────────────────────────────────────────────────
 
     def __repr__(self) -> str:
-        """Render the current frame as plain ASCII/Unicode text.
-
-        This is what shows up as the `text/plain` fallback wherever the
-        widget JS can't run (nbconvert text/markdown export, `print()`, a
-        plain terminal). The frame is already a full character grid computed
-        server-side by the Rust renderer, so no separate rendering path is
-        needed.
-        """
-        return frame_text(self.frame, self.page_count, self.page_index)
+        """Say how to get a readable drawing, for `print()` and the `text/plain` output."""
+        return _WIDGET_TEXT
 
     def _ipython_display_(self, **kwargs):
         """Clone the controller and display an independent widget in this cell.
@@ -176,6 +161,9 @@ class GraphWidget(anywidget.AnyWidget):
         programmatic changes to the original widget (in another cell) do not
         affect previously displayed outputs.  Mouse interaction and canvas
         buttons work on the per-cell clone.
+
+        The output also carries a PNG of the opening view, which static viewers such as GitHub
+        show for a saved notebook where no kernel can draw the widget.
         """
         from IPython.display import display
 
@@ -188,15 +176,20 @@ class GraphWidget(anywidget.AnyWidget):
             colors=self._colors,
             sequence_graphs=self._sequence_graphs,
         )
+        png = PngImage(snapshot.viewport_png, snapshot.scale)._repr_png_()
+        image, size = png if isinstance(png, tuple) else (png, {})
         data = {
             "text/plain": repr(snapshot),
+            "image/png": base64.b64encode(image).decode("ascii"),
             "application/vnd.jupyter.widget-view+json": {
                 "version_major": 2,
                 "version_minor": 0,
                 "model_id": snapshot._model_id,
             },
         }
-        snapshot._display_handle = display(data, raw=True, display_id=True)
+        snapshot._display_handle = display(
+            data, metadata={"image/png": size}, raw=True, display_id=True
+        )
 
     # ── Internal helpers ──────────────────────────────────────────────────────
 
@@ -244,9 +237,7 @@ class GraphWidget(anywidget.AnyWidget):
         )
 
     def _render(self) -> None:
-        """Ask Rust for the browser frame and its pixel-aligned PNG fallback."""
-        frame_json = self._controller.render_frame(self.cols, self.rows)
-        self.frame = json.loads(frame_json)
+        """Ask Rust for the PNG the browser shows and its clickable cells."""
         logical_width, logical_height = self._controller.png_cell_size()
         self.cell_width = logical_width * self.scale
         self.cell_height = logical_height * self.scale
@@ -258,6 +249,11 @@ class GraphWidget(anywidget.AnyWidget):
             self._controller.render_hit_regions(self.cols, self.rows)
         )
         self.page_index = self._controller.page_index
+
+    @property
+    def frame(self) -> dict:
+        """The view as character cells. Drawn on request, since the browser only needs the PNG."""
+        return json.loads(self._controller.render_frame(self.cols, self.rows))
 
     def save_png(
         self,
@@ -341,7 +337,6 @@ class GraphWidget(anywidget.AnyWidget):
         if msg_type == "freeze":
             png = self.viewport_png
             data_url = self._png_data_url(png)
-            ascii_repr = repr(self)
             self._frozen = True
             if self._display_handle is not None and data_url:
                 # The frozen image keeps its logical size, however many pixels draw it.
@@ -354,7 +349,7 @@ class GraphWidget(anywidget.AnyWidget):
                             f'<img src="{data_url}" '
                             f'style="display:block;font-family:monospace{size}" />'
                         ),
-                        "text/plain": _FREEZE_TEXT_HINT + ascii_repr,
+                        "text/plain": repr(self),
                     },
                     raw=True,
                 )
@@ -509,7 +504,7 @@ class GraphWidget(anywidget.AnyWidget):
         Parameters
         ----------
         target:
-            A ``Position`` (from ``locus.start()`` / ``locus.end()``), a
+            A ``Position`` (from ``locus.start`` / ``locus.end``), a
             ``SuperPosition`` (centers on its first position), a ``Locus``
             (from ``repo.search()``), or an ``Annotation`` object (e.g. from
             ``sequence_graph.annotations``).
@@ -522,8 +517,8 @@ class GraphWidget(anywidget.AnyWidget):
         -------
         ::
 
-            matches = repo.search(bg, "ACGT...")
-            widget.go_to(matches[0].start())
+            matches = sequence_graph.search("ACGT")
+            widget.go_to(matches[0].start)
             widget.go_to(matches[0])
             widget.go_to(matches[0], center=False)
 
@@ -569,13 +564,13 @@ class GraphWidget(anywidget.AnyWidget):
         -------
         ::
 
-            matches = repo.search(bg, "ACGT...")
+            matches = sequence_graph.search("ACGT")
             widget.show(matches[0])
 
             records = sequence_graph.annotations
             widget.show(records[0])
 
-            widget.show(matches[0].start())
+            widget.show(matches[0].start)
         """
         if self._frozen:
             return self
@@ -707,35 +702,36 @@ class GraphWidget(anywidget.AnyWidget):
 
 
 async def freeze_all_widgets(timeout: float = 10.0, quiet: float = 1.0) -> None:
-    """Freeze every constructed, not-yet-frozen ``GraphWidget`` that has a live view.
+    """Turn every interactive graph widget in the notebook into a static picture.
 
-    ``ipywidgets`` already keeps a strong reference to every widget it has
-    ever constructed (``Widget.widgets``), including any per-cell clones
-    ``_ipython_display_`` creates for classic Jupyter — so no separate
-    bookkeeping is needed to find them. Not every host renders through that
-    clone-and-display path, though: marimo, for example, dispatches on
-    ``isinstance(obj, anywidget.AnyWidget)`` directly rather than calling
-    ``_ipython_display_``, so under marimo the object a user's own variable
-    holds *is* the one with a live view, and no clone ever exists. This
-    freezes every widget with an open comm rather than trying to detect
-    "was actually displayed" per host.
+    A saved notebook keeps a widget's last picture only if it was frozen first, so call this before
+    saving a notebook you want to share or render elsewhere, such as on GitHub or in these docs.
+    Await it in a notebook cell. It can be called again later; each call freezes only the widgets
+    not frozen yet.
 
-    That means some widgets in the set (a Jupyter clone's own now-orphaned
-    original, something constructed but never shown at all) may never
-    confirm ``_frozen``, since they have no browser view to respond from.
-    Rather than wait the full ``timeout`` for those every time, this stops
-    ``quiet`` seconds after the last widget confirms — so a mixed batch
-    still returns quickly once the real work is done, and only pays the
-    full ``timeout`` when nothing responds at all (e.g. a headless kernel
-    with no real browser view).
+    Only available in a running Jupyter kernel with the ``jupyter`` extra installed; elsewhere
+    ``gen.freeze_all_widgets`` is ``None``.
 
-    Safe to call more than once, or repeatedly as new widgets get displayed
-    across a session — each call only acts on the widgets not already frozen.
+    Parameters
+    ----------
+    timeout : float, default 10.0
+        Seconds to wait at most for the widgets to respond.
+    quiet : float, default 1.0
+        Seconds to wait after the last widget responds before returning, since widgets that were
+        never displayed do not respond.
 
-    Must be awaited from a cell (``await gen.freeze_all_widgets()``); a
-    synchronous wrapper cannot work here because it would block the same
-    event loop the frontend's response needs to be delivered on.
+    Examples
+    --------
+    >>> await gen.freeze_all_widgets()
     """
+    # ipywidgets keeps every widget it constructed in `Widget.widgets`, including the per-cell
+    # clones `_ipython_display_` makes for classic Jupyter, so no separate bookkeeping is needed.
+    # Not every host displays through those clones: marimo checks `isinstance(obj, AnyWidget)`
+    # and shows the user's own object. So every widget with an open comm is frozen rather than
+    # detecting which were displayed. Some never confirm `_frozen` (an orphaned original, a widget
+    # never shown), so waiting stops `quiet` seconds after the last confirmation and only pays
+    # the full `timeout` when nothing responds. A synchronous wrapper cannot work: it would block
+    # the event loop the frontend's reply arrives on.
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", DeprecationWarning)
         widgets = [

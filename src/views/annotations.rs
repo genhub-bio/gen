@@ -162,6 +162,7 @@ pub fn load_annotations_for_group(
             } else {
                 Some(AnnotationSpan {
                     id: annotation.id,
+                    feature_type: annotation.feature_type().map(str::to_string),
                     name: annotation.name,
                     segments,
                 })
@@ -191,16 +192,31 @@ fn gff_attribute_value_to_string(
     })
 }
 
+/// What makes rows of an annotation file parts of one feature. The type counts as well as the
+/// name, because files commonly give a gene and its CDS the same name.
+#[derive(Eq, Hash, PartialEq)]
+struct FeatureKey {
+    name: String,
+    feature_type: Option<String>,
+}
+
 fn build_annotation_spans(
     track_label: &str,
-    segments_by_name: HashMap<String, Vec<AnnotationSegment>>,
+    segments_by_feature: HashMap<FeatureKey, Vec<AnnotationSegment>>,
 ) -> Vec<AnnotationSpan> {
-    segments_by_name
+    segments_by_feature
         .into_iter()
-        .map(|(name, segments)| AnnotationSpan {
-            id: HashId::convert_str(&format!("{track_label}:{name}")),
-            name,
-            segments,
+        .map(|(FeatureKey { name, feature_type }, segments)| {
+            let id = match &feature_type {
+                Some(feature_type) => format!("{track_label}:{name}:{feature_type}"),
+                None => format!("{track_label}:{name}"),
+            };
+            AnnotationSpan {
+                id: HashId::convert_str(&id),
+                name,
+                feature_type,
+                segments,
+            }
         })
         .collect()
 }
@@ -241,7 +257,7 @@ pub fn parse_translated_gff<R: BufRead>(
     track_label: &str,
     references_by_alias: HashMap<String, String>,
 ) -> Vec<AnnotationSpan> {
-    let mut segments_by_name: HashMap<String, Vec<AnnotationSegment>> = HashMap::new();
+    let mut segments_by_feature: HashMap<FeatureKey, Vec<AnnotationSegment>> = HashMap::new();
     let mut reader = gff::io::Reader::new(reader);
     for result in reader.record_bufs() {
         let record = match result {
@@ -277,8 +293,11 @@ pub fn parse_translated_gff<R: BufRead>(
             .or_else(|| gff_attribute_value_to_string(attrs, "gene"))
             .or_else(|| gff_attribute_value_to_string(attrs, "db_xref"))
             .unwrap_or_else(|| record.ty().to_string());
-        segments_by_name
-            .entry(name)
+        segments_by_feature
+            .entry(FeatureKey {
+                name,
+                feature_type: Some(record.ty().to_string()).filter(|ty| !ty.is_empty()),
+            })
             .or_default()
             .push(AnnotationSegment {
                 node_id,
@@ -289,7 +308,7 @@ pub fn parse_translated_gff<R: BufRead>(
                 strand: record.strand().into(),
             });
     }
-    build_annotation_spans(track_label, segments_by_name)
+    build_annotation_spans(track_label, segments_by_feature)
 }
 
 pub fn parse_translated_bed<R: BufRead>(
@@ -298,7 +317,7 @@ pub fn parse_translated_bed<R: BufRead>(
     track_label: &str,
     references_by_alias: HashMap<String, String>,
 ) -> Vec<AnnotationSpan> {
-    let mut segments_by_name: HashMap<String, Vec<AnnotationSegment>> = HashMap::new();
+    let mut segments_by_feature: HashMap<FeatureKey, Vec<AnnotationSegment>> = HashMap::new();
     let mut bed_reader = bed::io::reader::Builder::<6>.build_from_reader(reader);
     let mut record = bed::Record::<6>::default();
     while let Ok(read) = bed_reader.read_record(&mut record) {
@@ -345,8 +364,11 @@ pub fn parse_translated_bed<R: BufRead>(
             Ok(Some(bed::feature::record::Strand::Reverse)) => Strand::Reverse,
             Ok(None) | Err(_) => Strand::Unknown,
         };
-        segments_by_name
-            .entry(name)
+        segments_by_feature
+            .entry(FeatureKey {
+                name,
+                feature_type: None,
+            })
             .or_default()
             .push(AnnotationSegment {
                 node_id,
@@ -357,7 +379,7 @@ pub fn parse_translated_bed<R: BufRead>(
                 strand,
             });
     }
-    build_annotation_spans(track_label, segments_by_name)
+    build_annotation_spans(track_label, segments_by_feature)
 }
 
 /// Finds an annotation or explicit index sidecar that should already exist in the workspace.
@@ -971,7 +993,8 @@ mod tests {
         AnnotationCoordinateIndex, AnnotationFileTrackRequest, AnnotationGroupTrackRequest,
         annotation_index_is_coordinate_index, coordinate_index_path, is_hidden_feature,
         load_annotation_file_track, load_annotation_index, load_annotations_for_group,
-        load_indexed_annotation_bytes, parse_translated_bed, remote_annotation_cache_path,
+        load_indexed_annotation_bytes, parse_translated_bed, parse_translated_gff,
+        remote_annotation_cache_path,
     };
     use crate::{
         graphs::combinatorial_library::parse_library,
@@ -1062,6 +1085,32 @@ mod tests {
             assert_eq!(served_get_count, expected_get_count);
         });
         (format!("http://{address}/asset"), handle)
+    }
+
+    /// Files commonly name a gene and its CDS alike. Rows of one type still join into one feature.
+    #[test]
+    fn test_parse_translated_gff_separates_feature_types_that_share_a_name() {
+        let node_id = HashId::convert_str("node-1");
+        let gff = format!(
+            "{node_id}\tx\tgene\t1\t30\t.\t+\t.\tName=abc\n\
+             {node_id}\tx\tCDS\t1\t9\t.\t+\t0\tName=abc\n\
+             {node_id}\tx\tCDS\t19\t27\t.\t+\t0\tName=abc\n"
+        );
+        let spans = parse_translated_gff(
+            Cursor::new(gff),
+            &HashSet::from([node_id]),
+            "track",
+            HashMap::new(),
+        );
+
+        let mut features: Vec<_> = spans
+            .iter()
+            .map(|span| (span.feature_type.as_deref(), span.segments.len()))
+            .collect();
+        features.sort_unstable();
+        assert_eq!(features, [(Some("CDS"), 2), (Some("gene"), 1)]);
+        assert!(spans.iter().all(|span| span.name == "abc"));
+        assert_ne!(spans[0].id, spans[1].id);
     }
 
     #[test]

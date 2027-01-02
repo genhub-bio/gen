@@ -247,7 +247,11 @@ impl<T: SampleType + Ord + Clone, S: Opt + Ord + Clone, U: Opt> Gfa<T, S, U> {
             for line in reader.lines() {
                 let line_string = line.unwrap();
                 let mut split_line = line_string.split_whitespace();
-                match split_line.next().unwrap() {
+                // Blank lines carry no record.
+                let Some(record_type) = split_line.next() else {
+                    continue;
+                };
+                match record_type {
                     "S" => {
                         let name = split_line.next().unwrap();
                         if version_number < 2.0 {

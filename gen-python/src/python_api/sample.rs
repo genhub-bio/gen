@@ -6,28 +6,41 @@ use gen_models::{
     sample_lineage::SampleLineage,
 };
 use pyo3::{
-    exceptions::{PyIndexError, PyRuntimeError, PyValueError},
+    exceptions::{PyIndexError, PyKeyError, PyRuntimeError, PyTypeError, PyValueError},
     prelude::*,
 };
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 use crate::python_api::{
     block_group::PySequenceGraph,
-    jupyter_widget::{PlotOptions, PyGraphController, WidgetOptions, build_widget},
+    jupyter_widget::{
+        PlotOptions, PyGraphController, Renderer, WidgetOptions, build_widget, display_widget,
+    },
     repository::run_context_operation_write,
-    utils::block_group_err_to_pyerr,
+    utils::{block_group_err_to_pyerr, listed},
 };
 
 mod metadata;
 
-/// A repository-bound view of sequence graphs sharing a sample name and collection.
+/// A named group of sequence graphs, usually one biological sample, strain or design.
 ///
-/// Create a handle with ``Repository.sample`` or retrieve an existing one with
-/// ``Repository.get_sample``. A handle can exist before any matching sequence graph does; it does
-/// not create repository data by itself. It queries the repository whenever its graphs are
-/// accessed, so the membership stays current. Acts like a read-only list of ``SequenceGraph``:
-/// index it, iterate it, or call ``len()`` on it. Each iteration uses the graphs present when that
-/// iteration starts. Indexing out of range raises ``IndexError``.
+/// The records of a multi-record FASTA file, such as the chromosomes of a genome, become the
+/// sequence graphs of one sample. Get a sample from an import such as `Repository.import_fasta`,
+/// with `Repository.get_sample` or `Repository.new_sample`, or from `SequenceGraph.sample`.
+///
+/// A sample acts like a read-only list of its `SequenceGraph` objects: index it, iterate over it
+/// and take its ``len()``. A graph can also be looked up by name, as in ``sample["chrI"]``, and
+/// ``"chrI" in sample`` tests whether it is there. It reads the repository each time, so it sees graphs added after it was
+/// created, and it can exist before any graph does.
+///
+/// Examples
+/// --------
+/// >>> sample = repo.import_fasta("genome.fa", sample="S288C")
+/// >>> len(sample)
+/// 16
+/// >>> first = sample[0]
+/// >>> chromosome = sample["chrI"]
+/// >>> names = [graph.name for graph in sample]
 #[gen_stub_pyclass]
 #[pyclass(name = "Sample", unsendable, from_py_object)]
 #[derive(Clone)]
@@ -67,12 +80,42 @@ impl PySample {
         })
         .collect()
     }
+
+    /// The only graph called `name`. Graphs derived from different parents can share a name.
+    fn graph_named(
+        &self,
+        sequence_graphs: Vec<PySequenceGraph>,
+        name: &str,
+    ) -> PyResult<PySequenceGraph> {
+        let mut matches = sequence_graphs.iter().filter(|graph| graph.name == name);
+        match (matches.next(), matches.next()) {
+            (Some(graph), None) => Ok(graph.clone()),
+            (Some(_), Some(_)) => Err(PyKeyError::new_err(format!(
+                "sample '{}' has several sequence graphs named '{name}'; list them with \
+                 get_sequence_graphs(name=, sample=) or index by position",
+                self.sample_name
+            ))),
+            (None, _) if sequence_graphs.is_empty() => Err(PyKeyError::new_err(format!(
+                "sample '{}' has no sequence graphs",
+                self.sample_name
+            ))),
+            (None, _) => Err(PyKeyError::new_err(format!(
+                "sample '{}' has no sequence graph named '{name}'; its graphs are: {}",
+                self.sample_name,
+                listed(
+                    sequence_graphs
+                        .iter()
+                        .map(|graph| format!("'{}'", graph.name))
+                )
+            ))),
+        }
+    }
 }
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl PySample {
-    /// All sequence graphs held by this sample.
+    /// The sequence graphs of this sample, as a list.
     #[getter]
     fn sequence_graphs(&self) -> Vec<PySequenceGraph> {
         self.load_sequence_graphs()
@@ -82,14 +125,42 @@ impl PySample {
         self.load_sequence_graphs().len()
     }
 
-    fn __getitem__(&self, index: isize) -> PyResult<PySequenceGraph> {
+    /// One sequence graph, by position or by name.
+    ///
+    /// Raises ``IndexError`` for a position out of range and ``KeyError`` for an unknown name.
+    fn __getitem__(
+        &self,
+        #[gen_stub(override_type(type_repr = "int | str", imports = ()))] key: &Bound<'_, PyAny>,
+    ) -> PyResult<PySequenceGraph> {
         let sequence_graphs = self.load_sequence_graphs();
+        if let Ok(name) = key.extract::<String>() {
+            return self.graph_named(sequence_graphs, &name);
+        }
+        let index = key.extract::<isize>().map_err(|_| {
+            PyTypeError::new_err("a Sample is indexed by a position or a sequence graph name")
+        })?;
         let len = sequence_graphs.len() as isize;
         let i = if index < 0 { index + len } else { index };
         if i < 0 || i >= len {
             return Err(PyIndexError::new_err("Sample index out of range"));
         }
         Ok(sequence_graphs[i as usize].clone())
+    }
+
+    /// Whether the sample holds a sequence graph, given as a `SequenceGraph` or by name.
+    fn __contains__(&self, item: &Bound<'_, PyAny>) -> bool {
+        let sequence_graphs = self.load_sequence_graphs();
+        if let Ok(name) = item.extract::<String>() {
+            return sequence_graphs.iter().any(|graph| graph.name == name);
+        }
+        item.extract::<PyRef<PySequenceGraph>>().is_ok_and(|item| {
+            sequence_graphs.iter().any(|graph| {
+                graph.id == item.id
+                    && graph.collection_name == item.collection_name
+                    && graph.sample_name == item.sample_name
+                    && graph.name == item.name
+            })
+        })
     }
 
     fn __iter__(slf: PyRef<'_, Self>) -> PyResult<Py<PySampleIter>> {
@@ -103,47 +174,45 @@ impl PySample {
         )
     }
 
-    /// Plot this sample as an interactive widget that pages through its sequence graphs.
-    /// A static PNG shows the first graph.
+    /// Draw this sample as an interactive widget, as text or as a PNG image.
     ///
-    /// By default, returns a widget for navigation and display. Outside a
-    /// Jupyter kernel, this is a text widget that needs no browser.
-    ///
-    /// Call ``save_png(path)`` on the returned widget to write the current view
-    /// to a PNG file instead; this needs no Jupyter dependencies.
-    /// Set ``interactive=False`` to return a displayable PNG without writing a file.
+    /// The renderers are those of `SequenceGraph.plot`. The widget and the text drawing page
+    /// through the sample's sequence graphs with ``next_page()`` and ``prev_page()``. An image
+    /// shows the first graph.
     ///
     /// Parameters
+    /// ----------
     /// rows : int, optional
-    ///     Initial viewport height in terminal rows. Defaults to 12 for an
-    ///     interactive widget and 24 for a static PNG.
+    ///     Height of the view in text rows. Defaults to 24 for an image and 12 otherwise.
     /// cols : int, optional
-    ///     Initial viewport width in terminal columns. Defaults to 60 for an
-    ///     interactive widget and 400 for a static PNG. Because a static PNG is
-    ///     cropped to its content, the wider canvas captures more of the graph
-    ///     without adding blank margins.
-    /// colors : callable | dict | list, optional
-    ///     Controls how annotation group entries are coloured when they are
-    ///     auto-loaded from the repository. See ``Repository.plot`` for details.
-    /// show_history : bool, optional
-    ///     Keep retired edit-site and pruned edges in the graph, dimmed,
-    ///     instead of removing them along with the nodes only they reach.
-    ///     Defaults to ``False``.
-    /// align_path : bool, optional
-    ///     Lay the current path out as one straight row, with variation branching
-    ///     above and below it and annotation rows growing downward from the sequence.
-    ///     The current path is the one the viewer is following; it is not necessarily
-    ///     the reference path. Defaults to ``True``; without a path, no nodes
-    ///     are pinned to a row.
-    /// interactive : bool, optional
-    ///     Return a static PNG of the first graph when ``False``; defaults to ``True``.
-    /// go_to : Position | SuperPosition | Locus | Annotation, optional
-    ///     Navigate to this target before rendering, including for static PNGs.
-    /// scale : int, optional
-    ///     Image pixels drawn per logical pixel, from 1 to 8. A scale of 2 renders the
-    ///     widget's PNGs twice as wide and tall and shows them at the same size, which
-    ///     is sharper on high-density screens. Defaults to 2.
-    #[pyo3(signature = (rows=None, cols=None, colors=None, show_history=false, align_path=true, interactive=true, *, go_to=None, scale=2))]
+    ///     Width of the view in text columns. Defaults to 400 for an image and 60
+    ///     otherwise.
+    /// colors : callable or dict or list, optional
+    ///     Colors for the annotations, as in `SequenceGraph.plot`.
+    /// show_history : bool, default False
+    ///     Also draw the connections that edits retired, dimmed.
+    /// align_path : bool, default True
+    ///     Draw the current path as one straight row, with variants branching above and below it.
+    /// renderer : {"widget", "text", "image"}, optional
+    ///     What to return, as in `SequenceGraph.plot`. Defaults to the widget in Jupyter and
+    ///     to text elsewhere.
+    /// go_to : Position or SuperPosition or Locus or Annotation, optional
+    ///     Move the view to this target before drawing.
+    /// scale : int, default 2
+    ///     Image pixels per screen pixel, from 1 to 8.
+    ///
+    /// Returns
+    /// -------
+    /// GraphWidget or TextGraphWidget or PngImage
+    ///     The drawing made by the ``"widget"``, ``"text"`` or ``"image"`` renderer.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If ``renderer="widget"`` is used outside a live Jupyter kernel.
+    /// ImportError
+    ///     If the widget is drawn in Jupyter without the ``jupyter`` extra.
+    #[pyo3(signature = (rows=None, cols=None, colors=None, show_history=false, align_path=true, *, renderer=None, go_to=None, scale=2))]
     fn plot(
         slf: &Bound<'_, PySample>,
         rows: Option<u32>,
@@ -151,12 +220,14 @@ impl PySample {
         colors: Option<Py<PyAny>>,
         show_history: bool,
         align_path: bool,
-        interactive: bool,
+        #[gen_stub(override_type(type_repr = "typing.Literal['text', 'image', 'widget'] | None", imports = ("typing")))]
+        renderer: Option<&str>,
         #[gen_stub(override_type(type_repr = "Position | SuperPosition | Locus | Annotation | None", imports = ()))]
         go_to: Option<Py<PyAny>>,
         scale: usize,
     ) -> PyResult<Py<PyAny>> {
         let py = slf.py();
+        let renderer = Renderer::resolve(py, renderer)?;
         let sequence_graphs = slf.borrow().load_sequence_graphs();
         let ctrl = PyGraphController::for_sample(
             &sequence_graphs,
@@ -173,7 +244,7 @@ impl PySample {
                 rows,
                 cols,
                 colors,
-                interactive,
+                renderer,
                 go_to,
                 scale,
             },
@@ -184,10 +255,7 @@ impl PySample {
     /// IPython display hook — called when a cell ends with a Sample.
     #[gen_stub(skip)]
     fn _ipython_display_(slf: &Bound<'_, PySample>) -> PyResult<()> {
-        let py = slf.py();
-        let widget = slf.call_method0("plot")?;
-        PyModule::import(py, "IPython.display")?.call_method1("display", (widget,))?;
-        Ok(())
+        display_widget(slf.as_any())
     }
 
     fn __repr__(&self) -> String {
@@ -205,11 +273,35 @@ impl PySample {
         lines.join("\n")
     }
 
-    /// Copy this sample into a new sample with the same sequence graphs.
+    /// Copy this sample, with all of its sequence graphs, into a new sample.
     ///
-    /// The destination name must not already exist. The returned sample is ready for explicit
-    /// in-place edits on its sequence graphs. `new_name` names the copy, and `message` optionally
-    /// labels it.
+    /// Edit the copy to keep the original as it was, for example to compare an engineered strain
+    /// with its parent.
+    ///
+    /// Parameters
+    /// ----------
+    /// new_name : str
+    ///     Name of the new sample, which must not exist yet.
+    /// message : str, optional
+    ///     Message for the recorded operation.
+    ///
+    /// Returns
+    /// -------
+    /// Sample
+    ///     The copy.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If ``new_name`` is empty or this sample's own name.
+    /// RuntimeError
+    ///     If this sample has no sequence graphs, or ``new_name`` is taken.
+    ///
+    /// Examples
+    /// --------
+    /// >>> engineered = repo.get_sample("reference").copy("engineered")
+    /// >>> graph = engineered[0]
+    /// >>> graph.replace((graph[1000], graph[1005]), "GGATCC")
     #[pyo3(signature = (new_name, message=None))]
     fn copy(&self, new_name: String, message: Option<&str>) -> PyResult<PySample> {
         let context = &self.context;
@@ -280,6 +372,7 @@ impl PySample {
     }
 }
 
+/// Iterator over the sequence graphs of a `Sample`, as of when the iteration started.
 #[gen_stub_pyclass]
 #[pyclass(name = "SampleIterator", unsendable)]
 pub struct PySampleIter {
@@ -298,5 +391,81 @@ impl PySampleIter {
         let bg = slf.block_groups.get(slf.index).cloned();
         slf.index += 1;
         bg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use r#gen::test_helpers::setup_gen_on_disk;
+    use gen_core::HashId;
+    use gen_models::{
+        block_group::{BlockGroup, NewBlockGroup},
+        collection::Collection,
+        db::GraphConnection,
+        sample::{NewSample, Sample},
+    };
+    use pyo3::{Python, exceptions::PyKeyError, types::PyString};
+
+    use super::PySample;
+
+    fn create_graph(
+        conn: &GraphConnection,
+        sample_name: &str,
+        parent_block_group_id: Option<&HashId>,
+    ) -> BlockGroup {
+        BlockGroup::create(
+            conn,
+            NewBlockGroup {
+                collection_name: "test",
+                sample_name,
+                name: "chr1",
+                parent_block_group_id,
+                ..Default::default()
+            },
+        )
+        .expect("should create sequence graph")
+    }
+
+    /// Graphs derived from several parents can share a name within one sample.
+    #[test]
+    fn test_graph_name_shared_by_two_parents_is_a_key_error() {
+        let test_context = setup_gen_on_disk();
+        let context = test_context.db_context();
+        let conn = context.graph().conn();
+        Collection::create(conn, "test").expect("should create collection");
+        for name in ["first", "second", "child"] {
+            Sample::get_or_create(
+                conn,
+                NewSample {
+                    name,
+                    ..Default::default()
+                },
+            )
+            .expect("should create sample");
+        }
+        for parent in [
+            create_graph(conn, "first", None),
+            create_graph(conn, "second", None),
+        ] {
+            create_graph(conn, "child", Some(&parent.id));
+        }
+
+        Python::initialize();
+        Python::attach(|python| {
+            let name = PyString::new(python, "chr1").into_any();
+            let sample = |sample_name: &str| {
+                PySample::new("test".to_string(), sample_name.to_string(), context.clone())
+            };
+            assert!(sample("first").__getitem__(&name).is_ok());
+
+            let child = sample("child");
+            assert!(child.__contains__(&name));
+            let error = child
+                .__getitem__(&name)
+                .err()
+                .expect("should reject an ambiguous name");
+            assert!(error.is_instance_of::<PyKeyError>(python));
+            assert!(error.to_string().contains("several sequence graphs"));
+        });
     }
 }

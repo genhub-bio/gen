@@ -1448,7 +1448,7 @@ dependencies = [
 
 [[package]]
 name = "gen"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1512,7 +1512,7 @@ dependencies = [
 
 [[package]]
 name = "gen-annotations"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "gen-core",
  "gen-graph",
@@ -1525,7 +1525,7 @@ dependencies = [
 
 [[package]]
 name = "gen-capnp-schemas"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "capnp",
  "capnpc",
@@ -1533,7 +1533,7 @@ dependencies = [
 
 [[package]]
 name = "gen-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "capnp",
  "gen-capnp-schemas",
@@ -1553,7 +1553,7 @@ dependencies = [
 
 [[package]]
 name = "gen-diff"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "gen-core",
  "gen-graph",
@@ -1567,7 +1567,7 @@ dependencies = [
 
 [[package]]
 name = "gen-graph"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "gen-core",
  "interavl",
@@ -1579,7 +1579,7 @@ dependencies = [
 
 [[package]]
 name = "gen-models"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "cached",
@@ -1614,7 +1614,7 @@ dependencies = [
 
 [[package]]
 name = "gen-models-macros"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1623,7 +1623,7 @@ dependencies = [
 
 [[package]]
 name = "gen-python"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "crc32c",
@@ -1645,11 +1645,12 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]
 name = "gen-tui"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -2495,15 +2496,17 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libdoltlite-sys"
-version = "0.38.24"
+version = "0.38.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa48e9a99d2f88be2459ac2271d9a09c71a6520b52ff8685c7418145d8139ba2"
+checksum = "1a77c62c5aa5995a614ebda2488b0f12d89e0509086b304b5e8fe098aadeab82"
 dependencies = [
  "cc",
  "curl-sys",
  "libz-sys",
+ "md-5 0.10.6",
  "openssl-sys",
  "pkg-config",
+ "sha2 0.10.9",
  "vcpkg",
 ]
 
@@ -4472,9 +4475,9 @@ dependencies = [
 
 [[package]]
 name = "rusqdoltlite"
-version = "0.41.1"
+version = "0.41.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "322e06a68fd35fd88ca331d5c0719cb3baaca5df4fc2debb3e498eb60a225256"
+checksum = "de4513b1bc8956aa72386314923ae4c06d4e57b424c258e7cb49925117e947d4"
 dependencies = [
  "bitflags 2.11.1",
  "fallible-iterator",
@@ -4802,9 +4805,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -5446,7 +5449,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
 dependencies = [
  "pin-project-lite",
+ "tracing-attributes",
  "tracing-core",
+]
+
+[[package]]
+name = "tracing-attributes"
+version = "0.1.31"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7490cfa5ec963746568740651ac6781f701c9c5ea257c58e057f3ba8cf69e8da"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
 ]
 
 [[package]]

@@ -16,9 +16,9 @@ use r#gen::profiling::{Profiler, SamplingProfiler};
 use r#gen::{
     annotations::gff::propagate_gff,
     commands::{
-        Cli, Commands, cache, cli_context::CliContext, commit_operation,
+        Cli, Commands, InstallCommands, cache, cli_context::CliContext, commit_operation,
         graph_operations::make_stitch::make_stitch_operation, parse_diff_revisions,
-        remote::handle_remote_command,
+        remote::handle_remote_command, squash,
     },
     diffs::gfa::gfa_sample_diff,
     get_config_connection, get_connection_for_branch, get_raw_connection, get_time_elapsed_bar,
@@ -103,6 +103,12 @@ fn clamp_inline_view_height(requested_height: u16) -> u16 {
 
 fn call_cli() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if let Some(Commands::Install(InstallCommands::Skill { skills_directory })) = &cli.command {
+        let path = r#gen::skill_install::install_skill(skills_directory.as_deref())?;
+        println!("gen-sequences skill available at {}", path.display());
+        return Ok(());
+    }
+
     let workspace = Workspace::from_current_dir();
 
     // commands not requiring a db connection are handled here
@@ -269,6 +275,9 @@ fn call_cli() -> Result<(), Box<dyn std::error::Error>> {
             workspace.ensure_gen_dir();
             println!("Gen repository initialized.");
             Ok(())
+        }
+        Some(Commands::Install(_)) => {
+            unreachable!("install commands are handled before opening the workspace databases")
         }
         Some(Commands::Clone { .. }) => {
             unreachable!("clone commands are handled before opening the workspace databases")
@@ -675,6 +684,11 @@ fn call_cli() -> Result<(), Box<dyn std::error::Error>> {
                 Err(e) => Err(format!("Operation reset failed: {}", e).into()),
             }
         }
+        Some(Commands::Squash {
+            base,
+            message,
+            no_gc,
+        }) => Ok(squash::execute(&cli_context, &base, &message, no_gc)?),
         Some(Commands::PatchCreate {
             name,
             operation,

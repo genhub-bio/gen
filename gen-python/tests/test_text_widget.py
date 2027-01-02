@@ -1,17 +1,21 @@
-"""Test the plain-text graph viewer when Jupyter extras are unavailable."""
+"""Test the renderers of `plot()`: the text drawing, the PNG image and the Jupyter widget."""
 
+import base64
+import contextlib
 import gc
 import json
 import os
 import pathlib
 import struct
+import sys
 import tempfile
 import unittest
+import weakref
 from unittest import mock
 from types import SimpleNamespace
 
 import gen
-from gen import text_widget
+from gen import _renderers, text_widget
 from gen.png_image import PngImage
 
 
@@ -209,16 +213,16 @@ class TextGraphWidgetTests(unittest.TestCase):
             (header, {"width": 44, "height": 22}),
         )
 
-    def test_static_plot_scale_doubles_the_pixels_and_validates_the_range(self):
+    def test_image_scale_doubles_the_pixels_and_validates_the_range(self):
         repository = self.temporary_repository()
         graph = repository.import_sequence("ACGT" * 40, name="chain", sample="s")
 
         def size(image):
             return struct.unpack(">II", image.data[16:24])
 
-        single = graph.plot(interactive=False, rows=8, cols=40, scale=1)
-        double = graph.plot(interactive=False, rows=8, cols=40, scale=2)
-        self.assertEqual(graph.plot(interactive=False, rows=8, cols=40).scale, 2)
+        single = graph.plot(renderer="image", rows=8, cols=40, scale=1)
+        double = graph.plot(renderer="image", rows=8, cols=40, scale=2)
+        self.assertEqual(graph.plot(renderer="image", rows=8, cols=40).scale, 2)
         self.assertEqual(double.scale, 2)
         self.assertEqual(size(double), tuple(2 * value for value in size(single)))
         image, metadata = double._repr_png_()
@@ -226,7 +230,7 @@ class TextGraphWidgetTests(unittest.TestCase):
         self.assertEqual((metadata["width"], metadata["height"]), size(single))
         for scale in (0, 9):
             with self.assertRaises(ValueError):
-                graph.plot(interactive=False, scale=scale)
+                graph.plot(renderer="image", scale=scale)
 
     def test_jupyter_widget_syncs_native_png_as_bytes_with_rust_cell_geometry(self):
         from gen import jupyter_widget
@@ -242,17 +246,17 @@ class TextGraphWidgetTests(unittest.TestCase):
         finally:
             widget.close()
 
-    def test_static_plot_returns_displayable_png(self):
+    def test_image_returns_displayable_png(self):
         from IPython.core.formatters import PNGFormatter
 
         repository = self.temporary_repository()
         graph = repository.import_sequence("ACGT" * 40, name="chain", sample="s")
-        image = graph.plot(interactive=False, rows=8, cols=40, scale=1)
+        image = graph.plot(renderer="image", rows=8, cols=40, scale=1)
         self.assertIsInstance(image, PngImage)
         self.assertTrue(image.data.startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertEqual(image._repr_png_(), image.data)
         self.assertEqual(PNGFormatter()(image), image.data)
-        sample_image = repository.samples[0].plot(interactive=False)
+        sample_image = repository.samples[0].plot(renderer="image")
         self.assertIsInstance(sample_image, PngImage)
         self.assertTrue(sample_image.data.startswith(b"\x89PNG\r\n\x1a\n"))
 
@@ -261,46 +265,26 @@ class TextGraphWidgetTests(unittest.TestCase):
         graph = repository.import_sequence("ACGT" * 400, name="chain", sample="s")
         locus = graph.region("chain:900-920")
         annotation = gen.Annotation(locus, "target")
-        targets = [locus, locus.start(), locus.start() | locus.end(), annotation]
+        targets = [locus, locus.start, locus.start | locus.end, annotation]
         for plot_source in [graph, repository.samples[0]]:
             for target in targets:
                 with self.subTest(source=type(plot_source), target=type(target)):
-                    expected = plot_source.plot(rows=12, cols=60).go_to(target)
-                    widget = plot_source.plot(rows=12, cols=60, go_to=target)
+                    expected = plot_source.plot(
+                        renderer="text", rows=12, cols=60
+                    ).go_to(target)
+                    widget = plot_source.plot(
+                        renderer="text", rows=12, cols=60, go_to=target
+                    )
                     self.assertEqual(widget.frame, expected.frame)
                     image = plot_source.plot(
-                        rows=12, cols=60, interactive=False, go_to=target
+                        rows=12, cols=60, renderer="image", go_to=target
                     )
                     self.assertEqual(image.data, expected._render_png().data)
 
-    def setUp(self):
-        self.original_hint_shown = text_widget._text_fallback_hint_shown
-        text_widget._text_fallback_hint_shown = False
-
-    def tearDown(self):
-        text_widget._text_fallback_hint_shown = self.original_hint_shown
-
-    def test_text_fallback_hint_is_shown_once_per_process(self):
+    def test_text_frames_hold_only_the_drawing(self):
         widget = text_widget.TextGraphWidget(FakeController())
-
-        first_frame = repr(widget)
-        second_frame = repr(widget)
-
-        self.assertIn("Gen SequenceGraph textual output", first_frame)
-        self.assertIn("a", first_frame)
-        self.assertNotIn("Gen SequenceGraph textual output", second_frame)
-        self.assertEqual(second_frame.splitlines()[0], "a")
-
-    def test_frozen_notebooks_get_no_hint_in_their_text_frames(self):
-        widget = text_widget.TextGraphWidget(FakeController())
-
-        with mock.patch.dict(os.environ, {"GEN_NOTEBOOK_TEXT_OUTPUT": "1"}):
-            frame = repr(widget)
-
-        self.assertEqual(frame.splitlines()[0], "a")
-
-    def test_non_jupyter_sessions_use_text_graph_widget(self):
-        self.assertIs(gen.GraphWidget, text_widget.TextGraphWidget)
+        self.assertEqual(repr(widget).splitlines()[0], "a")
+        self.assertEqual(repr(widget), repr(widget))
 
     def test_both_widgets_expose_the_same_graph_api(self):
         from gen import jupyter_widget
@@ -326,7 +310,7 @@ class TextGraphWidgetTests(unittest.TestCase):
     def test_navigation_methods_return_the_widget_for_chaining(self):
         repository = gen.Repository(tempfile.mkdtemp())
         graph = repository.import_sequence("ACGT" * 40, name="chain", sample="s")
-        widget = graph.plot(rows=8, cols=40)
+        widget = graph.plot(renderer="text", rows=8, cols=40)
         locus = graph.region("chain:10-20")
         chained = (
             widget.zoom_in()
@@ -339,7 +323,7 @@ class TextGraphWidgetTests(unittest.TestCase):
             .scroll_up()
             .next_page()
             .prev_page()
-            .go_to(locus.start())
+            .go_to(locus.start)
             .show(locus)
             .clear_highlights()
             .refresh()
@@ -350,17 +334,154 @@ class TextGraphWidgetTests(unittest.TestCase):
     def test_left_aligned_show_frames_a_graph_that_fits_like_a_plain_plot(self):
         repository = gen.Repository(tempfile.mkdtemp())
         graph = repository.import_sequence("ACGTACGTAC", name="small", sample="s")
-        graph.replace("small:4-6", "TT", stack=True)
+        graph.add_variant((graph[4], graph[5]), "TT")
         rows, cols = 12, 60
-        plain = graph.plot(rows=rows, cols=cols)
+        plain = graph.plot(renderer="text", rows=rows, cols=cols)
         hit = graph.search("TAC")[-1]
-        shown = graph.plot(rows=rows, cols=cols).show(hit, center=False)
+        shown = graph.plot(renderer="text", rows=rows, cols=cols).show(
+            hit, center=False
+        )
 
         def first_column(widget):
             lines = text_widget.frame_text(widget.frame, 1, 0).split("\n")[1:]
             return min(len(line) - len(line.lstrip()) for line in lines if line.strip())
 
         self.assertEqual(first_column(shown), first_column(plain))
+
+
+class RendererTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.addCleanup(gc.collect)
+        repository = gen.Repository(directory.name)
+        graph = repository.import_sequence("ACGT" * 10, name="chain", sample="s")
+        self.sources = [graph, repository.samples[0]]
+        self.addCleanup(self.sources.clear)
+
+    def in_kernel(self):
+        return mock.patch.object(_renderers, "in_jupyter_kernel", return_value=True)
+
+    def test_widget_outside_a_kernel_names_the_other_renderers(self):
+        for source in self.sources:
+            with self.subTest(source=type(source)):
+                with self.assertRaises(RuntimeError) as raised:
+                    source.plot(renderer="widget")
+                message = str(raised.exception)
+                self.assertIn('print(graph.plot(renderer="text"))', message)
+                self.assertIn(
+                    'graph.plot(renderer="image").save_png("graph.png")', message
+                )
+
+    def test_plot_without_a_renderer_draws_text_outside_a_kernel(self):
+        for source in self.sources:
+            self.assertIsInstance(source.plot(), text_widget.TextGraphWidget)
+
+    def test_the_renderer_argument_decides_the_result_in_and_out_of_a_kernel(self):
+        from gen import jupyter_widget
+
+        for source in self.sources:
+            with self.subTest(source=type(source)):
+                for context in (contextlib.nullcontext(), self.in_kernel()):
+                    with context:
+                        text = source.plot(renderer="text")
+                        image = source.plot(renderer="image")
+                    self.assertIsInstance(text, text_widget.TextGraphWidget)
+                    self.assertIsInstance(image, PngImage)
+                with self.in_kernel():
+                    widget = source.plot()
+                self.addCleanup(widget.close)
+                self.assertIsInstance(widget, jupyter_widget.GraphWidget)
+
+    def test_unknown_renderers_are_rejected(self):
+        for source in self.sources:
+            with self.assertRaisesRegex(ValueError, '"text", "image" or "widget"'):
+                source.plot(renderer="ascii")
+
+    def test_environment_sets_the_renderer_only_of_calls_that_do_not_name_one(self):
+        for source in self.sources:
+            with (
+                self.in_kernel(),
+                mock.patch.dict(os.environ, {"GEN_PLOT_RENDERER": "text"}),
+            ):
+                self.assertIsInstance(source.plot(), text_widget.TextGraphWidget)
+                self.assertIsInstance(source.plot(renderer="image"), PngImage)
+            with mock.patch.dict(os.environ, {"GEN_PLOT_RENDERER": "ascii"}):
+                with self.assertRaisesRegex(ValueError, "GEN_PLOT_RENDERER must be"):
+                    source.plot()
+
+    def test_widget_without_the_jupyter_extra_says_how_to_install_it(self):
+        with (
+            self.in_kernel(),
+            mock.patch.dict(sys.modules, {"gen.jupyter_widget": None}),
+            self.assertRaisesRegex(ImportError, r"gen\[jupyter\]"),
+        ):
+            self.sources[0].plot()
+
+    def test_kernel_detection_accepts_subclasses_of_the_kernel_shell(self):
+        kernel_shell = type("ZMQInteractiveShell", (), {})
+        for shell, expected in (
+            (kernel_shell(), True),
+            (type("Shell", (kernel_shell,), {})(), True),
+            (type("TerminalInteractiveShell", (), {})(), False),
+            (None, False),
+        ):
+            with self.subTest(shell=type(shell).__name__):
+                with mock.patch("IPython.get_ipython", return_value=shell):
+                    self.assertIs(_renderers.in_jupyter_kernel(), expected)
+
+    def test_ending_a_terminal_prompt_with_a_graph_shows_its_text(self):
+        for source in self.sources:
+            with mock.patch("IPython.display.display") as display:
+                source._ipython_display_()
+            [drawing] = display.call_args.args
+            self.assertIsInstance(drawing, text_widget.TextGraphWidget)
+
+    def test_pictures_are_not_also_drawn_as_text(self):
+        from gen import jupyter_widget
+
+        class TextlessController(FakeController):
+            def render_frame(self, cols, rows):
+                raise AssertionError("should not draw the view as text")
+
+        widget = jupyter_widget.GraphWidget(TextlessController(), cols=7, rows=3)
+        self.addCleanup(widget.close)
+        widget.refresh()
+        image = text_widget.draw_image(TextlessController(), cols=7, rows=3, scale=1)
+        self.assertEqual(image.data, b"\x89PNG7x3")
+
+    def test_widget_output_stores_the_picture_and_no_text_drawing(self):
+        from gen import jupyter_widget
+
+        with self.in_kernel():
+            widget = self.sources[0].plot()
+        # Displaying a widget opens a second one for the cell's output.
+        self.addCleanup(widget.close_all)
+        with mock.patch("IPython.display.display") as display:
+            widget._ipython_display_()
+        data = display.call_args.args[0]
+        size = display.call_args.kwargs["metadata"]["image/png"]
+        self.assertIn("application/vnd.jupyter.widget-view+json", data)
+        self.assertEqual(base64.b64decode(data["image/png"]), widget.viewport_png)
+        self.assertEqual(size["width"], widget.cols * widget.cell_width // widget.scale)
+        self.assertEqual(data["text/plain"], jupyter_widget._WIDGET_TEXT)
+        self.assertIn('plot(renderer="text")', data["text/plain"])
+
+    def test_closed_widgets_release_their_repository(self):
+        with self.in_kernel():
+            widget = self.sources[0].plot()
+        widget.close()
+        released = weakref.ref(widget)
+        del widget
+        gc.collect()
+        self.assertIsNone(released())
+
+    def test_image_saves_its_bytes(self):
+        image = self.sources[0].plot(renderer="image")
+        with tempfile.TemporaryDirectory() as directory:
+            target = pathlib.Path(directory) / "graph.png"
+            image.save_png(target)
+            self.assertEqual(target.read_bytes(), image.data)
 
 
 _GRAPH_WIDGET_API = {

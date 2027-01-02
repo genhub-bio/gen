@@ -1,82 +1,129 @@
-# Designing sequences: edit, locate, cut and join, annotate, libraries
+# Designing sequences
 
-Signatures were checked against `gen-python/src/python_api/` and the stub
-`gen-python/python/gen/gen/__init__.pyi`, which has every signature and docstring. Check
-`help()` in the actual interpreter when using a different release.
-
-Contents: workflow; copy and edit; loci and positions; search and reading sequence;
-annotations; cutting out and joining pieces; translation; combinatorial libraries; mistakes
-to avoid.
+Before editing, read this page and [Graph positions and search](positions.md) in full.
+For extraction, chunking, stitching or splicing, also read [Splitting and joining graphs](assembly.md).
 
 ## Workflow
 
-1. Import the starting sequence (`files.md`) and, on a branch if the change is an experiment
-   (`version-control.md`).
-2. `sample.copy("design")` so the parent stays intact, then take the graph: `design[0]`.
-3. Find the target: `graph.region("vector:4-8")`, `graph.search("GAATTC")`, or an annotation.
-4. Edit with `replace`, `insert`, `delete`. Keep the returned `Locus` as the target for the
-   next edit; do not recompute coordinates by hand.
-5. Read back as strings (`locus.sequence`, `graph.region(...).sequence`,
-   `graph.all_sequences()`) and check the result before exporting.
+1. Import the starting sequence (`files.md`). For an experiment, create a branch (`version-control.md`).
+2. Open `with repo.transaction("what this design does") as transaction:` and do steps 3 to 6
+   inside it, so the design is one history entry or, if anything fails, none.
+3. `sample.copy("design")` so the parent stays intact, then select the graph by name, e.g. `design["vector"]`.
+4. Locate the target with a region, search or annotation. Check which routes share it.
+   At a fork, choose a shared position to affect all routes or a branch-specific position
+   to edit one alternative.
+5. Use `replace`, `insert` or `delete`. Keep the returned `Allele` for follow-up
+   edits, annotations and comparisons.
+6. Read back as strings (`locus.sequence`, `graph.region(...).sequence`,
+   `graph.all_sequences()`) and `assert` what you expect. An exception leaving the block discards the design.
+   While still trying things out, end the block with `transaction.rollback()`. Once it is right,
+   rerun without the rollback for automatic commit. Use `transaction.commit("...")`
+   as the last line to override the message.
+7. Export after the block has committed.
 
 A single base change, a promoter swap and a multi-site design all use the same three edit
 methods; only the number of calls differs. Never leave Gen to edit a string.
 
 ## Copy and edit
 
-```python
+```text
 sample.copy(new_name, message=None)
-graph.replace(target, sequence, message=None, stack=False)
-graph.delete(target, message=None, stack=False)
-graph.insert(sequence, before=None, after=None, message=None, stack=False)
+graph.replace(span, sequence)
+graph.delete(span)
+graph.insert(sequence, *, before=None, after=None)
+graph.add_variant(span, sequence)
+graph.add_bypass(span)
+graph.add_insertion(sequence, *, before=None, after=None)
 ```
 
 `copy()` returns a new `Sample` in the same collection, retaining the parent's
-graphs and annotations for independent editing; an existing sample name fails. A `Sample` is a
-live view: its list accessors query current membership, and a new iteration sees graphs added since
-the handle was created. Replace/delete targets are region strings, loci, or annotations. These methods
-edit the graph's existing sample, not a new sample, so copy first when the original matters.
-Replace and insert return the new sequence's `Locus`; delete returns `None`. Each edit
-records an operation by default, using `message` when supplied. Inside `repo.transaction()` or an
-open SQL transaction, edits join the transaction and can be undone individually or committed together; see
-`version-control.md`. Replacement/insertion require nonempty sequence; use delete to remove sequence.
+graphs and annotations for independent editing. Choose an unused sample name.
+Pass a single `Position` or a pair of inclusive endpoints for `span`. For a region,
+search result or annotation, get a locus first and use `(locus.start, locus.end)`.
+
+Each edit returns a hashable `Allele`. Read `.locus` for introduced sequence. Deletions
+and bypasses instead record the requested `.span`, even when a neighboring deletion
+changes the stored connection. A single position becomes `(p, p)`. The unused
+property is `None`. Use `repo.transaction("message")` to group changes and set
+the history message. See [version-control.md](version-control.md).
 
 ```python
-source = next(sample for sample in repo.samples if sample.name == "parent")
-design = source.copy("design")
-graph = design[0]
-replacement = graph.replace("vector:4-8", "ACAC", message="replace motif")
-assert replacement.sequence == "ACAC"
-inserted = graph.insert("GG", after=replacement.end())
-assert inserted.sequence == "GG"
-graph.delete(inserted)
-assert graph.region("vector:0-16").sequence == "AAAAACACGGGGTTTT"
-assert source[0].region("vector:0-16").sequence == "AAAACCCCGGGGTTTT"
+# The parent sample has a graph named vector with sequence AAAACCCCGGGGTTTT.
+source = repo.get_sample("parent")
+with repo.transaction("Replace the motif in design"):
+    design = source.copy("design")
+    graph = design["vector"]
+    replacement = graph.replace((graph[4], graph[7]), "ACAC").locus
+    assert replacement.sequence == "ACAC"
+    inserted = graph.insert("GG", after=replacement.end).locus
+    assert inserted.sequence == "GG"
+    graph.delete((inserted.start, inserted.end))
+    assert graph.region("vector:0-16").sequence == "AAAAACACGGGGTTTT"
+    assert source["vector"].region("vector:0-16").sequence == "AAAACCCCGGGGTTTT"
 ```
 
 Which method for which intent:
 
 | Intent | Call |
 |---|---|
-| change bases in a span | `graph.replace(region_or_locus, "NEW")` |
-| remove a span | `graph.delete(region_or_locus)` |
-| add bases between two bases | `graph.insert("NEW", after=position)` or `before=position` |
-| replace a named feature | `graph.replace(annotation, "NEW")` |
-| keep the original and add an option | any of the above with `stack=True` |
+| change one base | `graph.replace(p, "A")` |
+| replace an inclusive interval | `graph.replace((starts, ends), "AC")` |
+| remove an inclusive interval | `graph.delete((starts, ends))` |
+| tag one connection at a fork | `graph.insert("AC", after=left, before=right)` |
+| tag every outgoing connection | `graph.insert("AC", after=left)` |
+| replace a named feature | `graph.replace((annotation.locus.start, annotation.locus.end), "AC")` |
+| keep the original and add an option | `add_variant`, `add_insertion` or `add_bypass` |
+| close every end to every start and mark the graph as circular | [`graph.circularize()`](assembly.md#does-an-existing-graph-own-the-result) |
+| replace a span or insert a library | [import into a separate sample, then splice](assembly.md#replace-a-span-or-insert-a-library) |
 | apply many changes from a file | `update_with_*` in `files.md` |
 
-`before` and `after` are keyword-only and each accepts `Position` or `SuperPosition`; pass
-exactly one (both raise `TypeError`). The insertion connects to all current neighbors on the
-other side. For example, at a fork, insertion after the shared upstream base affects all
-outgoing alternatives, while insertion before one downstream option affects only that option.
-Combine positions with `|` to choose several routes at once. One call adds one shared piece;
-use separate calls to keep independent routes separate.
+For `graph.insert()`, `before` and `after` are keyword-only and each accepts a `Position`
+or `SuperPosition`. Give one side to select every neighboring connection, or both to
+select existing connections between two sets. With both sides supplied, each named
+position needs at least one adjacent match in the opposite set. All positions must
+read on the same strand. Use `after=graph.source` to prepend and `before=graph.sink`
+to append. `after=graph.start` inserts after the first base instead.
 
-Every route that reaches a node coordinate reads every route that leaves it. An insertion
-that would split such a shared coordinate, such as before the first or after the last base of
-a stacked edit's original sequence, raises `ValueError` instead of landing on the alternative
-too. Replace and delete targets need only be present and connected, including across
-zero-width routing blocks; they need not lie on one path.
+Suppose the only connections are A → X and B → Y. One `SuperPosition` acts as
+one boundary. The following call creates four routes through a single editable
+locus, including A → ACGT → Y and B → ACGT → X. With `add_insertion()` the two
+untagged routes also remain.
+
+```python
+sources = a.end | b.end
+with graph.transaction("Tag both branches through one shared locus"):
+    tag = graph.insert("ACGT", after=sources)
+```
+
+To preserve the two original pairings, start from the unedited graph and use
+separate calls. A transaction can group them into one history entry while each
+tag keeps its own locus. Successive sites on the same route also need separate
+calls because sharing a node would create a cycle.
+
+```python
+sources = a.end | b.end
+with graph.transaction("Tag both branches"):
+    for left in sources.positions:
+        graph.insert("ACGT", after=left)
+```
+
+Inserting beside the original sequence of a stacked replacement leaves the
+alternative unchanged.
+
+For an inclusive interval, pass `(start, end)` as one target to replace or delete.
+Each endpoint can be a `Position` or `SuperPosition`. Give the endpoints in reading
+order on the same strand. For example, `graph.delete((graph.start, midpoint))`
+removes all prefixes through a shared midpoint. Passing a locus’s endpoints selects everything currently
+between them, including changes made since the locus was saved. The saved locus itself
+still names its original bases. Given two exclusive flanks, `graph.span_between(after, before)`
+returns the inclusive endpoint pair inside them and raises `ValueError` for adjacent flanks.
+Every route must enter through a start and leave through an end. To edit one fork arm,
+keep both endpoints on that arm. To edit all alternatives, see the column walk in
+[positions.md](positions.md). Select at most one start and one end on each route.
+Check the flanks before editing several branches together. Replacement uses one shared
+node and deletion joins each entry to every exit. Both can add previously missing
+combinations. Use separate edits on isolated arms
+when their pairings must be preserved.
 
 Edits read sequence on the target strand, so replacement on a reverse locus uses the
 reverse-oriented sequence. Insertion after a reverse position follows that strand's reading
@@ -84,173 +131,82 @@ direction. Targets must remain present in the edited graph; canonical locus iden
 node splitting but does not make deleted bases valid targets. Re-query current sequence when
 necessary.
 
-`stack=True` retains original routes and adds the edit as an alternative. It leaves the
-current named path unchanged. Default edits supersede targeted routes and update affected
-current paths. Use all-path reads/exports to inspect stacked alternatives; default FASTA
-alone will still show the original path. Use `stack=True` when the user wants to compare
-variants or pool options in one graph, and the default when they want the edit to become the
-sequence.
-
-## Loci and positions
-
-```python
-locus = graph.region("vector:4-8")
-graph.locus(4, 8)             # same span from path coordinates, no region string
-len(locus)
-locus.sequence
-locus.strand
-locus.start()
-locus.end()
-locus[0]
-locus[-1]
-locus[1:3]
-locus.slice(1, 3)
-locus.reverse_complement()
-position = locus.start()
-position.node
-position.offset
-position.strand
-position.graph
-position + 1
-position - 1
-position.on(other_graph)
-combined = position | locus.end()
-gen.SuperPosition(position, locus.end())
-combined.positions
-combined.graph
-combined.on(other_graph)
-combined + 1
-```
-
-Region coordinates are 0-based and half-open along a named graph/path or annotation.
-`graph.region()` rejects regions resolved to another graph, ambiguous routes, empty
-intervals, and out-of-range spans. Graph-name regions use the current path when available.
-Locus offsets count bases in reading order, including across nodes and on the reverse
-strand. `start()`/`end()` are the first/last **included base**, not interval boundary
-coordinates. `graph.locus(start, end)` takes 0-based half-open path coordinates.
-
-Integer indexing returns a `Position`; unit-step slicing returns a `Locus`. Python slicing
-supports omitted/negative/clipped bounds; explicit `slice(start, end)` requires an in-range
-nonempty span. Empty slices raise `IndexError` and steps other than one fail. Reverse
-complement changes strand and reading order; use `reverse_complement()`, not `[::-1]`.
-
-A `Node` is a stretch of stored sequence: `.sequence` (its bases) and `.length`.
-`Position.offset` is relative to its node, not a path coordinate. Use typed endpoints rather
-than reconstructing targets from offsets.
-
-Positions from search, regions, edits, and annotation loci carry graph context. Arithmetic
-walks the current graph in reading order; a fork can turn a `Position` into `SuperPosition`.
-Superpositions retain alternative endpoints; stepping beyond a terminal fails. `.on(graph)`
-attaches the same address to another graph (for example a sample copy); it does not
-translate path coordinates. Unions reject attached positions from different graphs.
-
-## Search and reading sequence
-
-```python
-graph.search(query, sequence_kind="dna")
-repo.search(query, sgs=None, sequence_kind="dna")
-graph.build_index(sequence_kind="dna", k=16)
-repo.build_index(sequence_kind="dna", k=16)         # every sequence graph
-graph.clear_index()
-repo.clear_index(sgs=None)
-graph.all_sequences()
-graph.to_dict()
-graph.to_networkx()
-graph.to_rustworkx()
-```
-
-Graph search returns `list[Locus]`; repository search returns
-`list[(SequenceGraph, list[Locus])]`. `sgs` is a list of graph objects to restrict the search to. Kinds: `"exact"`,
-`"dna"`, `"ssdna"`, `"protein"`. Exact is case-sensitive raw-byte matching without IUPAC
-expansion or reverse-complement search; DNA matches both strands with IUPAC support. Check
-result count and strand before choosing a target; a restriction site such as `GAATTC` can
-match more than once. Build an index for repeated large-graph searches.
-
-`locus.sequence` is a string in reading order; `str(locus)` also reads sequence.
-`all_sequences()` is a list of distinct `Sequence` objects, one per different spelling of the
-graph's paths, sorted by bases (`str(sequence)` is the bases; they also compare, hash and slice
-like that string). It is built in full, and combinatorial enumeration can be exponential. `node.sequence` reads a `Node`'s bases.
-Repository and graph handles cannot cross threads; open a repository in the worker and
-retrieve the graph by its typed id instead. NetworkX/rustworkx conversions need their
-optional packages and return `DiGraph`/`PyDiGraph`, respectively.
+`add_variant`, `add_insertion`, `add_bypass` and `add_subgraph` keep original routes
+and leave the current path unchanged. Use `graph.all_sequences()` for small graphs
+or export FASTA with `all_sequences=True` to inspect alternatives. Use `replace`, `insert`, `delete` and
+`splice` to supersede the selected routes.
 
 ## Annotations
 
 ```python
-graph.annotations
-annotation = graph.add_annotation(locus, "motif", track="motifs")
+with graph.transaction("Annotate the motif"):
+    annotation = graph.add_annotation(locus, "motif", track="motifs")
+    assert annotation.locus == locus
 ad_hoc = gen.Annotation(locus, "temporary label")
 ```
 
 `graph.annotations` returns database and attached-file annotations together.
-`add_annotation()` requires a nonempty `Locus` and returns a persisted `Annotation`,
+`graph.add_annotation(target, name, track="default")` accepts a nonempty `Locus` and returns a persisted `Annotation`,
 recording an operation. `gen.Annotation(locus, name)` constructs an ad-hoc annotation, not a
-persisted feature; it is useful as a temporary edit target or highlight. Annotations from
+persisted feature. Use it as a temporary highlight or take its locus endpoints for an edit. Annotations from
 GFF, BED or GenBank files are loaded with `repo.import_annotations()` (`files.md`).
 
-Annotation fields: `.name`, `.id` (`HashId`), `.locus`, `.track`, `.metadata`. Annotations
-hash and compare by id and location. Use `.locus.sequence` to inspect feature sequence, and
-the annotation or its locus as a direct edit target:
+Get one annotation with `graph.get_annotation(name, *, kind=None, track=None)`. Names often repeat,
+such as a gene and its signal peptide, so it raises a `ValueError` listing the candidates unless
+exactly one matches; add `kind="gene"` or `track=` to choose. `graph.get_annotations(name=None, *,
+kind=None, track=None)` returns every match as a list. Do not take the first match of a loop over
+`graph.annotations`.
+
+Annotation fields: `.name`, `.kind` (feature type such as `"CDS"`, or `None`), `.id` (`HashId`),
+`.locus`, `.track`, `.metadata`. `.kind` comes from GenBank feature keys and GFF types, with case
+kept as in the file; BED features have none. `.metadata` is `None` for features of files loaded
+with `repo.import_annotations()`. Annotations hash by id and compare by id and location. Use `.locus.sequence` to inspect feature sequence, and
+use the endpoints of its locus as an edit target.
 
 ```python
-promoter = next(a for a in graph.annotations if a.name == "promoter")
+promoter = graph.get_annotation("promoter")
 print(promoter.locus.sequence)
-graph.replace(promoter, "TTGACA")        # edit the feature by name, not by coordinates
-```
-
-## Cutting out and joining pieces
-
-```python
-graph.subgraph(new_sample, locus.start(), locus.end())   # two Positions
-graph.subgraph(new_sample, start, end)                    # integer path coordinates
-graph.chunks(new_sample, breakpoints=None, chunk_size=None)
-repo.stitch(parts, new_sample, new_region)
-```
-
-`graph.subgraph()` takes two forward-strand `Position`s (the first and last base to include,
-so for a `Locus` pass `locus.start()` and `locus.end()`; the locus itself is rejected) or two
-integer path coordinates (0-based, end exclusive), keeps every variant route between the ends, and returns a `SequenceGraph` in
-`new_sample` (with a current path when this graph's path runs from start to end);
-`graph.chunks()` returns `list[SequenceGraph]`. Breakpoints are a list of integer
-coordinates. Use `subgraph` to extract a part (an insert, a cassette) and `chunks` to split
-a long sequence into pieces of fixed size or at chosen breakpoints.
-
-`repo.stitch(parts, new_sample, new_region)` joins `SequenceGraph` and `Locus` parts end to
-end into a new `SequenceGraph`, e.g. `repo.stitch([a.region("a:0-100"), b], "asm",
-"construct")`. A `Locus` is linear, but the subgraph of **every variant** between its first
-and last positions is stitched, so no subgraph needs deriving first. Parts must share a
-collection, be forward-strand (reverse loci are rejected) and not overlap, since that would
-make the result cyclic. A `SequenceGraph` part must have a current path; a subgraph taken
-between positions off the current path may not, so stitch a `Locus` of it instead (a `Locus`
-part needs no path).
-
-```python
-construct = repo.stitch(
-    [vector.region("vector:0-100"), insert, vector.region("vector:150-400")],
-    new_sample="assembly", new_region="construct",
-)
+with graph.transaction("Replace the annotated promoter"):
+    graph.replace((promoter.locus.start, promoter.locus.end), "TTGACA")
 ```
 
 ## Translation
 
 ```python
-graph.translate_annotation(region=None, output_collection=None, name=None,
-                           strand=None, frame=0, codon_table=1, start=None)
+# This graph has a single gene feature named bla.
+with graph.transaction("Translate the graph and its selected gene"):
+    protein = graph.translate()
+    feature = graph.get_annotation("bla", kind="gene")
+    product = graph.translate(start=feature.locus.start, name="Bla")
 ```
 
-Translation returns a protein `SequenceGraph` in the source sample. A string region resolves
-first as a path, then an annotation in this graph; passing an `Annotation` disambiguates by
-id. Translation reads from `start` (or the feature's entry point) until the first in-frame
-stop; an end coordinate does not bound it.
+`graph.translate(start=None, *, strand=None, frame=0, codon_table=1, name=None, output_collection=None)`
+creates a protein `SequenceGraph` with the same sample name, in the source collection by default.
+Omit `start` to translate from every starting branch, with `strand="reverse"` to read from the
+opposite end. A single `Position` supplies both the first base and the strand, so omit `strand`
+when giving `start`. Each branch runs to its own first in-frame stop (included as `*`) or the
+graph boundary, even beyond the end of the feature. Translation does not splice feature segments.
+
+For protein to DNA, see [Codon optimization](codon-optimization.md) for the
+optional dependency and a [protein library example](codon-optimization.md#reverse-translate-a-protein-library-for-yeast).
 
 ## Combinatorial libraries
 
-```python
-repo.import_library(library_name, parts_list, sample=None, collection=None)
-repo.import_library_files(library_name, parts, library, sample=None, collection=None)
-repo.update_with_library(sample, new_sample_name, path_name, parts_list, collection=None)
-repo.update_with_library_files(sample, new_sample, path_name, library, parts, collection=None)
+If you intend to build the library, [plan the assembly](assembly.md#plan-a-library-assembly)
+while choosing the columns. Their shared ends determine where the graph can be split
+across all alternatives.
+
+```text
+repo.import_library(library_name, parts_list, sample=None, collection=None, *, merge_ends=False, annotate_parts=True)
+repo.import_library_files(library_name, parts, library, sample=None, collection=None, *, merge_ends=False)
 ```
+
+Both imports accept `merge_ends=True`. At each internal boundary, routes share
+the left column's common suffix and the right column's common prefix on the first
+alternative's original nodes. All combinations remain available. Fixed columns stay
+intact. If the shared ends consume a whole alternative, leave merging off.
+Read `annotation.locus.sequence` for the whole part even when it spans several nodes.
+Pass `annotate_parts=False` to `repo.import_library` to skip automatic part annotations.
 
 Library `parts_list` is a list of columns, each containing alternative named
 `gen.Sequence(name, sequence)` objects. Single-option columns are fixed flanks. Every path
@@ -262,24 +218,57 @@ parts_list = [
     [gen.Sequence("option-a", "CCCC"), gen.Sequence("option-b", "GGGG")],
     [gen.Sequence("right", "TTTT")],
 ]
-library = repo.import_library("cassette", parts_list, sample="library")
-assert {str(s) for s in library.all_sequences()} == {"AAAACCCCTTTT", "AAAAGGGGTTTT"}
+with repo.transaction("Build and verify the cassette library"):
+    library = repo.import_library("cassette", parts_list, sample="library")
+    assert {str(s) for s in library.all_sequences()} == {"AAAACCCCTTTT", "AAAAGGGGTTTT"}
 ```
 
+For a reverse DNA part, pass `part.reverse_complement()` in its column. This returns
+a new named `Sequence` with the opposite `strand` (initially `"+"`) and preserves
+case. It accepts IUPAC DNA codes and rejects uracil and other unsupported symbols.
+When checking a reverse-strand annotation, expect uppercase DNA from `annotation.locus.sequence`.
+A slice keeps the strand but loses the name required for import. FASTA/CSV parts
+are always forward.
+
+To reverse a whole design, reverse the column order and reverse-complement every
+part. Keep the destination flanks forward for both attachment methods.
+
+```python
+columns = [[gen.Sequence("first", "AA")], [gen.Sequence("second", "GC")]]
+reverse = [[part.reverse_complement() for part in column] for column in reversed(columns)]
+with repo.transaction("Build the reverse library"):
+    donor = repo.import_library("reverse", reverse, sample="inserts")
+    assert donor[:].sequence == "GCTT"
+    first = donor.get_annotation("first").locus
+    assert (first.strand, first.sequence) == ("-", "AA")
+```
+
+A column can mix orientations. Keep the alternatives in a list because a set
+compares only bases. For a palindrome in both orientations, `all_sequences()`
+shows one spelling. Use `get_annotations(name)` to check both strands.
+
+To make the library part of every vector route through a site, [splice the imported
+library](assembly.md#replace-a-span-or-insert-a-library). Keep the insert in its own
+sample so it stays out of whole-sample vector exports.
+
 For file libraries, `parts` is a named-parts FASTA and `library` is a headerless CSV with one
-slot per column and alternatives in rows. To replace an existing region with a library use
-`update_with_library()`/`update_with_library_files()`; `import_library*` starts a new graph,
-`update_with_library*` splices into an existing sample's region and stores the result as a new
-sample. The number of designs is the product of the column sizes, so check it before
-enumerating `all_sequences()`.
+slot per column and alternatives in rows. To keep the original routes and current
+path, use `graph.add_subgraph(library, after=left, before=right)` with the imported
+graph. Both flanks must be forward positions outside the interval. Import parallel
+designs under distinct graph names and attach them at the same flanks.
+The number of combinations is the product of the column sizes. Identical spellings
+collapse in `all_sequences()`. Check the count before enumerating.
 
 ## Mistakes to avoid
 
 - Editing a string copy of the sequence and importing it back as a new sample. Edit the graph.
-- Recomputing coordinates after an edit by hand. Use the `Locus` the edit returned, or
+- Recomputing coordinates after an edit by hand. Use the returned allele’s `locus`, or
   re-query with `graph.region()`/`graph.search()`.
-- Passing both `before=` and `after=`, or inserting at the end points of a stacked edit
-  (`ValueError`); replace the span between positions instead.
+- Passing separate `start=` and `end=` keywords or two positional bounds to replace or
+  delete. Pass the first and last included bases together, as in `graph.delete((a, b))`.
+  To edit through a graph end, use `graph.start` or `graph.end`. `graph.source` and
+  `graph.sink` sit outside the sequence and are only for insertions and other flanks.
+- Making a series of edits outside a transaction, which leaves one history entry per call.
 - Forgetting `sample.copy()` and editing the parent sample in place.
-- Treating `locus.end()` as an exclusive coordinate. It is the last included base.
+- Treating `locus.end` as an exclusive coordinate. It is the last included base.
 - Enumerating `all_sequences()` on a large library without checking the combination count.

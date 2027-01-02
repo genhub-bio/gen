@@ -6,12 +6,13 @@
 //! background are cut out of the image, so an edge never needs to know which layer the terminal
 //! draws a node on.
 
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
     io::{self, Write},
     thread::{available_parallelism, scope},
-    time::{Duration, Instant},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
