@@ -17,6 +17,15 @@ DNA Chisel use `python -m pip install "gen[codon]"`. For both use
 `python -m pip install "gen[all]"`. If Gen cannot be installed, tell the user.
 Do not reimplement its operations with Biopython, `sed` or string slicing.
 
+## Workspace layout
+
+Use the project directory itself as the Gen workspace. Keep scripts, inputs and reports
+beside `.gen/`. A Git repository (`.git/`) can share the same directory.
+From the project root, use `gen.Repository()`. It always uses the current directory,
+even inside another workspace. From elsewhere, use `gen.Repository(str(project_dir))`
+to open or create `project_dir/.gen/`.
+Passing `.gen/` itself creates a nested `.gen/.gen/`.
+
 ## The model
 
 Gen stores sequences as **graphs**, not strings. Edits are recorded operations on the graph,
@@ -80,14 +89,13 @@ loci so alternatives and annotations survive. Use strings only to inspect the re
 | show or inspect a graph, or give the user a picture of one | [references/visualize.md](references/visualize.md) |
 | run `gen` shell commands, or do something only the CLI offers | [references/cli.md](references/cli.md) |
 
-This example assumes a fresh workspace and a FASTA record named `vector` with at least
-eight bases. Pass the directory containing `.gen` to `Repository`. With no argument it
-opens or initializes the current directory, even inside another workspace.
+Run this example from a fresh project directory containing `plasmid.fa` with a FASTA
+record named `vector` at least eight bases long.
 
 ```python
 import gen
 
-repo = gen.Repository("workspace")
+repo = gen.Repository()
 repo.import_fasta("plasmid.fa", sample="parent")  # commit the baseline before branching
 repo.checkout("swap-promoter", create=True)
 sample = repo.get_sample("parent")
@@ -166,5 +174,8 @@ It connects every end to every start and keeps the current path's coordinates.
   patches, `gen transform`, `gen propagate-annotations`), or when the user wants shell
   commands or Python is unavailable. `references/cli.md` maps common commands to Python
   and gives shell recipes. Both work on the same `.gen` workspace.
+- When you write a project README or final report, add the finished file with
+  `repo.add_file()`. Gen only tracks files you import or add. See
+  [Keeping other files](references/files.md#keeping-other-files) for how to verify the snapshot.
 - Gen exposes sequence context; primer thermodynamics, specificity and functional predictions
   need domain tools.

@@ -218,17 +218,25 @@ with repo.transaction("Import the reference and apply VCF calls"):
 
 ## Keeping other files
 
+Keep readable originals in the project directory alongside `.gen/`. Add the project
+README and final report when ready. Choose files individually. Gen stores imported
+files and files you explicitly add as assets, without scanning neighboring files.
+
+`repo.add_file(filename, message=None)` returns an `Asset` snapshot without importing
+the file as sequence. Add it again after changing the contents. Adding an unchanged
+file twice raises `RuntimeError`. Verify the returned asset so an older version with
+the same name cannot pass the check.
+
 ```python
-asset = repo.add_file("protocol.md", message=None)   # stored, not imported as sequence
-repo.get_assets()                                    # committed assets on the current branch
-repo.get_working_assets()                            # committed assets plus pending additions/updates
+asset = repo.add_file(repo.gen_dir.parent / "README.md")
+assert asset in repo.get_assets()  # after commit
 print(asset.id, asset.name, asset.path)
 asset.save_as("copy.md", overwrite=False)
 ```
 
-Assets are files kept in the repository: imported files, annotation files, and anything added
-with `repo.add_file()`, which stores a file (a README, a protocol, a plate map) without
-importing it as sequence and returns its `Asset`. `Asset` has `id` (`HashId`), `name`
+Inside a transaction, check `asset in repo.get_working_assets()` before commit.
+
+`Asset` has `id` (`HashId`), `name`
 (original file name or `None`), `path` (the stored copy under `.gen`, which has a hashed filename;
 raises `FileNotFoundError` if not downloaded yet) and `save_as(destination, *, overwrite=False)`,
 which writes a readable copy and returns its `pathlib.Path`. For a directory destination, Gen

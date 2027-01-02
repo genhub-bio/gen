@@ -8,7 +8,7 @@ on an experiment; mistakes to avoid.
 ```python
 import gen
 
-repo = gen.Repository("path/to/workspace", committer="Name", email="name@example.org")
+repo = gen.Repository("path/to/project", committer="Name", email="name@example.org")
 repo.gen_dir
 repo.samples
 sample = repo.get_sample("parent")         # existing sample in the default collection
@@ -18,10 +18,13 @@ repo.get_sequence_graph(graph.id)
 ```
 
 `gen.Repository(path=None, committer=None, email=None)` opens or initializes a workspace.
-Give the workspace directory as a string. Gen creates `.gen` inside it, so passing the
-`.gen` directory itself creates a nested workspace. Omitting `path` uses the current
-directory even when a parent already contains a repository. Check `repo.gen_dir` before
-writing. Set `committer` and `email` to attribute operations.
+Pass the project directory as a string. Gen creates missing directories and opens or
+initializes `path/.gen/`. Passing `.gen/` itself creates a nested workspace. Omitting
+`path` uses the current directory even when a parent already contains a repository.
+Check `repo.gen_dir` before writing. Set `committer` and `email` to attribute operations.
+
+Keep project files alongside `.gen/` and any `.git/` directory. Gen tracks files only
+when you import them or [add them as assets](files.md#keeping-other-files).
 
 `repo.samples` lists samples that have sequence graphs. A sample is iterable and indexable (including
 negative indices). `sample["chr1"]` gets a graph by name and `"chr1" in sample` tests for one.
@@ -131,7 +134,8 @@ as the final line **inside** the block.
 
 ### `python -c`, heredocs and scripts
 
-The following example assumes a parent sample with a graph named `vector` at least eight bases long.
+Run this example from the project root. It assumes a parent sample with a graph named
+`vector` at least eight bases long.
 Each run is a new process. A later run only sees committed changes. A heredoc lets
 you keep the whole step in one `with` block.
 
@@ -139,7 +143,7 @@ you keep the whole step in one `with` block.
 python - <<'PY'
 import gen
 
-repo = gen.Repository("workspace")
+repo = gen.Repository()
 source = repo.get_sample("parent")
 with repo.transaction("Swap the motif in design") as transaction:
     graph = source.copy("design")["vector"]
