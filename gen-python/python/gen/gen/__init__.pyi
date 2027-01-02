@@ -2031,7 +2031,7 @@ class Sample:
         *,
         renderer: typing.Literal["text", "image", "widget"] | None = None,
         go_to: Position | SuperPosition | Locus | Annotation | None = None,
-        scale: builtins.int = 2,
+        font_size: builtins.float = 13.0,
     ) -> typing.Any:
         r"""
         Draw this sample as an interactive widget, as text or as a PNG image.
@@ -2043,10 +2043,13 @@ class Sample:
         Parameters
         ----------
         rows : int, optional
-            Height of the view in text rows. Defaults to 24 for an image and 12 otherwise.
+            Height of the view in text rows. Text defaults to 24. The widget follows the shape of
+            the page unless this is set. An image is cropped to its content, so this only limits how
+            much of the graph fits, by default 400 rows.
         cols : int, optional
-            Width of the view in text columns. Defaults to 400 for an image and 60
-            otherwise.
+            Width of the view in text columns. Text defaults to 60, and an image to a canvas of 400
+            before cropping. The widget fills the width of the notebook cell, or ``cols`` if that is
+            narrower. To fit more of the graph in the widget, lower ``font_size`` or ``detail``.
         colors : callable or dict or list, optional
             Colors for the annotations, as in `SequenceGraph.plot`.
         show_history : bool, default False
@@ -2058,8 +2061,9 @@ class Sample:
             to text elsewhere.
         go_to : Position or SuperPosition or Locus or Annotation, optional
             Move the view to this target before drawing.
-        scale : int, default 2
-            Image pixels per screen pixel, from 1 to 8.
+        font_size : float, default 13
+            Text size of the interactive widget in pixels, from 8 to 24. Smaller text fits more of
+            the graph in the same space. Text and images ignore it.
 
         Returns
         -------
@@ -2376,7 +2380,7 @@ class SequenceGraph:
         *,
         renderer: typing.Literal["text", "image", "widget"] | None = None,
         go_to: Position | SuperPosition | Locus | Annotation | None = None,
-        scale: builtins.int = 2,
+        font_size: builtins.float = 13.0,
     ) -> typing.Any:
         r"""
         Draw this sequence graph as an interactive widget, as text or as a PNG image.
@@ -2390,11 +2394,13 @@ class SequenceGraph:
         Parameters
         ----------
         rows : int, optional
-            Height of the view in text rows. Defaults to 24 for an image and 12 otherwise.
+            Height of the view in text rows. Text defaults to 24. The widget follows the shape of
+            the page unless this is set. An image is cropped to its content, so this only limits how
+            much of the graph fits, by default 400 rows.
         cols : int, optional
-            Width of the view in text columns. Defaults to 400 for an image and 60
-            otherwise. An image is cropped to its content, so the wider default captures more of
-            the graph without adding blank margins.
+            Width of the view in text columns. Text defaults to 60, and an image to a canvas of 400
+            before cropping. The widget fills the width of the notebook cell, or ``cols`` if that is
+            narrower. To fit more of the graph in the widget, lower ``font_size`` or ``detail``.
         detail : {"minimal", "compact", "normal", "full"}, optional
             How much of each node to show. ``"minimal"`` shows the smallest representation,
             ``"compact"`` shortened nodes without annotation names, ``"normal"`` shortened nodes
@@ -2422,10 +2428,9 @@ class SequenceGraph:
             set, and otherwise to ``"widget"`` in Jupyter and ``"text"`` elsewhere.
         go_to : Position or SuperPosition or Locus or Annotation, optional
             Move the view to this target before drawing, with any renderer.
-        scale : int, default 2
-            Image pixels per screen pixel, from 1 to 8. A scale of 2 draws PNGs twice as wide and
-            tall and shows them at the same size, which is sharper on high-density screens. PNGs are
-            labeled with 96 dpi times the scale, so 3 gives 288 dpi, close to a 300 dpi print.
+        font_size : float, default 13
+            Text size of the interactive widget in pixels, from 8 to 24. Smaller text fits more of
+            the graph in the same space. Text and images ignore it.
 
         Returns
         -------

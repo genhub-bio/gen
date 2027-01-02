@@ -183,10 +183,13 @@ impl PySample {
     /// Parameters
     /// ----------
     /// rows : int, optional
-    ///     Height of the view in text rows. Defaults to 24 for an image and 12 otherwise.
+    ///     Height of the view in text rows. Text defaults to 24. The widget follows the shape of
+    ///     the page unless this is set. An image is cropped to its content, so this only limits how
+    ///     much of the graph fits, by default 400 rows.
     /// cols : int, optional
-    ///     Width of the view in text columns. Defaults to 400 for an image and 60
-    ///     otherwise.
+    ///     Width of the view in text columns. Text defaults to 60, and an image to a canvas of 400
+    ///     before cropping. The widget fills the width of the notebook cell, or ``cols`` if that is
+    ///     narrower. To fit more of the graph in the widget, lower ``font_size`` or ``detail``.
     /// colors : callable or dict or list, optional
     ///     Colors for the annotations, as in `SequenceGraph.plot`.
     /// show_history : bool, default False
@@ -198,8 +201,9 @@ impl PySample {
     ///     to text elsewhere.
     /// go_to : Position or SuperPosition or Locus or Annotation, optional
     ///     Move the view to this target before drawing.
-    /// scale : int, default 2
-    ///     Image pixels per screen pixel, from 1 to 8.
+    /// font_size : float, default 13
+    ///     Text size of the interactive widget in pixels, from 8 to 24. Smaller text fits more of
+    ///     the graph in the same space. Text and images ignore it.
     ///
     /// Returns
     /// -------
@@ -212,7 +216,11 @@ impl PySample {
     ///     If ``renderer="widget"`` is used outside a live Jupyter kernel.
     /// ImportError
     ///     If the widget is drawn in Jupyter without the ``jupyter`` extra.
-    #[pyo3(signature = (rows=None, cols=None, colors=None, show_history=false, align_path=true, *, renderer=None, go_to=None, scale=2))]
+    #[pyo3(signature = (rows=None, cols=None, colors=None, show_history=false, align_path=true, *, renderer=None, go_to=None, font_size=13.0))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "keyword arguments of the Python method"
+    )]
     fn plot(
         slf: &Bound<'_, PySample>,
         rows: Option<u32>,
@@ -224,7 +232,7 @@ impl PySample {
         renderer: Option<&str>,
         #[gen_stub(override_type(type_repr = "Position | SuperPosition | Locus | Annotation | None", imports = ()))]
         go_to: Option<Py<PyAny>>,
-        scale: usize,
+        font_size: f32,
     ) -> PyResult<Py<PyAny>> {
         let py = slf.py();
         let renderer = Renderer::resolve(py, renderer)?;
@@ -236,7 +244,6 @@ impl PySample {
                 align_path,
             },
         )?;
-        let ctrl = Py::new(py, ctrl)?;
         build_widget(
             py,
             ctrl,
@@ -246,7 +253,7 @@ impl PySample {
                 colors,
                 renderer,
                 go_to,
-                scale,
+                font_size,
             },
             &sequence_graphs,
         )

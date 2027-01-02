@@ -32,7 +32,7 @@ use r#gen::{
             BlockGroupLookup, BlockGroupViewOptions, find_block_group, view_block_group,
         },
         block_group_inline::{
-            InlineOutcome, PlotSize, show_inline_block_group_widget, show_inline_diff_graph_widget,
+            InlineOutcome, show_inline_block_group_widget, show_inline_diff_graph_widget,
             write_block_group_png, write_diff_graph_png,
         },
         diff::{view_diff, view_diff_graph},
@@ -311,8 +311,6 @@ fn call_cli() -> Result<(), Box<dyn std::error::Error>> {
             height,
             png,
             png_columns,
-            png_rows,
-            png_scale,
         }) => {
             let collection_name = &resolve_initial_collection(
                 graph_conn,
@@ -340,11 +338,7 @@ fn call_cli() -> Result<(), Box<dyn std::error::Error>> {
                         graph_conn,
                         &workspace,
                         &diff.graph,
-                        PlotSize {
-                            columns: png_columns,
-                            rows: png_rows,
-                            scale: usize::from(png_scale),
-                        },
+                        png_columns,
                         &mut file,
                     )?;
                     println!("Wrote {}", png_path.display());
@@ -390,11 +384,7 @@ fn call_cli() -> Result<(), Box<dyn std::error::Error>> {
                     &workspace,
                     block_group.id,
                     history_ref.as_deref(),
-                    PlotSize {
-                        columns: png_columns,
-                        rows: png_rows,
-                        scale: usize::from(png_scale),
-                    },
+                    png_columns,
                     &mut file,
                 )?;
                 println!("Wrote {}", png_path.display());

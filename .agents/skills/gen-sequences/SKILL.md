@@ -128,6 +128,8 @@ It connects every end to every start and keeps the current path's coordinates.
   `graph.add_subgraph()` to keep the original routes. Both take exclusive forward
   flanks, edit in place and return `None`.
 - Graph-level exports cover the **whole sample**, not only that graph.
+- In notebooks, call `plot()` without `rows` or `cols`; the widget fills the cell. Use `detail`,
+  `font_size` or `go_to` to fit or find more. See [visualize.md](references/visualize.md).
 - Group each design step, including `sample.copy()`, edits, annotations and checks, in
   `with repo.transaction("Describe the design") as transaction:`. Use handles from
   that repository connection. Normal exit commits the step as one history entry.

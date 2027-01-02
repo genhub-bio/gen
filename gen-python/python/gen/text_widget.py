@@ -31,9 +31,7 @@ class TextGraphWidget:
         self._sequence_graphs = sequence_graphs
         self._colors = colors
         self.cols = kwargs.get("cols", 60)
-        self.rows = kwargs.get("rows", 12)
-        # Image pixels per logical pixel in the PNGs this widget writes.
-        self.scale = kwargs.get("scale", 2)
+        self.rows = kwargs.get("rows", 24)
         self.page_count = controller.page_count
         self.page_index = 0
         self.frame = {}
@@ -237,19 +235,13 @@ class TextGraphWidget:
         return self
 
     def _render_png(
-        self,
-        *,
-        cols: int | None = None,
-        rows: int | None = None,
-        scale: int | None = None,
+        self, *, cols: int | None = None, rows: int | None = None
     ) -> PngImage:
-        scale = self.scale if scale is None else scale
         data = self._controller.render_png(
             self.cols if cols is None else cols,
             self.rows if rows is None else rows,
-            scale,
         )
-        return PngImage(data, scale)
+        return PngImage(data, self._controller.png_scale())
 
     def save_png(
         self,
@@ -257,33 +249,28 @@ class TextGraphWidget:
         *,
         cols: int | None = None,
         rows: int | None = None,
-        scale: int | None = None,
     ) -> None:
         """Write the current view to a PNG file.
 
-        Needs no Jupyter packages. Each text cell becomes 10 by 22 pixels, times ``scale``, and
-        blank space around the graph is trimmed to a one-cell margin.
+        Keeps what was navigated to and highlighted, cropped to its content. To write a larger part
+        of the graph, plot it again with ``plot(renderer="image")``, which lays out as much as fits.
+        Needs no Jupyter packages.
 
         Parameters
         ----------
         path : str or os.PathLike
             The file to write.
         cols : int, optional
-            Width to draw, in text cells, before trimming. Defaults to the widget's width; give a
-            larger value to capture more of the graph.
+            Width to draw, in text cells, before cropping. Defaults to the widget's width.
         rows : int, optional
-            Height to draw, in text cells, before trimming. Defaults to the widget's height.
-        scale : int, optional
-            Image pixels per screen pixel, from 1 to 8. Defaults to the ``scale`` given to
-            ``plot``.
+            Height to draw, in text cells, before cropping. Defaults to the widget's height.
 
         Examples
         --------
-        >>> graph.plot(renderer="text", detail="full").save_png("graph.png", cols=200, scale=3)
+        >>> graph.plot().show(graph.search("GAATTC")[0]).save_png("ecori.png")
         """
-        image = self._render_png(cols=cols, rows=rows, scale=scale)
         with open(path, "wb") as handle:
-            handle.write(image.data)
+            handle.write(self._render_png(cols=cols, rows=rows).data)
 
     def refresh(self) -> Self:
         """Draw the view again, for example after the graph was edited."""

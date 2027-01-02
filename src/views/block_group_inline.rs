@@ -35,7 +35,7 @@ use crate::views::{
     helpers::style_text,
     junction_projection::ProjectedGraph,
     path_scale::ScalePlacement,
-    png_export::write_cropped_png,
+    png_export::{CANVAS_ROWS, DEFAULT_SCALE, write_cropped_png},
     tui_runtime::{poll_immediate_event, wait_for_event},
 };
 
@@ -377,23 +377,14 @@ pub fn show_inline_diff_graph_widget(
     }
 }
 
-/// Size of a rendered plot in terminal cells; the PNG is this many cells at the exporter's cell size.
-#[derive(Debug, Clone, Copy)]
-pub struct PlotSize {
-    pub columns: u16,
-    pub rows: u16,
-    /// Image pixels per logical pixel. A scale of 2 writes the same plot on twice as many
-    /// pixels, which stays sharp on high-density screens.
-    pub scale: usize,
-}
-
-/// Write a PNG of a `BlockGroup`'s graph, with annotations, without needing a terminal.
+/// Write a PNG of a `BlockGroup`'s graph, with annotations, without needing a terminal. It shows
+/// what fits in `columns` terminal columns, cropped to its content.
 pub fn write_block_group_png(
     conn: &GraphConnection,
     workspace: &Workspace,
     block_group_id: HashId,
     history_ref: Option<&str>,
-    size: PlotSize,
+    columns: u16,
     output: &mut impl Write,
 ) -> io::Result<()> {
     // Same defaults as the Python plot: retired edit-site edges are left out of the graph.
@@ -406,7 +397,7 @@ pub fn write_block_group_png(
         .open_block_group(&block_group_id)
         .map_err(|error| io::Error::other(error.to_string()))?;
     controller.set_scale_placement(ScalePlacement::BelowContent);
-    let area = Rect::new(0, 0, size.columns, size.rows);
+    let area = Rect::new(0, 0, columns, CANVAS_ROWS);
     let mut buffer = Buffer::empty(area);
     draw_flags_under_nodes(&mut controller, &mut buffer, area);
     // Annotation files are read for the nodes already loaded, so they follow the first draw.
@@ -421,27 +412,38 @@ pub fn write_block_group_png(
         Clear.render(area, &mut buffer);
         draw_flags_under_nodes(&mut controller, &mut buffer, area);
     }
-    write_cropped_png(&buffer, controller.overlay_primitives(), size.scale, output)
+    write_cropped_png(
+        &buffer,
+        controller.overlay_primitives(),
+        DEFAULT_SCALE,
+        output,
+    )
 }
 
-/// Write a PNG of a sample diff using the standard added/removed highlights.
+/// Write a PNG of a sample diff using the standard added/removed highlights, sized like
+/// [`write_block_group_png`].
 pub fn write_diff_graph_png(
     conn: &GraphConnection,
     workspace: &Workspace,
     diff_graph: &DiffGenGraph,
-    size: PlotSize,
+    columns: u16,
     output: &mut impl Write,
 ) -> io::Result<()> {
     let component = build_diff_graph_component(diff_graph, String::new());
     let (mut engine, zoom_levels, mut view_state) =
         create_gen_graph_engine(component.graph.clone(), (conn, workspace));
     apply_diff_highlights(&mut view_state, &component);
-    let area = Rect::new(0, 0, size.columns, size.rows);
+    let area = Rect::new(0, 0, columns, CANVAS_ROWS);
     let mut buffer = Buffer::empty(area);
     view_state.layout_mode = gen_tui::LayoutMode::Curved;
     let view = GraphView::new(&mut engine, &zoom_levels[view_state.zoom_index].1);
     StatefulWidget::render(view, area, &mut buffer, &mut view_state);
-    write_cropped_png(&buffer, &view_state.overlay_primitives, size.scale, output)
+    write_cropped_png(
+        &buffer,
+        &view_state.overlay_primitives,
+        DEFAULT_SCALE,
+        output,
+    )
 }
 
 fn draw_flags_under_nodes(controller: &mut GenGraphController, buffer: &mut Buffer, area: Rect) {
@@ -826,19 +828,7 @@ mod tests {
         let workspace = Workspace::from_current_dir();
 
         let mut bytes = Vec::new();
-        write_block_group_png(
-            &conn,
-            &workspace,
-            block_group_id,
-            None,
-            PlotSize {
-                columns: 40,
-                rows: 10,
-                scale: 1,
-            },
-            &mut bytes,
-        )
-        .unwrap();
+        write_block_group_png(&conn, &workspace, block_group_id, None, 40, &mut bytes).unwrap();
 
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
     }
@@ -851,32 +841,28 @@ mod tests {
     }
 
     #[test]
-    fn test_write_block_group_png_at_scale_two_doubles_the_pixels() {
+    fn test_write_block_group_png_shows_more_of_the_graph_on_a_larger_canvas() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("graph.db");
-        let (block_group_id, _) = setup_labelled_chain_block_group(&db_path, &["ACGT", "TTGA"]);
+        let (block_group_id, _) = setup_labelled_chain_block_group(
+            &db_path,
+            &[
+                "AAAA", "CCCC", "GGGG", "TTTT", "ACGT", "TTGA", "GATC", "CATG",
+            ],
+        );
         let conn = get_connection(&db_path).unwrap();
         let workspace = Workspace::from_current_dir();
-        let write = |scale: usize| {
+        let write = |columns: u16| {
             let mut bytes = Vec::new();
-            write_block_group_png(
-                &conn,
-                &workspace,
-                block_group_id,
-                None,
-                PlotSize {
-                    columns: 40,
-                    rows: 10,
-                    scale,
-                },
-                &mut bytes,
-            )
-            .unwrap();
+            write_block_group_png(&conn, &workspace, block_group_id, None, columns, &mut bytes)
+                .unwrap();
             png_dimensions(&bytes)
         };
 
-        let (width, height) = write(1);
-        assert_eq!(write(2), (width * 2, height * 2));
+        let (cut_off, _) = write(20);
+        let whole = write(200);
+        assert!(whole.0 > cut_off, "the larger canvas should show more");
+        assert_eq!(write(400), whole, "blank canvas should be cropped");
     }
 
     fn added_chain_diff() -> DiffGenGraph {

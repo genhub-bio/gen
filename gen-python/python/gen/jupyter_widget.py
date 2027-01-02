@@ -27,7 +27,9 @@ from .png_image import PngImage
 
 # Default viewport dimensions (terminal columns × rows).
 DEFAULT_COLS = 60
-DEFAULT_ROWS = 12
+DEFAULT_ROWS = 24
+
+DEFAULT_FONT_SIZE = 13.0
 
 
 # Pass anywidget the script's text, not its path. For a path, anywidget subscribes every widget to
@@ -86,18 +88,23 @@ class GraphWidget(anywidget.AnyWidget):
     # Native PNG bytes preserve the renderer's cell geometry and graph details.
     # Anywidget sends synced bytes as a Jupyter binary buffer, not base64 JSON.
     viewport_png: bytes = traitlets.Bytes(b"").tag(sync=True)
-    # Cell size in PNG pixels: the logical cell size times ``scale``.
+    # Cell size in PNG pixels: the size of a cell on the page times ``scale``.
     cell_width: int = traitlets.Int(12).tag(sync=True)
     cell_height: int = traitlets.Int(22).tag(sync=True)
-    # Image pixels per logical pixel. The frontend shows the PNG at its natural size divided
-    # by this, so a scale of 2 stays the same size and is sharper on high-density screens.
+    # Image pixels per logical pixel, fixed by the native renderer. The frontend shows the PNG at
+    # its natural size divided by this, so it is sharp on high-density screens.
     scale: int = traitlets.Int(2).tag(sync=True)
     background_color: str = traitlets.Unicode("#000000").tag(sync=True)
     hit_regions: list[dict] = traitlets.List(trait=traitlets.Dict()).tag(sync=True)
 
-    # Viewport size in terminal cells.  The frontend can resize these.
+    # Text size in logical pixels. Smaller text fits more of the graph in the same space.
+    font_size: float = traitlets.Float(DEFAULT_FONT_SIZE)
+
+    # Viewport size in terminal cells. The frontend reports what fits the notebook cell, and
+    # ``_resize`` applies it within the size the caller asked for.
     cols: int = traitlets.Int(DEFAULT_COLS).tag(sync=True)
     rows: int = traitlets.Int(DEFAULT_ROWS).tag(sync=True)
+    # Always on. The frontend is shared with the R widget, which leaves it unset to keep a fixed size.
     auto_size: bool = traitlets.Bool(True).tag(sync=True)
 
     # Number of pages available. The frontend only shows pager arrows when
@@ -108,7 +115,16 @@ class GraphWidget(anywidget.AnyWidget):
     # pager indicator.
     page_index: int = traitlets.Int(0).tag(sync=True)
 
-    def __init__(self, controller, *, colors=None, sequence_graphs=(), **kwargs):
+    def __init__(
+        self,
+        controller,
+        *,
+        colors=None,
+        sequence_graphs=(),
+        cols: int | None = None,
+        rows: int | None = None,
+        **kwargs,
+    ):
         """
         Parameters
         ----------
@@ -125,10 +141,19 @@ class GraphWidget(anywidget.AnyWidget):
             - **list** ``[color, ...]`` — assigns colours from the list cyclically.
 
             When omitted the theme accent palette is used automatically.
+        cols, rows : int, optional
+            The widest the view may get, and its exact height, in terminal cells. The view never
+            gets wider than the notebook cell, which would push its controls out of sight.
         """
         kwargs.setdefault("page_count", controller.page_count)
-        kwargs.setdefault("auto_size", "cols" not in kwargs and "rows" not in kwargs)
-        super().__init__(**kwargs)
+        kwargs.setdefault("scale", controller.png_scale())
+        self._max_cols = cols
+        self._fixed_rows = rows
+        super().__init__(
+            cols=DEFAULT_COLS if cols is None else cols,
+            rows=DEFAULT_ROWS if rows is None else rows,
+            **kwargs,
+        )
         self._controller = controller
         self._sequence_graphs = sequence_graphs
         self._colors = colors
@@ -137,7 +162,7 @@ class GraphWidget(anywidget.AnyWidget):
         self._resizing = False
 
         # Re-render when the viewport size changes.
-        self.observe(self._on_resize, names=["cols", "rows", "scale"])
+        self.observe(self._on_resize, names=["cols", "rows", "font_size"])
 
         # Handle custom messages from the frontend (keyboard / mouse).
         self.on_msg(self._on_frontend_msg)
@@ -170,9 +195,9 @@ class GraphWidget(anywidget.AnyWidget):
         cloned_ctrl = self._controller.clone_controller()
         snapshot = type(self)(
             cloned_ctrl,
-            cols=self.cols,
-            rows=self.rows,
-            auto_size=self.auto_size,
+            cols=self._max_cols,
+            rows=self._fixed_rows,
+            font_size=self.font_size,
             colors=self._colors,
             sequence_graphs=self._sequence_graphs,
         )
@@ -238,12 +263,12 @@ class GraphWidget(anywidget.AnyWidget):
 
     def _render(self) -> None:
         """Ask Rust for the PNG the browser shows and its clickable cells."""
-        logical_width, logical_height = self._controller.png_cell_size()
-        self.cell_width = logical_width * self.scale
-        self.cell_height = logical_height * self.scale
+        self.cell_width, self.cell_height = self._controller.png_cell_size(
+            self.font_size
+        )
         self.background_color = self._controller.png_background_color()
         self.viewport_png = self._controller.render_png_viewport(
-            self.cols, self.rows, self.scale
+            self.cols, self.rows, self.font_size
         )
         self.hit_regions = json.loads(
             self._controller.render_hit_regions(self.cols, self.rows)
@@ -261,41 +286,53 @@ class GraphWidget(anywidget.AnyWidget):
         *,
         cols: int | None = None,
         rows: int | None = None,
-        scale: int | None = None,
     ) -> None:
         """Write the current view of the graph to a PNG file.
 
-        Needs no Jupyter dependencies. Each terminal cell becomes 10x22 pixels times
-        ``scale``, and blank rows and columns around the graph are trimmed, leaving a
-        one-cell margin.
+        Keeps what was navigated to and highlighted, cropped to its content. To write a larger
+        part of the graph, plot it again with ``plot(renderer="image")``.
 
         Parameters
         ----------
         path:
             Destination file.
         cols, rows:
-            Size of the render canvas in terminal cells before trimming. Each omitted
-            dimension uses the widget's current viewport size. Specify larger values
-            to capture more of the graph; blank space is trimmed afterward.
-        scale:
-            Image pixels per logical pixel, from 1 to 8. A scale of 2 writes the same
-            picture twice as wide and tall. The PNG is labeled 96 dpi times the scale:
-            1 is 96 dpi, 2 is 192 dpi, 3 is 288 dpi (close to a 300 dpi print) and 4 is
-            384 dpi. Defaults to the widget's scale.
+            Size of the render canvas in terminal cells before cropping. Each omitted
+            dimension uses the widget's current viewport size.
         """
         data = self._controller.render_png(
             self.cols if cols is None else cols,
             self.rows if rows is None else rows,
-            self.scale if scale is None else scale,
         )
         with open(path, "wb") as handle:
             handle.write(data)
 
     def _on_resize(self, change) -> None:
-        # change is required by the traitlets observe protocol but we only need
-        # to re-render; the new cols/rows values are read directly from self.
-        if not self._resizing:
-            self._render()
+        if self._resizing:
+            return
+        # Set by the user rather than the frontend, so later resizes have to respect it.
+        if change["name"] == "cols":
+            self._max_cols = self.cols
+        elif change["name"] == "rows":
+            self._fixed_rows = self.rows
+        self._render()
+
+    def _resize(self, cols: int, rows: int) -> None:
+        """Take the size that fits the page, as far as the caller's own size allows."""
+        if self._max_cols is not None and cols > self._max_cols:
+            rows = max(1, round(rows * self._max_cols / cols))
+            cols = self._max_cols
+        if self._fixed_rows is not None:
+            rows = self._fixed_rows
+        if (cols, rows) == (self.cols, self.rows):
+            return
+        self._resizing = True
+        try:
+            self.cols = cols
+            self.rows = rows
+        finally:
+            self._resizing = False
+        self._render()
 
     def _freeze(self) -> None:
         """Ask the frontend to replace the live image with a static PNG.
@@ -321,17 +358,11 @@ class GraphWidget(anywidget.AnyWidget):
         # all the information we need is in msg.
         msg_type = msg.get("type")
 
-        if msg_type == "resize" and self.auto_size and not self._frozen:
+        if msg_type == "resize":
             cols = int(msg.get("cols", 0))
             rows = int(msg.get("rows", 0))
-            if cols > 0 and rows > 0 and (cols, rows) != (self.cols, self.rows):
-                self._resizing = True
-                try:
-                    self.cols = cols
-                    self.rows = rows
-                finally:
-                    self._resizing = False
-                self._render()
+            if cols > 0 and rows > 0 and not self._frozen:
+                self._resize(cols, rows)
             return
 
         if msg_type == "freeze":

@@ -41,6 +41,16 @@ pub const MAX_SCALE: usize = 8;
 /// high-density screens, and the logical size is the same.
 pub const DEFAULT_SCALE: usize = 2;
 
+/// Width in cells of the canvas a PNG of a whole graph is drawn on, unless the caller chooses one.
+pub const DEFAULT_COLUMNS: u16 = 600;
+
+/// Height in cells of that canvas. Graphs grow sideways, so only the width needs choosing. Blank
+/// space is cropped afterwards, so a generous canvas costs a small graph nothing.
+pub const CANVAS_ROWS: u16 = 600;
+
+/// Longest canvas side callers should accept, which bounds its memory.
+pub const CANVAS_CELLS_LIMIT: u16 = 2000;
+
 /// Pixels per meter at the logical 96 dpi, which a scale of one declares in the PNG header.
 const LOGICAL_PIXELS_PER_METER: u32 = 3780;
 
@@ -407,27 +417,28 @@ pub fn write_cropped_png(
     scale: usize,
     output: &mut impl Write,
 ) -> io::Result<()> {
-    write_png_inner(buffer, overlay_primitives, scale, output, true)
+    let config = RasterConfig::default().with_scale(scale);
+    write_png_inner(buffer, overlay_primitives, config, output, true)
 }
 
-/// Write a full viewport PNG without trimming its terminal-cell geometry.
+/// Write a full viewport PNG with the cells of `config`, without trimming its terminal-cell
+/// geometry.
 pub fn write_uncropped_png(
     buffer: &Buffer,
     overlay_primitives: &[OverlayPrimitive],
-    scale: usize,
+    config: RasterConfig,
     output: &mut impl Write,
 ) -> io::Result<()> {
-    write_png_inner(buffer, overlay_primitives, scale, output, false)
+    write_png_inner(buffer, overlay_primitives, config, output, false)
 }
 
 fn write_png_inner(
     buffer: &Buffer,
     overlay_primitives: &[OverlayPrimitive],
-    scale: usize,
+    config: RasterConfig,
     output: &mut impl Write,
     crop_to_content: bool,
 ) -> io::Result<()> {
-    let config = RasterConfig::default().with_scale(scale);
     let mut renderer = PngRenderer::new(config).map_err(io::Error::other)?;
     let crop = if crop_to_content {
         renderer.content_crop(
@@ -768,7 +779,7 @@ mod tests {
         let area = Rect::new(0, 0, 40, 20);
         let buffer = Buffer::empty(area);
         let mut bytes = Vec::new();
-        write_uncropped_png(&buffer, &[], 1, &mut bytes)
+        write_uncropped_png(&buffer, &[], RasterConfig::default(), &mut bytes)
             .expect("should write the full viewport png");
         let (width, height) = png_dimensions(&bytes);
         let config = RasterConfig::default();
