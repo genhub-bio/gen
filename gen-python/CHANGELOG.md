@@ -1,6 +1,15 @@
 # Python API changelog
 
-Changes since the latest release, `v0.3.1`.
+## Since `v0.6.0`
+
+- `plot()` accepts `font_size=` (8 to 24 pixels, default 13) for the interactive widget. Smaller text fits more of the graph. The previous size was about 17.
+- The widget always fits the width of the notebook cell. `cols` is now the widest it may get and `rows` sets its height, where either one used to fix the size of the whole view and could push its controls out of sight.
+- `plot()` and `save_png()` no longer take `scale`. PNGs are always drawn at twice the screen resolution, the previous default. Remove the argument.
+- Text drawings are 24 rows high by default instead of 12, and the canvas of `renderer="image"` is 400 rows instead of 24, before cropping.
+- `gen view --png` no longer takes `--png-rows` or `--png-scale`. `--png-columns` (default 600, now at most 2000) sets how much of the graph fits.
+- `plot()` raises a `ValueError` for `rows` or `cols` below 1, and above 2000 for an image. Zero used to panic, draw nothing or raise an unclear `RuntimeError`.
+
+# Changes from `v0.3.1` to `v0.6.0`
 
 ## Breaking changes
 

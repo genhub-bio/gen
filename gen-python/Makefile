@@ -6,13 +6,12 @@ VENV_PYTEST := $(VENV)/bin/pytest
 VENV_JUPYTER := $(VENV)/bin/jupyter
 VENV_PIP := $(VENV)/bin/pip
 VENV_PLAYWRIGHT := $(VENV)/bin/playwright
-RENDERER ?= image
 STUB_FILE := python/gen/gen/__init__.pyi
 DOCS_BUILD := docs/_build/html
 DOCS_SINGLE := docs/_build/singlehtml
 DOCS_PDF := docs/_build/gen-python-docs.pdf
 
-.PHONY: help bindings-test api-test notebook-clear-output notebook-test notebook-freeze test stubs stubs-check docs docs-pdf
+.PHONY: help bindings-test api-test notebook-clear-output notebook-test notebook-textify test stubs stubs-check docs docs-pdf
 
 help:
 	@echo "Available targets:"
@@ -21,7 +20,7 @@ help:
 	@echo "                        installed extension's public API (tests/*.py)"
 	@echo "  notebook-clear-output Clear outputs from example notebooks in place"
 	@echo "  notebook-test         Build via the root Makefile's 'python' target, then run notebook tests"
-	@echo "  notebook-freeze       Execute example notebooks and save their graphs as images (RENDERER=text for text and no images), clearing any that take over 5 minutes"
+	@echo "  notebook-textify      Execute example notebooks with text graph output and no images, clearing any that take over 5 minutes"
 	@echo "  stubs                 Regenerate the Python type stubs from the Rust annotations"
 	@echo "  stubs-check           Fail if the committed stubs are stale (leaves files untouched)"
 	@echo "  docs                  Build the Sphinx API docs into $(DOCS_BUILD), failing on any warning"
@@ -79,10 +78,9 @@ notebook-test:
 	$(MAKE) -C .. python
 	$(VENV_PYTEST) --nbmake --nbmake-timeout=120 examples/
 
-# Execute example notebooks and save their graphs as images, or as text without any images with RENDERER=text.
-# Pass NOTEBOOKS to select files.
-notebook-freeze:
+# Execute example notebooks with text graph output, stripping any images. Pass NOTEBOOKS to select files.
+notebook-textify:
 	$(MAKE) -C .. python
-	$(VENV_PYTHON) scripts/freeze_notebooks.py --renderer=$(RENDERER) $(NOTEBOOKS)
+	$(VENV_PYTHON) scripts/textify_notebooks.py $(NOTEBOOKS)
 
 test: notebook-clear-output bindings-test api-test notebook-test

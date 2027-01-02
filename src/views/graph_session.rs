@@ -6,6 +6,7 @@
 
 use std::{
     collections::HashMap,
+    ops::RangeInclusive,
     path::{Path, PathBuf},
 };
 
@@ -35,7 +36,7 @@ use crate::views::{
         set_path_overlay,
     },
     path_scale::ScalePlacement,
-    png_export::{MAX_SCALE, write_cropped_png, write_uncropped_png},
+    png_export::{DEFAULT_SCALE, MAX_SCALE, write_cropped_png, write_uncropped_png},
 };
 
 /// Why a session operation failed, split the way bindings report it: a bad argument is a
@@ -740,6 +741,29 @@ pub fn validated_png_scale(scale: usize) -> Result<usize, GraphSessionError> {
     }
 }
 
+/// The text sizes a widget can be drawn at, in logical pixels: below this range the text is
+/// unreadable, above it hardly any of the graph fits.
+const FONT_SIZES: RangeInclusive<f32> = 8.0..=24.0;
+
+/// Reject a font size a widget should not be drawn at.
+pub fn validated_font_size(font_size: f32) -> Result<f32, GraphSessionError> {
+    if FONT_SIZES.contains(&font_size) {
+        Ok(font_size)
+    } else {
+        Err(GraphSessionError::invalid(format!(
+            "font_size must be between {} and {} pixels, got {font_size}",
+            FONT_SIZES.start(),
+            FONT_SIZES.end()
+        )))
+    }
+}
+
+/// How the interactive viewport is rasterized for text of `font_size` logical pixels.
+fn viewport_config(font_size: f32) -> Result<RasterConfig, GraphSessionError> {
+    let font_size = validated_font_size(font_size)?;
+    Ok(RasterConfig::default().with_font_size(font_size, DEFAULT_SCALE))
+}
+
 /// One clickable cell of the last rendered viewport, for the browser's hover and click mapping.
 #[derive(Serialize)]
 struct HitRegion {
@@ -881,11 +905,31 @@ impl GraphSession {
     /// the image is the graph alone, cropped to its content.
     pub fn render_png(
         &mut self,
-        (cols, rows): (u16, u16),
+        size: (u16, u16),
         full_viewport: bool,
         scale: usize,
     ) -> Result<Vec<u8>, GraphSessionError> {
         let scale = validated_png_scale(scale)?;
+        let config = RasterConfig::default().with_scale(scale);
+        self.render_png_with(size, full_viewport, config)
+    }
+
+    /// Rasterize the interactive viewport, header included, with text of `font_size` logical
+    /// pixels. Its cells measure [`Self::viewport_cell_size`].
+    pub fn render_viewport_png(
+        &mut self,
+        size: (u16, u16),
+        font_size: f32,
+    ) -> Result<Vec<u8>, GraphSessionError> {
+        self.render_png_with(size, true, viewport_config(font_size)?)
+    }
+
+    fn render_png_with(
+        &mut self,
+        (cols, rows): (u16, u16),
+        full_viewport: bool,
+        config: RasterConfig,
+    ) -> Result<Vec<u8>, GraphSessionError> {
         let controller = &mut self.active()?.controller;
         let previous_layout_mode = controller.view_state().layout_mode;
         let previous_placement = controller.scale_placement();
@@ -906,9 +950,14 @@ impl GraphSession {
         let buffer = buffer_result?;
         let mut bytes = Vec::new();
         let write_result = if full_viewport {
-            write_uncropped_png(&buffer, controller.overlay_primitives(), scale, &mut bytes)
+            write_uncropped_png(&buffer, controller.overlay_primitives(), config, &mut bytes)
         } else {
-            write_cropped_png(&buffer, controller.overlay_primitives(), scale, &mut bytes)
+            write_cropped_png(
+                &buffer,
+                controller.overlay_primitives(),
+                config.scale,
+                &mut bytes,
+            )
         };
         write_result.map_err(operation_error)?;
         Ok(bytes)
@@ -940,6 +989,12 @@ impl GraphSession {
     /// cells `s` times this size in image pixels.
     pub fn png_cell_size() -> (usize, usize) {
         RasterConfig::default().logical_cell_size()
+    }
+
+    /// The size in image pixels of a cell [`Self::render_viewport_png`] draws.
+    pub fn viewport_cell_size(font_size: f32) -> Result<(usize, usize), GraphSessionError> {
+        let config = viewport_config(font_size)?;
+        Ok((config.cell_width, config.cell_height))
     }
 
     /// The exact canvas color of the native PNG renderer, as `#rrggbb`.
@@ -1059,6 +1114,26 @@ mod tests {
             .expect("should render at scale 2");
 
         assert_eq!(png_width(&doubled), 2 * png_width(&single));
+    }
+
+    #[test]
+    fn test_render_viewport_png_is_as_wide_as_its_cells() {
+        let (_context, mut session) = session_with_one_page();
+
+        for font_size in [8.0, 13.0, 24.0] {
+            let (cell_width, _) =
+                GraphSession::viewport_cell_size(font_size).expect("should accept the font size");
+            let bytes = session
+                .render_viewport_png((40, 12), font_size)
+                .expect("should render the viewport");
+            assert_eq!(png_width(&bytes) as usize, 40 * cell_width);
+        }
+        for font_size in [0.0, 7.9, 24.1, f32::NAN] {
+            assert!(matches!(
+                session.render_viewport_png((40, 12), font_size),
+                Err(GraphSessionError::InvalidArgument(_))
+            ));
+        }
     }
 
     #[test]

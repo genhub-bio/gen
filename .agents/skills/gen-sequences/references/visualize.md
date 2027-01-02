@@ -3,15 +3,16 @@
 ## Plotting
 
 ```text
-graph.plot(rows=None, cols=None, detail=None, colors=None, show_history=False, align_path=True, *, renderer=None, go_to=None, scale=2)
-sample.plot(rows=None, cols=None, colors=None, show_history=False, align_path=True, *, renderer=None, go_to=None, scale=2)
+graph.plot(rows=None, cols=None, detail=None, colors=None, show_history=False, align_path=True, *, renderer=None, go_to=None, font_size=13)
+sample.plot(rows=None, cols=None, colors=None, show_history=False, align_path=True, *, renderer=None, go_to=None, font_size=13)
 ```
 
-Use `go_to=` to move to a target before rendering. For PNG output, `scale` accepts
-integers from 1 to 8. Only graph plots take `detail`.
+Use `go_to=` to move to a target before rendering. Only graph plots take `detail`.
 
 ```python
-widget = graph.plot(renderer="text", rows=20, cols=100, align_path=True, show_history=False)
+graph.plot()                                  # widget in a notebook cell: no rows or cols
+graph.plot(renderer="image").save_png("plot.png")
+widget = graph.plot(renderer="text", rows=20, cols=100)   # characters
 widget.show(locus, color="cyan")    # each returns the widget
 widget.go_to(locus.start)
 widget.refresh()
@@ -22,6 +23,18 @@ widget.hide_labels().show_labels()   # annotation names at normal zoom
 widget.scroll_left().scroll_right().scroll_up().scroll_down()
 print(widget)   # text rendering
 ```
+
+Do not pass `rows` or `cols` for the notebook widget. It fills the width of the cell, with its
+controls in view. Use these instead:
+
+- To show more of the graph, use `graph.plot(detail="compact")` or `"minimal"`; `sample.plot()` has
+  no `detail`, so call `.zoom_out()` on its widget instead. After that, use a smaller `font_size` (8
+  to 24 pixels, default 13).
+- To show a particular place, use `go_to=target`.
+
+`rows` and `cols` are for text, where they are its size in characters (default 24 by 60), and for
+images, where they are the canvas before blank space is cropped (default 400 by 400). Raise `cols`
+for an image only when a large graph is cut off at the right. `font_size` has no effect on either.
 
 `align_path` (default `True`) lays the current path
 out as one straight row with variation branching above and below; the current path is the one
@@ -39,8 +52,7 @@ elsewhere. Name one when it matters:
 
 - `renderer="text"` returns a `TextGraphWidget` to print. Use it to read a graph yourself.
 - `renderer="image"` returns an in-memory `PngImage`; `save_png(path)` writes it, and it displays
-  as the last expression in a notebook cell. It uses the plot dimensions as its render canvas,
-  then trims blank space. For a sample it shows the first graph.
+  as the last expression in a notebook cell. For a sample it shows the first graph.
 - `renderer="widget"` returns the interactive `GraphWidget`. It needs a live
   Jupyter kernel and the `jupyter` extra, and raises an error elsewhere. Use it in notebook cells
   written for a person. Its text output does not contain the graph, so to inspect a graph while
@@ -72,7 +84,7 @@ the top-level `gen` namespace.
   while names are hidden, so you can find a feature by its highlight.
 - Also on both widgets: `clear_highlights()`, `show_path(color=None)`, `hide_path()`,
   `show_track(name)`, `hide_track(name)`, `.tracks`, `hide_all_tracks()`,
-  and `save_png(path, *, cols=None, rows=None, scale=None)` to write the view to a PNG
+  and `save_png(path, *, cols=None, rows=None)` to write the view to a PNG
   (no Jupyter needed; `gen view <graph> --sample <s> --png out.png` does the same from the CLI).
   `handle_click(col, row)` returns a boolean indicating whether a node was hit.
   Persist annotations through the graph API
@@ -89,17 +101,13 @@ your own interpreting what the graph shows.
 
 ### As an image
 
-Use `widget.save_png("plot.png", cols=120, rows=30)` when the user wants a file (a figure for
-a document, slide or README), or when you can view or attach images. It needs no Jupyter
-dependencies and trims blank space around the graph. Omitted `cols` and `rows` use the widget's
-viewport size; larger values show more content without padding the image. It renders the same
-view as the widget, so pass `show_history=True` to `plot()` first if the image should include
-dimmed alternates and dashed edges. `save_png` returns `None`; finish navigation before calling it.
-Use `graph.plot(renderer="image", rows=30, cols=120)` for an image without navigating first.
-`graph.plot()`, `sample.plot()` and `gen view --png` draw at scale 2, which stays sharp on a
-high-density screen or scaled down in a document.
-From the shell, `gen view <graph> --sample <s> --png out.png` does the same. Keep the text frame
-for answers in chat.
+Use `graph.plot(renderer="image").save_png("plot.png")` when the user wants a file (a figure for
+a document, slide or README), or when you can view or attach images. It takes the same options as
+any plot, such as `detail`, `go_to` and `show_history=True` for dimmed alternates and dashed edges.
+It needs no Jupyter packages, crops blank space and is sharp on high-density screens.
+From the shell, `gen view <graph> --sample <s> --png out.png` does the same. To keep highlights from
+`show()`, finish navigating and call `widget.save_png("view.png")`, which writes just the current view
+and returns `None`. Keep the text frame for answers in chat.
 
 ## Mistakes to avoid
 
@@ -107,3 +115,5 @@ for answers in chat.
 - Calling `print(widget)` before `refresh()` after graph edits and showing a stale frame.
 - Describing `print(graph)` or `print(sample)` as "the plot".
 - Pasting a text frame when the user asked for an image or file; use `save_png`.
+- Passing `rows` or `cols` to fit more of the graph in the widget. It already fills the cell; change
+  `detail` (`zoom_out()` for a sample), `font_size` or `go_to`.

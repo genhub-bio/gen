@@ -26,7 +26,9 @@ def plot_combinations(graph):
         "compose_skip_both": [skip_left, skip_right],
     }
     loci = graph.compose_many(list(selections.values()))
-    widget = graph.plot(renderer="text", detail="full", rows=32, cols=160).hide_path()
+    widget = graph.plot(
+        renderer="text", detail="full", rows=32, cols=160, align_path=False
+    ).hide_path()
     for name, locus in zip(selections, loci, strict=True):
         # Recenter on the same reference after highlighting each walk.
         widget.clear_highlights().show(locus, color="cyan").go_to(reference)

@@ -726,6 +726,187 @@ fn test_aligned_circular_bubble_keeps_return_edge_straight() {
     insta::assert_snapshot!("centered_circular_bubble", snapshot);
 }
 
+/// Five fully connected layers of 1, 3, 3, 2 and 1 nodes, numbered layer by layer: `0`, `1..=3`,
+/// `4..=6`, `7..=8`, `9`. Every interior node forks and merges, so no branch is a simple chain.
+#[cfg(test)]
+fn fully_connected_layers() -> (MockDomainGraph, Vec<Vec<NodeIndex>>) {
+    let mut domain_graph = MockDomainGraph::new();
+    let layers: Vec<Vec<NodeIndex>> = [1, 3, 3, 2, 1]
+        .into_iter()
+        .map(|width| (0..width).map(|_| domain_graph.add_node(())).collect())
+        .collect();
+    for pair in layers.windows(2) {
+        for &source in &pair[0] {
+            for &target in &pair[1] {
+                domain_graph.add_edge(source, target, ());
+            }
+        }
+    }
+    (domain_graph, layers)
+}
+
+/// Sugiyama puts the aligned nodes `1`, `6` and `7` at different positions in their layers. The
+/// other nodes of every layer should still end up above the aligned path instead of snaking
+/// around it.
+#[test]
+fn test_aligned_path_keeps_fully_connected_layers_above_it() {
+    let (domain_graph, layers) = fully_connected_layers();
+
+    let snapshot = snapshot_engine_with(
+        &mut LayoutEngine::new(domain_graph),
+        80,
+        24,
+        AlignedSizer {
+            aligned_nodes: vec![
+                layers[0][0],
+                layers[1][0],
+                layers[2][2],
+                layers[3][0],
+                layers[4][0],
+            ],
+        },
+        TestRenderers::debug(),
+        FrameOptions::default(),
+    );
+
+    insta::assert_snapshot!("aligned_path_fully_connected_layers", snapshot);
+}
+
+/// The edge that closes the circle runs below the aligned path, not between it and the other nodes.
+#[test]
+fn test_aligned_path_keeps_return_edge_below_it() {
+    let (mut domain_graph, layers) = fully_connected_layers();
+    domain_graph.add_edge(layers[4][0], layers[0][0], ());
+
+    let snapshot = snapshot_engine_with(
+        &mut engine_with_order_hint(domain_graph, index_order),
+        80,
+        24,
+        AlignedSizer {
+            aligned_nodes: vec![
+                layers[0][0],
+                layers[1][0],
+                layers[2][2],
+                layers[3][0],
+                layers[4][0],
+            ],
+        },
+        TestRenderers::debug(),
+        FrameOptions::default(),
+    );
+
+    insta::assert_snapshot!("aligned_path_circular_fully_connected_layers", snapshot);
+}
+
+/// Draw `edges` over nodes `0..node_count` laid out in index order, with `path` aligned.
+#[cfg(test)]
+fn snapshot_aligned_path(node_count: usize, edges: &[(usize, usize)], path: &[usize]) -> String {
+    let mut domain_graph = MockDomainGraph::new();
+    for _ in 0..node_count {
+        domain_graph.add_node(());
+    }
+    for &(source, target) in edges {
+        domain_graph.add_edge(NodeIndex::new(source), NodeIndex::new(target), ());
+    }
+    snapshot_engine_with(
+        &mut engine_with_order_hint(domain_graph, index_order),
+        80,
+        24,
+        AlignedSizer {
+            aligned_nodes: path.iter().map(|&index| NodeIndex::new(index)).collect(),
+        },
+        TestRenderers::debug(),
+        FrameOptions::default(),
+    )
+}
+
+/// A combinatorial library after an edit split the path's part in the third layer into `4 -> 5`.
+/// The alternative part `6` is one layer shorter, so its edges to `7` and `8` pass node `5`; they
+/// should run above it instead of dipping under the path and back.
+#[test]
+fn test_aligned_path_keeps_edges_of_shorter_branch_above_it() {
+    let edges = [
+        (0, 1),
+        (0, 2),
+        (0, 3),
+        (1, 4),
+        (2, 4),
+        (3, 4),
+        (1, 6),
+        (2, 6),
+        (3, 6),
+        (4, 5),
+        (5, 7),
+        (5, 8),
+        (6, 7),
+        (6, 8),
+        (7, 9),
+        (8, 9),
+    ];
+
+    let snapshot = snapshot_aligned_path(10, &edges, &[0, 1, 4, 5, 7, 9]);
+
+    insta::assert_snapshot!("aligned_path_shorter_branch", snapshot);
+}
+
+/// The edge `0 -> 5` leaves the path for a node off it several layers later and runs above the path
+/// all the way.
+#[test]
+fn test_aligned_path_keeps_long_edge_to_variant_above_it() {
+    let edges = [
+        (0, 1),
+        (0, 2),
+        (1, 3),
+        (2, 3),
+        (3, 4),
+        (3, 5),
+        (4, 6),
+        (5, 6),
+        (0, 5),
+    ];
+
+    let snapshot = snapshot_aligned_path(7, &edges, &[0, 1, 3, 4, 6]);
+
+    insta::assert_snapshot!("aligned_path_long_edge_to_variant", snapshot);
+}
+
+/// The edge `4 -> 0` closes a cycle from a node off the path and still returns below the path.
+#[test]
+fn test_aligned_path_keeps_return_edge_of_variant_below_it() {
+    let edges = [(0, 1), (1, 2), (2, 3), (3, 5), (2, 4), (4, 5), (4, 0)];
+
+    let snapshot = snapshot_aligned_path(6, &edges, &[0, 1, 2, 3, 5]);
+
+    insta::assert_snapshot!("aligned_path_return_edge_of_variant", snapshot);
+}
+
+/// The loopback `8 -> 1` is nested inside `9 -> 2`, which spans one layer more, and should run
+/// between it and the path without crossing it.
+#[test]
+fn test_aligned_path_nests_loopbacks_below_it() {
+    let edges = [
+        (0, 2),
+        (2, 3),
+        (3, 4),
+        (4, 5),
+        (5, 7),
+        (7, 8),
+        (8, 10),
+        (0, 1),
+        (1, 4),
+        (5, 6),
+        (6, 7),
+        (8, 9),
+        (9, 10),
+        (8, 1),
+        (9, 2),
+    ];
+
+    let snapshot = snapshot_aligned_path(11, &edges, &[0, 2, 3, 4, 5, 7, 8, 10]);
+
+    insta::assert_snapshot!("aligned_path_nested_loopbacks", snapshot);
+}
+
 #[test]
 fn test_window_chain_long_spanning_edge() {
     let _ = env_logger::try_init();

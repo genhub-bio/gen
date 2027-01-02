@@ -929,9 +929,15 @@ The widget and the text drawing share methods such as `go_to()`, `show()`, zoom,
 highlight controls, and annotation-track visibility. Plot options include viewport size,
 annotation colors, graph detail, whether to show edit history (`show_history`), and whether to lay the current path
 out as one straight row (`align_path`, on by default; `align_path=False` restores the centered layout).
-In a live notebook, omitting both `rows` and `cols` makes the widget fill the available output
-width and choose a height near a 16:9 aspect ratio. Passing either dimension keeps the specified
-viewport size fixed.
+
+| Size option | Widget | Text | Image |
+| --- | --- | --- | --- |
+| `font_size` (8 to 24 pixels, default 13) | smaller text fits more of the graph | ignored | ignored |
+| `cols` | widest the widget may get; it otherwise fills the notebook cell, and never exceeds it | width, default 60 | canvas width before cropping, default 400 |
+| `rows` | height; otherwise near a 16:9 aspect ratio | height, default 24 | canvas height before cropping, default 400 |
+
+To see more of a graph in the widget, lower `detail` or `font_size`, or move with `go_to`; leave `rows`
+and `cols` alone.
 
 `plot(go_to=target)` navigates before returning, with any renderer, using the same target types as widget navigation.
 
@@ -941,19 +947,12 @@ the middle of a locus or annotation; `center=False` places its start against the
 and `show` highlights it in the theme's highlight color unless `color` is given. They also expose zoom (minimal, normal with annotation names hidden, normal with names shown, full sequence), `show_labels()` and `hide_labels()` for annotation names at normal zoom (plots open with names shown; the full-sequence view always shows them), scrolling,
 page navigation, refresh, highlight clearing, cursor visibility (`hide_cursor()`, `show_cursor()`), path visibility, and annotation-track controls such
 as `show_track(name)`, `hide_track(name)`, `hide_all_tracks()`, and `tracks`.
-`save_png(path, cols=None, rows=None, scale=None)` writes the current view to a PNG file and works without
-the `jupyter` extra. Each omitted dimension uses the widget's current viewport size; either can
-be increased independently to capture more of the graph. Blank space is trimmed to a one-cell
-margin. PNG cells measure 10 × 22 pixels times `scale` (1 to 8), with smooth Bézier edges.
-`save_png` defaults to the widget's scale, which `plot(scale=...)` sets; it defaults to 2.
-A scaled PNG has the same layout on more pixels,
-and notebooks and the interactive widget show it at its logical size, which is sharper on
-high-density screens.
-`plot(renderer="image")` instead returns a displayable PNG in memory without writing a
-file, using the plot dimensions as its render canvas and the same trimming. When `cols` or `rows`
-is omitted it defaults to a 400x24-cell canvas (the interactive widget defaults to 60x12): the
-wider canvas captures more graph, and trimming removes the unused margin. For a sample, it
-renders the first sequence graph.
+`save_png(path, cols=None, rows=None)` writes the current view to a PNG file, with its highlights, and
+works without the `jupyter` extra. Each omitted dimension uses the widget's current viewport size.
+To write more of the graph than the view shows, use `plot(renderer="image").save_png(path)`, which
+lays out as much as its canvas holds. For a sample, it renders the first sequence graph.
+PNGs are cropped to a one-cell margin and drawn at twice the screen resolution with smooth Bézier
+edges, and notebooks show them at their logical size.
 
 ## 10. Common value types
 

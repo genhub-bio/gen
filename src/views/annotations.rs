@@ -72,8 +72,9 @@ fn clip_segments_to_graph(
     graph: &DiGraphMap<GraphNode, impl Sized>,
 ) -> Vec<AnnotationSegment> {
     let mut clipped = Vec::new();
-    for node in graph.nodes() {
-        for segment in accession_segments {
+    for segment in accession_segments {
+        let fragment_start = clipped.len();
+        for node in graph.nodes() {
             if segment.node_id != node.node_id {
                 continue;
             }
@@ -91,6 +92,8 @@ fn clip_segments_to_graph(
                 strand: segment.strand,
             });
         }
+        // Parts are listed along the forward strand, whichever strand the feature is on.
+        clipped[fragment_start..].sort_by_key(|fragment| fragment.range.start);
     }
     clipped
 }
@@ -206,7 +209,12 @@ fn build_annotation_spans(
 ) -> Vec<AnnotationSpan> {
     segments_by_feature
         .into_iter()
-        .map(|(FeatureKey { name, feature_type }, segments)| {
+        .map(|(FeatureKey { name, feature_type }, mut segments)| {
+            // File line order is arbitrary. Only neighbouring parts on one node share
+            // coordinates, so order within those runs and leave the rest as listed.
+            for run in segments.chunk_by_mut(|left, right| left.node_id == right.node_id) {
+                run.sort_by_key(|segment| segment.range.start);
+            }
             let id = match &feature_type {
                 Some(feature_type) => format!("{track_label}:{name}:{feature_type}"),
                 None => format!("{track_label}:{name}"),
@@ -991,10 +999,10 @@ mod tests {
 
     use super::{
         AnnotationCoordinateIndex, AnnotationFileTrackRequest, AnnotationGroupTrackRequest,
-        annotation_index_is_coordinate_index, coordinate_index_path, is_hidden_feature,
-        load_annotation_file_track, load_annotation_index, load_annotations_for_group,
-        load_indexed_annotation_bytes, parse_translated_bed, parse_translated_gff,
-        remote_annotation_cache_path,
+        annotation_index_is_coordinate_index, clip_segments_to_graph, coordinate_index_path,
+        is_hidden_feature, load_annotation_file_track, load_annotation_index,
+        load_annotations_for_group, load_indexed_annotation_bytes, parse_translated_bed,
+        parse_translated_gff, remote_annotation_cache_path,
     };
     use crate::{
         graphs::combinatorial_library::parse_library,
@@ -1133,20 +1141,48 @@ mod tests {
         assert_eq!(spans[0].segments[0].strand, Strand::Reverse);
     }
 
+    #[test]
+    fn test_parse_translated_gff_orders_neighbouring_parts_on_a_node() {
+        let first = HashId::convert_str("node-1");
+        let second = HashId::convert_str("node-2");
+        let line = |node_id: HashId, start: i64, end: i64| {
+            format!("{node_id}\t.\tCDS\t{start}\t{end}\t.\t-\t0\tName=cds\n")
+        };
+        let gff = [
+            line(first, 41, 50),
+            line(first, 6, 20),
+            line(second, 1, 10),
+            line(first, 71, 90),
+        ]
+        .concat();
+        let spans = parse_translated_gff(
+            Cursor::new(gff),
+            &HashSet::from([first, second]),
+            "gff",
+            HashMap::new(),
+        );
+
+        let listed = spans[0]
+            .segments
+            .iter()
+            .map(|segment| (segment.node_id, segment.range.start))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            listed,
+            vec![(first, 5), (first, 40), (second, 0), (first, 70)]
+        );
+    }
+
     /// A node that gets split by a later edit (e.g. a library insertion in the middle)
     /// should keep every surviving fragment of an annotation that used to cover the
     /// whole thing, with a gap over whatever unrelated sequence was spliced in.
     #[test]
     fn test_clip_segments_to_graph_leaves_a_gap_over_an_inserted_block() {
-        use gen_graph::{GenGraph, GraphNode};
-
-        use super::clip_segments_to_graph;
-
         let original_node_id = HashId::convert_str("original");
         let inserted_node_id = HashId::convert_str("inserted");
 
         // The annotation was created before the split, covering the whole original node.
-        let accession_segments = vec![AnnotationSegment {
+        let mut accession_segments = [AnnotationSegment {
             node_id: original_node_id,
             range: Range {
                 start: 0,
@@ -1174,8 +1210,7 @@ mod tests {
             sequence_end: 2686,
         });
 
-        let mut segments = clip_segments_to_graph(&accession_segments, &graph);
-        segments.sort_by_key(|s| s.range.start);
+        let segments = clip_segments_to_graph(&accession_segments, &graph);
 
         assert_eq!(segments.len(), 2, "no segment over the inserted block");
         assert_eq!(segments[0].node_id, original_node_id);
@@ -1184,6 +1219,14 @@ mod tests {
         assert_eq!(segments[1].node_id, original_node_id);
         assert_eq!(segments[1].range.start, 483);
         assert_eq!(segments[1].range.end, 2686);
+
+        accession_segments[0].strand = Strand::Reverse;
+        let reverse = clip_segments_to_graph(&accession_segments, &graph);
+        assert_eq!(
+            (reverse[0].range.start, reverse[1].range.start),
+            (0, 483),
+            "strand should not change the order parts are listed in"
+        );
     }
 
     /// pUC19's `source 1..2686` feature describes the whole record and is hidden by its type,

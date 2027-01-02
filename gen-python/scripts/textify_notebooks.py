@@ -1,5 +1,5 @@
-"""Execute example notebooks and keep their graphs as images or text, since the interactive widgets
-do not work in a saved notebook. Per-run details are stripped so re-running leaves them unchanged."""
+"""Execute example notebooks with text graph output, and strip images and per-run details so
+re-running leaves them unchanged."""
 
 from __future__ import annotations
 
@@ -12,9 +12,6 @@ import tempfile
 from pathlib import Path
 
 import nbformat
-
-WIDGET_MIME_TYPE = "application/vnd.jupyter.widget-view+json"
-IMAGE_NOTE = "[This output is a {format} image, stripped from the saved notebook. Run the cell to see it.]"
 
 PYTHON_DIR = Path(__file__).resolve().parent.parent
 EXAMPLES_DIR = PYTHON_DIR / "examples"
@@ -42,38 +39,8 @@ def merge_adjacent_streams(
     return merged
 
 
-def keep_images_of_widgets(notebook: nbformat.NotebookNode) -> None:
-    """Drop the live view of each widget, leaving the image that its output also holds."""
-    for cell in notebook.cells:
-        for output in cell.get("outputs", []):
-            output.get("data", {}).pop(WIDGET_MIME_TYPE, None)
-
-
-def strip_images(notebook: nbformat.NotebookNode) -> int:
-    """Replace every image a cell produced with a note, and return how many there were.
-
-    Some cells ask for an image whatever the default renderer is, or draw one with another library.
-    Images pasted into markdown cells are part of the text and stay.
-    """
-    stripped = 0
-    for cell in notebook.cells:
-        for output in cell.get("outputs", []):
-            data = output.get("data", {})
-            images = [kind for kind in data if kind.startswith("image/")]
-            if not images:
-                continue
-            for kind in images:
-                del data[kind]
-                output.metadata.pop(kind, None)
-            image_format = images[0].removeprefix("image/").split("+")[0].upper()
-            data["text/plain"] = IMAGE_NOTE.format(format=image_format)
-            stripped += 1
-    return stripped
-
-
 def normalize_notebook(notebook: nbformat.NotebookNode, execution_temp: Path) -> None:
     """Remove execution timestamps and normalize machine-specific output paths."""
-    notebook.metadata.pop("widgets", None)
     replacements = (
         (
             re.compile(rf"{re.escape(str(execution_temp))}/[^/\s\"']+"),
@@ -117,30 +84,67 @@ def clear_notebook(path: Path) -> None:
     nbformat.write(notebook, path)
 
 
+def is_graphical(mime_type: str) -> bool:
+    return (
+        mime_type.startswith("image/")
+        or mime_type == "application/vnd.jupyter.widget-view+json"
+    )
+
+
+def has_graphical_output(notebook: nbformat.NotebookNode) -> bool:
+    return any(
+        is_graphical(mime_type)
+        for cell in notebook.cells
+        for output in cell.get("outputs", [])
+        for mime_type in output.get("data", {})
+    )
+
+
+def strip_graphical_outputs(notebook: nbformat.NotebookNode) -> int:
+    """Remove images and widgets from the outputs, and return how many outputs had one.
+
+    The text beside an image stays, such as `PngImage(51234 bytes)`, so that a reviewer can see
+    that the cell draws something.
+    """
+    notebook.metadata.pop("widgets", None)
+    stripped = 0
+    for cell in notebook.cells:
+        if cell.cell_type != "code":
+            continue
+        kept = []
+        for output in cell.outputs:
+            graphical = [
+                mime_type
+                for mime_type in output.get("data", {})
+                if is_graphical(mime_type)
+            ]
+            for mime_type in graphical:
+                del output.data[mime_type]
+                output.metadata.pop(mime_type, None)
+            stripped += bool(graphical)
+            if output.get("data") or not graphical:
+                kept.append(output)
+        cell.outputs = kept
+    return stripped
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--if-graphical", action="store_true")
     parser.add_argument(
         "--timeout",
         type=int,
         default=DEFAULT_NOTEBOOK_TIMEOUT_SECONDS,
         help="seconds a notebook may take end to end before its outputs are cleared instead",
     )
-    parser.add_argument(
-        "--renderer",
-        choices=("image", "text"),
-        default="image",
-        help="how to save graphs; text also strips every other image, which keeps the notebooks small",
-    )
     parser.add_argument("notebooks", nargs="*")
     arguments = parser.parse_args()
 
     filenames = arguments.notebooks or sorted(EXAMPLES_DIR.glob("*.ipynb"))
     environment = os.environ.copy()
-    # Notebooks chain calls onto their plots, which an image does not support. So images come from
-    # the widget's own output, and only text needs a different renderer.
-    environment["GEN_PLOT_RENDERER"] = (
-        "text" if arguments.renderer == "text" else "widget"
-    )
+    environment["GEN_PLOT_RENDERER"] = "text"
+    # Figures are stripped from the result, so matplotlib needs no display.
+    environment["MPLBACKEND"] = "Agg"
     environment["PYTHONPATH"] = os.pathsep.join(
         filter(None, (str(PYTHON_DIR / "python"), environment.get("PYTHONPATH")))
     )
@@ -153,7 +157,13 @@ def main() -> int:
         if path.parent != EXAMPLES_DIR or path.suffix != ".ipynb" or not path.is_file():
             parser.error(f"Expected an example notebook: {filename}")
 
-        print(f"Executing {path.name} with {arguments.renderer} graphs ...", flush=True)
+        if arguments.if_graphical and not has_graphical_output(
+            nbformat.read(path, as_version=4)
+        ):
+            print(f"Skipping {path.name}: no embedded graphical output", flush=True)
+            continue
+
+        print(f"Executing {path.name} with text graph output ...", flush=True)
         # Publish only the normalized notebook after execution and validation succeed.
         with tempfile.TemporaryDirectory() as staging_directory:
             staging = Path(staging_directory).resolve()
@@ -190,9 +200,12 @@ def main() -> int:
             if result.returncode:
                 return result.returncode
             executed = nbformat.read(staging / path.name, as_version=4)
-            keep_images_of_widgets(executed)
-            if arguments.renderer == "text" and (stripped := strip_images(executed)):
-                print(f"Stripped {stripped} images from {path.name}", flush=True)
+            stripped = strip_graphical_outputs(executed)
+            if stripped:
+                print(
+                    f"Stripped {stripped} graphical outputs from {path.name}",
+                    flush=True,
+                )
             normalize_notebook(executed, execution_temp)
         nbformat.write(executed, path)
     return 0

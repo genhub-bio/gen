@@ -6,6 +6,8 @@ use crate::theme::current_theme;
 /// converted to cells with.
 pub(crate) const LOGICAL_CELL_WIDTH: usize = 10;
 pub(crate) const LOGICAL_CELL_HEIGHT: usize = 22;
+/// The bundled font's advance, as a fraction of its size.
+const FONT_ADVANCE: f32 = 0.6;
 
 /// Pixel cell dimensions, scale and colors used by the pixel overlay, both when it is shown
 /// through terminal graphics and when it is written into a PNG. Sizes are in pixels of the
@@ -56,6 +58,22 @@ impl RasterConfig {
         }
     }
 
+    /// This config with cells that hold text of `font_size` logical pixels, drawn at `scale`
+    /// image pixels per logical pixel. The height follows from the rounded width, because the
+    /// font fits a cell of these proportions exactly and any slack would show as gaps between
+    /// adjacent box drawing characters. A cell is a whole number of image pixels but not always
+    /// of logical ones: at scale 2 it can be 17.5 logical pixels tall.
+    pub fn with_font_size(self, font_size: f32, scale: usize) -> Self {
+        let scale = scale.max(1);
+        let cell_width = (font_size * FONT_ADVANCE * scale as f32).round().max(1.0) as usize;
+        Self {
+            cell_width,
+            cell_height: cell_width * LOGICAL_CELL_HEIGHT / LOGICAL_CELL_WIDTH,
+            scale,
+            ..self
+        }
+    }
+
     /// The cell size in logical pixels, which does not change with the scale. A viewer maps
     /// pointer positions to cells with it.
     pub fn logical_cell_size(&self) -> (usize, usize) {
@@ -87,5 +105,20 @@ pub fn color_to_rgb(color: Color, default: [u8; 3]) -> [u8; 3] {
         Color::White => [255, 255, 255],
         Color::Rgb(red, green, blue) => [red, green, blue],
         Color::Indexed(_) => default,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::raster_config::RasterConfig;
+
+    #[test]
+    fn test_with_font_size_keeps_the_proportions_of_the_font() {
+        for (font_size, cell) in [(8.0, (10, 22)), (13.0, (16, 35)), (24.0, (29, 63))] {
+            let config = RasterConfig::default().with_font_size(font_size, 2);
+
+            assert_eq!((config.cell_width, config.cell_height), cell);
+            assert_eq!(config.scale, 2);
+        }
     }
 }

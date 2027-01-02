@@ -580,8 +580,8 @@ cd gen-python && make test           # all three
 - `"image"` returns a PNG image in memory; `save_png(path)` writes it to a file.
 
 The environment variable `GEN_PLOT_RENDERER` sets the renderer of calls that do not name one.
-`make notebook-freeze RENDERER=text` uses it to save the example notebooks with text drawings, and
-replaces any other image in their outputs with a short note.
+`make notebook-textify` uses it to save the example notebooks with text drawings, and strips any
+images from their outputs.
 
 In a notebook, the text stored next to a widget only says which renderers to use. Call
 `plot(renderer="text")` to read the graph there.
@@ -604,24 +604,22 @@ The text and notebook widgets have the same methods:
   widget.
 - All of the above mutate the widget in place and re-render; `print(widget)`
   afterward to see the effect.
-- `widget.save_png("plot.png", cols=120, rows=30)`: write the current view to
-  a PNG. Works without `gen[jupyter]`; each omitted dimension uses the widget's
-  current viewport size. Set either dimension independently to capture more of
-  the graph. Dimensions are measured in terminal cells (10 by 22 pixels each, times
-  `scale`). Blank rows and columns are trimmed, leaving a one-cell margin. `scale`
-  (1 to 8) defaults to the widget's scale, which `plot(scale=...)` sets for the widget
-  and its in-memory PNGs: `sg.plot()` and `sample.plot()` use 2, which is sharp on
-  high-density screens.
+- `widget.save_png("plot.png")`: write the current view, with its highlights, to a PNG. Works
+  without `gen[jupyter]`. Blank space is cropped. `cols` and `rows` change the size of the canvas,
+  in text cells, from that of the widget.
+- `sg.plot(font_size=10)`: smaller text (8 to 24 pixels, default 13) fits more of the graph in the
+  notebook widget, which fills the width of the cell. Prefer this, `detail` and `go_to` to `rows`
+  and `cols`, which are mainly for text and images.
 - `sg.plot(go_to=target)` / `sample.plot(go_to=target)`: navigate before displaying.
   Accepts the same `Position`, `SuperPosition`, `Locus`, and `Annotation` targets as
   `widget.go_to()`, with any renderer. For example,
   `sg.plot(renderer="image", go_to=sg.region("chr1:900-920"))`.
-- `sg.plot(renderer="image", rows=30, cols=120)`: return an in-memory PNG image
-  that displays as the last expression in a notebook cell, without writing a file.
-  `rows` and `cols` set its render canvas; blank space is trimmed as with `save_png`.
+- `sg.plot(renderer="image")`: return an in-memory PNG image that displays as the last
+  expression in a notebook cell, without writing a file. It is drawn on a canvas of 400 by 400
+  text cells and cropped; raise `cols` only when a large graph is cut off.
   `sample.plot(renderer="image")` renders its first sequence graph; its `go_to`
-  target should belong to that graph. PNG exports use smooth curves, while the
-  interactive/text views retain their terminal layout mode.
+  target should belong to that graph. PNG exports use smooth curves and twice the screen
+  resolution, while the text view retains its terminal layout mode.
 
 ```python
 import gen

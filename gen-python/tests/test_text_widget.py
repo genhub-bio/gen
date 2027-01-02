@@ -3,6 +3,7 @@
 import base64
 import contextlib
 import gc
+import inspect
 import json
 import os
 import pathlib
@@ -26,20 +27,17 @@ class FakeController:
     page_count = 1
     page_index = 0
 
-    def render_png(self, cols, rows, scale=1):
-        return b"\x89PNG" + f"{cols}x{rows}{self._scale_suffix(scale)}".encode()
+    def render_png(self, cols, rows):
+        return b"\x89PNG" + f"{cols}x{rows}".encode()
 
-    def render_png_viewport(self, cols, rows, scale=1):
-        return (
-            b"\x89PNG viewport " + f"{cols}x{rows}{self._scale_suffix(scale)}".encode()
-        )
+    def render_png_viewport(self, cols, rows, font_size):
+        return b"\x89PNG viewport " + f"{cols}x{rows}@{font_size:g}px".encode()
 
-    @staticmethod
-    def _scale_suffix(scale):
-        return "" if scale == 1 else f"@{scale}"
+    def png_cell_size(self, font_size):
+        return (16, 35) if font_size == 13 else (24, 53)
 
-    def png_cell_size(self):
-        return (12, 22)
+    def png_scale(self):
+        return 2
 
     def png_background_color(self):
         return "#1e1e2e"
@@ -107,99 +105,97 @@ class TextGraphWidgetTests(unittest.TestCase):
                     if isinstance(widget, jupyter_widget.GraphWidget):
                         widget.close()
 
-    def test_save_png_writes_controller_bytes_and_returns_none(self):
-        widget = text_widget.TextGraphWidget(FakeController(), cols=7, rows=3, scale=1)
-        with tempfile.TemporaryDirectory() as directory:
-            target = pathlib.Path(directory) / "plot.png"
-            self.assertIsNone(widget.save_png(target))
-            self.assertEqual(target.read_bytes(), b"\x89PNG7x3")
-            widget.save_png(target, rows=4)
-            self.assertEqual(target.read_bytes(), b"\x89PNG7x4")
-            widget.save_png(target, cols=9)
-            self.assertEqual(target.read_bytes(), b"\x89PNG9x3")
-            widget.save_png(target, cols=9, rows=4)
-            self.assertEqual(target.read_bytes(), b"\x89PNG9x4")
-
-    def test_jupyter_save_png_uses_widget_size_and_independent_overrides(self):
-        from gen import jupyter_widget
-
-        widget = jupyter_widget.GraphWidget(FakeController(), cols=7, rows=3, scale=1)
-        try:
-            with tempfile.TemporaryDirectory() as directory:
-                target = pathlib.Path(directory) / "plot.png"
-                self.assertIsNone(widget.save_png(target))
-                self.assertEqual(target.read_bytes(), b"\x89PNG7x3")
-                widget.save_png(target, rows=4)
-                self.assertEqual(target.read_bytes(), b"\x89PNG7x4")
-                widget.save_png(target, cols=9)
-                self.assertEqual(target.read_bytes(), b"\x89PNG9x3")
-        finally:
-            widget.close()
-
-    def test_jupyter_auto_size_updates_only_default_viewports(self):
-        from gen import jupyter_widget
-
-        automatic = jupyter_widget.GraphWidget(FakeController())
-        fixed = jupyter_widget.GraphWidget(FakeController(), cols=40)
-        try:
-            self.assertTrue(automatic.auto_size)
-            self.assertFalse(fixed.auto_size)
-            automatic._on_frontend_msg(
-                automatic, {"type": "resize", "cols": 80, "rows": 24}, []
-            )
-            fixed._on_frontend_msg(
-                fixed, {"type": "resize", "cols": 80, "rows": 24}, []
-            )
-            self.assertEqual((automatic.cols, automatic.rows), (80, 24))
-            self.assertEqual(automatic.frame["cols"], 80)
-            self.assertEqual((fixed.cols, fixed.rows), (40, 12))
-        finally:
-            automatic.close()
-            fixed.close()
-
-    def test_save_png_scale_defaults_to_the_widget_scale_and_can_be_overridden(self):
+    def test_save_png_uses_the_view_size_and_independent_overrides(self):
         from gen import jupyter_widget
 
         for widget_type in (text_widget.TextGraphWidget, jupyter_widget.GraphWidget):
-            with self.subTest(widget_type=widget_type.__name__):
-                widget = widget_type(FakeController(), cols=7, rows=3, scale=2)
-                try:
-                    with tempfile.TemporaryDirectory() as directory:
-                        target = pathlib.Path(directory) / "plot.png"
-                        widget.save_png(target)
-                        self.assertEqual(target.read_bytes(), b"\x89PNG7x3@2")
-                        widget.save_png(target, scale=3)
-                        self.assertEqual(target.read_bytes(), b"\x89PNG7x3@3")
-                        widget.save_png(target, scale=1)
-                        self.assertEqual(target.read_bytes(), b"\x89PNG7x3")
-                finally:
-                    if isinstance(widget, jupyter_widget.GraphWidget):
-                        widget.close()
+            with (
+                self.subTest(widget_type=widget_type.__name__),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                widget = widget_type(FakeController(), cols=7, rows=3)
+                if isinstance(widget, jupyter_widget.GraphWidget):
+                    self.addCleanup(widget.close)
+                target = pathlib.Path(directory) / "plot.png"
+                for size, expected in (
+                    ({}, b"7x3"),
+                    ({"rows": 4}, b"7x4"),
+                    ({"cols": 9}, b"9x3"),
+                    ({"cols": 9, "rows": 4}, b"9x4"),
+                ):
+                    self.assertIsNone(widget.save_png(target, **size))
+                    self.assertEqual(target.read_bytes(), b"\x89PNG" + expected)
 
-    def test_widgets_default_to_a_scale_of_two(self):
+    def test_jupyter_widget_fits_the_page_within_the_size_asked_for(self):
         from gen import jupyter_widget
 
-        text = text_widget.TextGraphWidget(FakeController(), cols=7, rows=3)
-        self.assertEqual(text.scale, 2)
-        widget = jupyter_widget.GraphWidget(FakeController(), cols=7, rows=3)
-        try:
-            self.assertEqual(widget.scale, 2)
-            self.assertEqual(widget.viewport_png, b"\x89PNG viewport 7x3@2")
-            self.assertEqual((widget.cell_width, widget.cell_height), (24, 44))
-        finally:
-            widget.close()
+        class DisplayedController(FakeController):
+            def clone_controller(self):
+                return self
 
-    def test_jupyter_widget_scale_syncs_physical_cell_size_and_rerenders(self):
+        class RecordedWidget(jupyter_widget.GraphWidget):
+            made = []
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.made.append(self)
+
+        def resize(widget, cols, rows):
+            widget._on_frontend_msg(
+                widget, {"type": "resize", "cols": cols, "rows": rows}, []
+            )
+            return (widget.cols, widget.rows)
+
+        for size, narrow, wide in (
+            ({}, (80, 20), (200, 50)),
+            ({"cols": 100}, (80, 20), (100, 25)),
+            ({"rows": 30}, (80, 30), (200, 30)),
+            ({"cols": 100, "rows": 30}, (80, 30), (100, 30)),
+        ):
+            with self.subTest(size=size):
+                RecordedWidget.made.clear()
+                widget = RecordedWidget(DisplayedController(), **size)
+                # Displaying opens a second widget, which has to keep to the same size.
+                with mock.patch("IPython.display.display"):
+                    widget._ipython_display_()
+                self.assertEqual(len(RecordedWidget.made), 2)
+                for shown in RecordedWidget.made:
+                    self.addCleanup(shown.close)
+                    self.assertEqual(resize(shown, 80, 20), narrow)
+                    self.assertEqual(resize(shown, 200, 50), wide)
+                    self.assertEqual(shown.frame["cols"], wide[0])
+
+    def test_jupyter_widget_keeps_a_size_set_after_it_was_made(self):
         from gen import jupyter_widget
 
-        widget = jupyter_widget.GraphWidget(FakeController(), cols=7, rows=3, scale=2)
+        widget = jupyter_widget.GraphWidget(FakeController())
+        self.addCleanup(widget.close)
+        widget.rows = 40
+        widget._on_frontend_msg(widget, {"type": "resize", "cols": 80, "rows": 20}, [])
+        self.assertEqual((widget.cols, widget.rows), (80, 40))
+
+    def test_jupyter_widget_font_size_sets_the_cell_size_and_survives_display(self):
+        from gen import jupyter_widget
+
+        class DisplayedController(FakeController):
+            def clone_controller(self):
+                return self
+
+        widget = jupyter_widget.GraphWidget(DisplayedController(), font_size=20)
         try:
             self.assertEqual(widget.scale, 2)
-            self.assertEqual(widget.viewport_png, b"\x89PNG viewport 7x3@2")
-            self.assertEqual((widget.cell_width, widget.cell_height), (24, 44))
-            widget.scale = 1
-            self.assertEqual(widget.viewport_png, b"\x89PNG viewport 7x3")
-            self.assertEqual((widget.cell_width, widget.cell_height), (12, 22))
+            self.assertEqual(widget.viewport_png, b"\x89PNG viewport 60x24@20px")
+            self.assertEqual((widget.cell_width, widget.cell_height), (24, 53))
+            with (
+                mock.patch("IPython.display.display"),
+                mock.patch.object(
+                    DisplayedController,
+                    "render_png_viewport",
+                    return_value=b"",
+                ) as displayed,
+            ):
+                widget._ipython_display_()
+            displayed.assert_called_once_with(60, 24, 20)
         finally:
             widget.close()
 
@@ -213,33 +209,55 @@ class TextGraphWidgetTests(unittest.TestCase):
             (header, {"width": 44, "height": 22}),
         )
 
-    def test_image_scale_doubles_the_pixels_and_validates_the_range(self):
+    def test_image_crops_blank_canvas_and_shows_more_on_a_larger_one(self):
         repository = self.temporary_repository()
         graph = repository.import_sequence("ACGT" * 40, name="chain", sample="s")
 
-        def size(image):
+        def size(**canvas):
+            image = graph.plot(renderer="image", detail="full", **canvas)
             return struct.unpack(">II", image.data[16:24])
 
-        single = graph.plot(renderer="image", rows=8, cols=40, scale=1)
-        double = graph.plot(renderer="image", rows=8, cols=40, scale=2)
-        self.assertEqual(graph.plot(renderer="image", rows=8, cols=40).scale, 2)
-        self.assertEqual(double.scale, 2)
-        self.assertEqual(size(double), tuple(2 * value for value in size(single)))
-        image, metadata = double._repr_png_()
-        self.assertEqual(image, double.data)
-        self.assertEqual((metadata["width"], metadata["height"]), size(single))
-        for scale in (0, 9):
-            with self.assertRaises(ValueError):
-                graph.plot(renderer="image", scale=scale)
+        whole = size()
+        self.assertLess(size(cols=40)[0], whole[0])
+        self.assertEqual(size(cols=800), whole)
+        for canvas in ({"cols": 0}, {"cols": 2001}, {"rows": 0}, {"rows": 2001}):
+            with self.assertRaisesRegex(ValueError, "must be between 1 and 2000"):
+                size(**canvas)
+
+    def test_text_and_widget_reject_sizes_below_one(self):
+        repository = self.temporary_repository()
+        graph = repository.import_sequence("ACGT" * 40, name="chain", sample="s")
+        for source in (graph, repository.samples[0]):
+            for renderer in ("text", "widget"):
+                for size in ({"rows": 0}, {"cols": 0}):
+                    with self.assertRaisesRegex(ValueError, "must be between 1 and"):
+                        source.plot(renderer=renderer, **size)
+
+    def test_plot_signature_shows_the_default_font_size(self):
+        for source in (gen.SequenceGraph, gen.Sample):
+            parameters = inspect.signature(source.plot).parameters
+            self.assertEqual(parameters["font_size"].default, 13)
+
+    def test_font_size_is_checked_and_scale_is_gone_for_every_renderer(self):
+        repository = self.temporary_repository()
+        graph = repository.import_sequence("ACGT" * 40, name="chain", sample="s")
+        for source in (graph, repository.samples[0]):
+            for renderer in ("text", "image"):
+                source.plot(renderer=renderer, font_size=10)
+                for font_size in (4, 40):
+                    with self.assertRaisesRegex(ValueError, "font_size"):
+                        source.plot(renderer=renderer, font_size=font_size)
+                with self.assertRaises(TypeError):
+                    source.plot(renderer=renderer, scale=2)
 
     def test_jupyter_widget_syncs_native_png_as_bytes_with_rust_cell_geometry(self):
         from gen import jupyter_widget
 
-        widget = jupyter_widget.GraphWidget(FakeController(), cols=7, rows=3, scale=1)
+        widget = jupyter_widget.GraphWidget(FakeController(), cols=7, rows=3)
         try:
-            self.assertEqual(widget.viewport_png, b"\x89PNG viewport 7x3")
+            self.assertEqual(widget.viewport_png, b"\x89PNG viewport 7x3@13px")
             self.assertIsInstance(widget.viewport_png, bytes)
-            self.assertEqual((widget.cell_width, widget.cell_height), (12, 22))
+            self.assertEqual((widget.cell_width, widget.cell_height), (16, 35))
             self.assertEqual(widget.background_color, "#1e1e2e")
             self.assertEqual(widget.hit_regions, [{"x": 1, "y": 1, "kind": "node"}])
             self.assertEqual((widget.frame["cols"], widget.frame["rows"]), (7, 3))
@@ -251,11 +269,11 @@ class TextGraphWidgetTests(unittest.TestCase):
 
         repository = self.temporary_repository()
         graph = repository.import_sequence("ACGT" * 40, name="chain", sample="s")
-        image = graph.plot(renderer="image", rows=8, cols=40, scale=1)
+        image = graph.plot(renderer="image", rows=8, cols=40)
         self.assertIsInstance(image, PngImage)
+        self.assertEqual(image.scale, 2)
         self.assertTrue(image.data.startswith(b"\x89PNG\r\n\x1a\n"))
-        self.assertEqual(image._repr_png_(), image.data)
-        self.assertEqual(PNGFormatter()(image), image.data)
+        self.assertEqual(PNGFormatter()(image), image._repr_png_())
         sample_image = repository.samples[0].plot(renderer="image")
         self.assertIsInstance(sample_image, PngImage)
         self.assertTrue(sample_image.data.startswith(b"\x89PNG\r\n\x1a\n"))
@@ -447,7 +465,7 @@ class RendererTests(unittest.TestCase):
         widget = jupyter_widget.GraphWidget(TextlessController(), cols=7, rows=3)
         self.addCleanup(widget.close)
         widget.refresh()
-        image = text_widget.draw_image(TextlessController(), cols=7, rows=3, scale=1)
+        image = text_widget.draw_image(TextlessController(), cols=7, rows=3)
         self.assertEqual(image.data, b"\x89PNG7x3")
 
     def test_widget_output_stores_the_picture_and_no_text_drawing(self):

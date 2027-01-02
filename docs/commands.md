@@ -278,15 +278,11 @@ gen view <graph> --query <query> --base <base> --png diff.png
 ```
 
 The plot is drawn without a terminal, including annotations, then trimmed of
-blank rows and columns, leaving a one-cell margin. `--png-columns` (default 600)
-and `--png-rows` (default 300) set the canvas size in terminal cells before
-trimming, so a larger value shows more of the graph. The default canvas is large enough to
-capture most graphs whole. A cell is 10 by 22 logical pixels. `--png-scale` (default 2, up to
-8) draws each logical pixel as a square that many image pixels on a side, so the default writes
-cells of 20 by 44 image pixels, which stays sharp when a document or screen shows the image at
-its logical size. The PNG
-is labeled with a density of 96 dpi times the scale, so viewers that honor it show the logical
-size: scale 1 is 96 dpi, 2 is 192 dpi, 3 is 288 dpi (close to a 300 dpi print) and 4 is 384 dpi.
+blank rows and columns, leaving a one-cell margin. `--png-columns` (default 600, up to 2000)
+sets how much of the graph fits, as the width in text columns of the canvas before trimming. The
+default captures most graphs whole, so raise it only when a large graph is cut off.
+The image is drawn at twice the screen resolution and labeled 192 dpi, so it stays sharp on
+high-density screens and in documents.
 
 ## Revision diff
 

@@ -1,3 +1,8 @@
+#![expect(
+    clippy::large_unopt_stack_frames,
+    reason = "clap's derive builds every subcommand in one generated function"
+)]
+
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -10,7 +15,7 @@ use gen_models::{
     operations::{Defaults as ModelDefaults, OperationSummary, commit_operation_summary},
 };
 
-use crate::views::png_export::{DEFAULT_SCALE, MAX_SCALE};
+use crate::views::png_export::{CANVAS_CELLS_LIMIT, DEFAULT_COLUMNS};
 
 pub mod cache;
 pub mod checkout;
@@ -166,22 +171,15 @@ pub enum Commands {
         /// Write the graph to a PNG file instead of opening a viewer. Needs a graph and sample (or --query and --base).
         #[arg(long, value_name = "PATH")]
         png: Option<PathBuf>,
-        /// Width of the PNG plot in terminal columns (10 pixels each at scale 1)
-        #[arg(long, default_value_t = 600, requires = "png")]
-        png_columns: u16,
-        /// Height of the PNG plot in terminal rows (22 pixels each at scale 1)
-        #[arg(long, default_value_t = 300, requires = "png")]
-        png_rows: u16,
-        /// Image pixels drawn per logical pixel, so 2 writes a sharper image twice as wide and tall.
-        /// The image is labeled 96 dpi times the scale: 1 is 96 dpi, 2 is 192 dpi, 3 is 288 dpi
-        /// (close to a 300 dpi print) and 4 is 384 dpi
+        /// Width of the PNG's canvas in text columns, which sets how much of the graph fits. Blank
+        /// space is cropped, so raise it only when a large graph is cut off
         #[arg(
             long,
-            default_value_t = DEFAULT_SCALE as u8,
+            default_value_t = DEFAULT_COLUMNS,
             requires = "png",
-            value_parser = clap::value_parser!(u8).range(1..=MAX_SCALE as i64)
+            value_parser = clap::value_parser!(u16).range(1..=CANVAS_CELLS_LIMIT as i64)
         )]
-        png_scale: u8,
+        png_columns: u16,
     },
     /// Show a diff of operations and render the consolidated graph
     #[command(name = "view-diff", arg_required_else_help(true))]
@@ -590,7 +588,7 @@ mod tests {
     use gen_diff::operations::DiffRange;
 
     use super::{Cli, Commands, parse_diff_revisions};
-    use crate::views::png_export::DEFAULT_SCALE;
+    use crate::views::png_export::{CANVAS_CELLS_LIMIT, DEFAULT_COLUMNS};
 
     #[test]
     fn test_import_and_update_variants_accept_commit_messages() {
@@ -752,44 +750,30 @@ mod tests {
 
     #[test]
     fn test_view_png_options_parse() {
-        let cli = Cli::try_parse_from([
-            "gen",
-            "view",
-            "m123",
-            "--sample",
-            "s1",
-            "--png",
-            "plot.png",
-            "--png-columns",
-            "80",
-        ])
-        .expect("should parse png export options");
-        let Some(Commands::View {
-            png,
-            png_columns,
-            png_rows,
-            png_scale,
-            ..
-        }) = cli.command
-        else {
-            panic!("should parse view command");
+        let parse = |arguments: &[&str]| {
+            let view = ["gen", "view", "m123", "--sample", "s1"];
+            Cli::try_parse_from(view.iter().chain(arguments))
         };
-        assert_eq!(png, Some(PathBuf::from("plot.png")));
-        assert_eq!(
-            (png_columns, png_rows, png_scale),
-            (80, 300, DEFAULT_SCALE as u8)
-        );
-        assert!(Cli::try_parse_from(["gen", "view", "--png-rows", "10"]).is_err());
-        assert!(Cli::try_parse_from(["gen", "view", "--png-scale", "2"]).is_err());
-        assert!(
-            Cli::try_parse_from(["gen", "view", "--png", "plot.png", "--png-scale", "0"]).is_err()
-        );
-        let scaled = Cli::try_parse_from(["gen", "view", "--png", "plot.png", "--png-scale", "3"])
-            .expect("should parse png scale");
-        let Some(Commands::View { png_scale, .. }) = scaled.command else {
-            panic!("should parse view command");
+        let columns = |arguments: &[&str]| {
+            let Some(Commands::View {
+                png, png_columns, ..
+            }) = parse(arguments)
+                .expect("should parse png export options")
+                .command
+            else {
+                panic!("should parse view command");
+            };
+            assert_eq!(png, Some(PathBuf::from("plot.png")));
+            png_columns
         };
-        assert_eq!(png_scale, 3);
+
+        assert_eq!(columns(&["--png", "plot.png"]), DEFAULT_COLUMNS);
+        assert_eq!(columns(&["--png", "plot.png", "--png-columns", "80"]), 80);
+        assert!(parse(&["--png-columns", "80"]).is_err());
+        for refused in [0, CANVAS_CELLS_LIMIT + 1] {
+            let refused = refused.to_string();
+            assert!(parse(&["--png", "plot.png", "--png-columns", &refused]).is_err());
+        }
     }
 
     #[test]

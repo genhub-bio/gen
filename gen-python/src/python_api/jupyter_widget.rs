@@ -4,7 +4,8 @@ pub(crate) use r#gen::views::graph_session::PlotOptions;
 use r#gen::views::{
     annotation_track::{AnnotationSpan, annotation_span_from_graph_locus},
     graph_database::GraphDatabase,
-    graph_session::{GraphPage, GraphSession, GraphSessionError, PageRef, validated_png_scale},
+    graph_session::{GraphPage, GraphSession, GraphSessionError, PageRef, validated_font_size},
+    png_export::{CANVAS_CELLS_LIMIT, DEFAULT_SCALE},
 };
 use gen_annotations::projection::AnnotationSegment;
 #[cfg(test)]
@@ -505,33 +506,37 @@ impl PyGraphController {
         serde_json::to_string(&frame).map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 
-    /// Rasterize the current view to PNG bytes, one terminal cell per 10x22 pixels times
-    /// ``scale``. The PNG is labeled 96 dpi times the scale (2 is 192 dpi, 3 is 288 dpi,
-    /// close to a 300 dpi print).
+    /// Rasterize the current view to PNG bytes cropped to its content, one terminal cell per 10x22
+    /// logical pixels, with ``png_scale()`` image pixels per logical pixel.
     ///
     /// Works without any Jupyter dependency, so scripts and agents can save plots.
-    #[pyo3(signature = (cols, rows, scale=2))]
     fn render_png<'py>(
         &mut self,
         py: Python<'py>,
         cols: u16,
         rows: u16,
-        scale: usize,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        self.render_png_bytes(py, (cols, rows), false, scale)
+        let bytes = self
+            .session
+            .render_png((cols, rows), false, DEFAULT_SCALE)
+            .map_err(session_error)?;
+        Ok(PyBytes::new(py, &bytes))
     }
 
     /// Rasterize the full interactive viewport to PNG bytes, preserving the header and cell
-    /// positions, with ``scale`` image pixels per logical pixel.
-    #[pyo3(signature = (cols, rows, scale=2))]
+    /// positions, with text of ``font_size`` logical pixels.
     fn render_png_viewport<'py>(
         &mut self,
         py: Python<'py>,
         cols: u16,
         rows: u16,
-        scale: usize,
+        font_size: f32,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        self.render_png_bytes(py, (cols, rows), true, scale)
+        let bytes = self
+            .session
+            .render_viewport_png((cols, rows), font_size)
+            .map_err(session_error)?;
+        Ok(PyBytes::new(py, &bytes))
     }
 
     /// Return Rust hit-test results for clickable cells in the last rendered viewport.
@@ -541,10 +546,14 @@ impl PyGraphController {
             .map_err(session_error)
     }
 
-    /// Return the logical pixel dimensions of a PNG terminal cell. A PNG rendered at ``scale``
-    /// has cells ``scale`` times this size in image pixels.
-    fn png_cell_size(&self) -> (usize, usize) {
-        GraphSession::png_cell_size()
+    /// Return the image pixel dimensions of a cell that ``render_png_viewport`` draws.
+    fn png_cell_size(&self, font_size: f32) -> PyResult<(usize, usize)> {
+        GraphSession::viewport_cell_size(font_size).map_err(session_error)
+    }
+
+    /// Return how many image pixels every PNG draws per logical pixel.
+    fn png_scale(&self) -> usize {
+        DEFAULT_SCALE
     }
 
     /// Return the exact canvas color used by the native PNG renderer.
@@ -732,32 +741,9 @@ impl PyGraphController {
     }
 }
 
-impl PyGraphController {
-    fn render_png_bytes<'py>(
-        &mut self,
-        py: Python<'py>,
-        size: (u16, u16),
-        full_viewport: bool,
-        scale: usize,
-    ) -> PyResult<Bound<'py, PyBytes>> {
-        let bytes = self
-            .session
-            .render_png(size, full_viewport, scale)
-            .map_err(session_error)?;
-        Ok(PyBytes::new(py, &bytes))
-    }
-}
-
-/// Static PNGs render on a wider canvas than the interactive viewport because the
-/// image is cropped to its content afterwards: the extra cells capture more of the
-/// graph without adding blank margins.
-const STATIC_COLS: u32 = 400;
-const STATIC_ROWS: u32 = 24;
-
-/// Resolve the canvas for a static PNG, keeping any dimension the caller chose.
-fn static_viewport(rows: Option<u32>, cols: Option<u32>) -> (u32, u32) {
-    (rows.unwrap_or(STATIC_ROWS), cols.unwrap_or(STATIC_COLS))
-}
+/// Canvas width and height of an image, in cells. The image is cropped to its content, so a small
+/// graph gets no blank margins.
+const IMAGE_CELLS: u32 = 400;
 
 /// What `plot` returns, named by its `renderer` argument.
 ///
@@ -774,7 +760,7 @@ pub(crate) enum Renderer {
 }
 
 /// Names the renderer of plots that do not name one. It lets a notebook written for the widget be
-/// executed with text drawings, as `make notebook-freeze RENDERER=text` does.
+/// executed with text drawings, as `make notebook-textify` does.
 const RENDERER_VARIABLE: &str = "GEN_PLOT_RENDERER";
 
 impl Renderer {
@@ -820,15 +806,31 @@ pub(crate) struct WidgetOptions {
     pub renderer: Renderer,
     /// Initial navigation target, dispatched through the widget's shared API.
     pub go_to: Option<Py<PyAny>>,
-    /// Image pixels per logical pixel in the widget's PNGs.
-    pub scale: usize,
+    /// Text size of the notebook widget in logical pixels.
+    pub font_size: f32,
 }
 
-/// Instantiate a text or notebook widget, or render a static PNG, from a controller and optional viewport.
-/// Shared by `PySequenceGraph::plot` and `PySample::plot`.
+/// A side of a plot in cells, if the caller chose one or the renderer needs a default here.
+/// Rejects sizes the renderer cannot draw.
+fn plot_side(name: &str, cells: Option<u32>, renderer: Renderer) -> PyResult<Option<u32>> {
+    let (default, limit) = match renderer {
+        Renderer::Image => (Some(IMAGE_CELLS), CANVAS_CELLS_LIMIT),
+        // The default size of both widgets stays on their Python classes.
+        Renderer::Text | Renderer::Widget => (None, u16::MAX),
+    };
+    match cells {
+        Some(cells) if !(1..=u32::from(limit)).contains(&cells) => Err(PyValueError::new_err(
+            format!("{name} must be between 1 and {limit}, got {cells}"),
+        )),
+        _ => Ok(cells.or(default)),
+    }
+}
+
+/// Instantiate a text or notebook widget, or render a static PNG, from a controller and optional
+/// viewport. Shared by `PySequenceGraph::plot` and `PySample::plot`.
 pub(crate) fn build_widget(
     py: Python<'_>,
-    ctrl: Py<PyGraphController>,
+    controller: PyGraphController,
     options: WidgetOptions,
     sequence_graphs: &[PySequenceGraph],
 ) -> PyResult<Py<PyAny>> {
@@ -838,43 +840,41 @@ pub(crate) fn build_widget(
         colors,
         renderer,
         go_to,
-        scale,
+        font_size,
     } = options;
-    let scale = validated_png_scale(scale).map_err(session_error)?;
-    // The default size of both widgets stays on their Python classes. Only an image overrides it.
-    let (rows, cols) = if renderer == Renderer::Image {
-        let (rows, cols) = static_viewport(rows, cols);
-        (Some(rows), Some(cols))
-    } else {
-        (rows, cols)
-    };
-    let kwargs = PyDict::new(py);
-    if let Some(r) = rows {
-        kwargs.set_item("rows", r)?;
+    // Checked for every renderer, so that a notebook behaves the same when it is run as text.
+    let font_size = validated_font_size(font_size).map_err(session_error)?;
+    let rows = plot_side("rows", rows, renderer)?;
+    let cols = plot_side("cols", cols, renderer)?;
+    let keywords = PyDict::new(py);
+    if let Some(rows) = rows {
+        keywords.set_item("rows", rows)?;
     }
-    if let Some(c) = cols {
-        kwargs.set_item("cols", c)?;
+    if let Some(cols) = cols {
+        keywords.set_item("cols", cols)?;
     }
-    if let Some(c) = colors {
-        kwargs.set_item("colors", c)?;
+    if let Some(colors) = colors {
+        keywords.set_item("colors", colors)?;
     }
-    kwargs.set_item("sequence_graphs", sequence_graphs.to_vec())?;
-    kwargs.set_item("scale", scale)?;
+    keywords.set_item("sequence_graphs", sequence_graphs.to_vec())?;
+    let controller = Py::new(py, controller)?;
     let widget_class = match renderer {
-        Renderer::Widget => py
-            .import("gen._renderers")?
-            .call_method0("interactive_widget_class")?,
+        Renderer::Widget => {
+            keywords.set_item("font_size", font_size)?;
+            py.import("gen._renderers")?
+                .call_method0("interactive_widget_class")?
+        }
         Renderer::Text => py.import("gen.text_widget")?.getattr("TextGraphWidget")?,
         Renderer::Image => {
-            kwargs.set_item("go_to", go_to)?;
+            keywords.set_item("go_to", go_to)?;
             let image = py
                 .import("gen.text_widget")?
                 .getattr("draw_image")?
-                .call((ctrl,), Some(&kwargs))?;
+                .call((controller,), Some(&keywords))?;
             return Ok(image.into());
         }
     };
-    let widget = widget_class.call((ctrl,), Some(&kwargs))?;
+    let widget = widget_class.call((controller,), Some(&keywords))?;
     if let Some(target) = go_to {
         widget.call_method1("go_to", (target,))?;
     }
@@ -898,7 +898,6 @@ mod tests {
             annotation_track::AnnotationSpan,
             graph_overlay::{GraphOverlay, OverlayContent, OverlaySource},
             graph_session::frame_areas,
-            png_export::MAX_SCALE,
         },
     };
     use gen_annotations::projection::AnnotationSegment;
@@ -928,7 +927,7 @@ mod tests {
     use ratatui::{layout::Rect, style::Color};
     use serde_json::Value;
 
-    use super::{PlotOptions, PyGraphController, PyPageExt, current_theme, static_viewport};
+    use super::{PlotOptions, PyGraphController, PyPageExt, current_theme};
     use crate::python_api::{
         annotation::PyAnnotation, block_group::PySequenceGraph, graph_search::PyGraphLocus,
     };
@@ -1095,33 +1094,25 @@ mod tests {
     }
 
     #[test]
-    fn test_render_png_at_scale_two_doubles_the_pixels_and_rejects_bad_scales() {
+    fn test_png_viewport_is_as_large_as_its_cells_and_rejects_bad_font_sizes() {
         Python::initialize();
         let context = setup_gen_on_disk();
         let mut controller = make_controller(&context, None).expect("should create a controller");
         Python::attach(|python| {
-            let single = controller
-                .render_png(python, 60, 12, 1)
-                .expect("should render at scale 1");
-            let (width, height) = png_dimensions(single.as_bytes());
-            let doubled = controller
-                .render_png(python, 60, 12, 2)
-                .expect("should render at scale 2");
-            assert_eq!(png_dimensions(doubled.as_bytes()), (width * 2, height * 2));
+            let (cell_width, cell_height) = controller
+                .png_cell_size(13.0)
+                .expect("should accept the font size");
             let viewport = controller
-                .render_png_viewport(python, 60, 12, 2)
-                .expect("should render the viewport at scale 2");
+                .render_png_viewport(python, 60, 12, 13.0)
+                .expect("should render the viewport");
             assert_eq!(
                 png_dimensions(viewport.as_bytes()),
-                (60 * 10 * 2, 12 * 22 * 2)
+                (60 * cell_width as u32, 12 * cell_height as u32)
             );
-            for scale in [0, MAX_SCALE + 1] {
-                let error = controller
-                    .render_png(python, 60, 12, scale)
-                    .expect_err("should reject the scale");
-                assert!(error.is_instance_of::<PyValueError>(python));
-            }
-            assert_eq!(controller.png_cell_size(), (10, 22));
+            let error = controller
+                .render_png_viewport(python, 60, 12, 4.0)
+                .expect_err("should reject unreadable text");
+            assert!(error.is_instance_of::<PyValueError>(python));
         });
     }
 
@@ -1138,16 +1129,6 @@ mod tests {
             let result = make_controller(&context, detail);
             assert!(result.is_ok(), "detail={detail:?} should be accepted");
         }
-    }
-
-    #[test]
-    fn test_static_viewport_uses_wide_defaults_and_keeps_explicit_sizes() {
-        assert_eq!(
-            static_viewport(None, None),
-            (super::STATIC_ROWS, super::STATIC_COLS)
-        );
-        assert_eq!(static_viewport(Some(10), None), (10, super::STATIC_COLS));
-        assert_eq!(static_viewport(None, Some(80)), (super::STATIC_ROWS, 80));
     }
 
     #[test]

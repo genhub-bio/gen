@@ -18,5 +18,8 @@ the widget so calls can be chained::
     widget.go_to(graph.search("GAATTC")[0]).zoom_in()
     widget.save_png("ecori.png")
 
+The interactive widget fills the width of the notebook cell. Lower ``detail`` or ``font_size`` to fit
+more of the graph in it, or open it at a target with ``go_to``.
+
 .. autoclass:: gen.text_widget.TextGraphWidget
    :exclude-members: __init__, __new__, handle_click

@@ -19,9 +19,8 @@
 //!
 //! Over a fully loaded graph this dims the same edges as `prune_graph`, and the same nodes as its
 //! reachability pass from `PATH_START`, except that a cycle is never dimmed as a whole: each
-//! member keeps the next one lit. That keeps a circular genome lit once its `PATH_START`
-//! attachment is dropped (see `lazy_graph_source`), at the cost of also keeping lit a cycle that
-//! only pruned edges lead into.
+//! member keeps the next one lit. A self-loop alone does not count, so a single-node circle
+//! relies on the surviving start attachment hidden from the drawing.
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
@@ -35,7 +34,7 @@ use petgraph::{Direction, visit::NodeIndexable as _};
 
 use crate::views::{
     junction_projection::ProjectedGraph,
-    lazy_graph_source::{EagerOrProjectedSource, ProjectedGraphSource},
+    lazy_graph_source::{EagerOrProjectedSource, ProjectedGraphSource, start_sentinel},
 };
 
 pub trait RouteSurvival {
@@ -150,6 +149,8 @@ impl GraphDimming {
             if self.dimmed_nodes.contains(&node)
                 || self.pending_targets.contains(&node)
                 || is_start_node(node.node_id)
+                || surviving_routes
+                    .is_some_and(|routes| routes.contains_edge(start_sentinel(), node))
                 || !self.is_only_entered_through_dimming(graph, node)
             {
                 continue;
@@ -461,17 +462,26 @@ mod tests {
 
     #[test]
     fn test_circular_seed_is_not_dimmed() {
+        check_circular_seed(&["x", "y", "z"]);
+    }
+
+    #[test]
+    fn test_single_node_circle_keeps_hidden_start_route() {
+        check_circular_seed(&["x"]);
+    }
+
+    fn check_circular_seed(chain: &[&str]) {
         let dir = tempfile::tempdir().expect("should create a temporary directory");
         let db_path = dir.path().join("graph.db");
-        let labels: Vec<String> = ["x", "y", "z"].map(String::from).to_vec();
-        let edges = vec![
-            link("start", "x"),
-            link("x", "y"),
-            link("y", "z"),
-            link("z", "end"),
-            link("z", "x"),
+        let labels: Vec<String> = chain.iter().map(|label| label.to_string()).collect();
+        let mut edges = vec![link("start", "x")];
+        edges.extend(chain.windows(2).map(|pair| link(pair[0], pair[1])));
+        let last = chain.last().expect("should have a node");
+        edges.extend([
+            link(last, "end"),
+            link(last, "x"),
             ("end".to_string(), 0, "start".to_string(), 0),
-        ];
+        ]);
         let block_group_id = store_block_group(&db_path, &labels, &[edges]);
         let conn = get_connection(&db_path).expect("should open the test database");
         let seed = seed_block_group_graph(&conn, &block_group_id);
@@ -491,7 +501,7 @@ mod tests {
         let mut view_state = GraphViewState::default();
         GraphDimming::default().sync(engine.graph(), engine.source(), &mut view_state);
 
-        for label in ["x", "y", "z"] {
+        for label in chain {
             assert!(
                 engine.active_contains(whole_node(label)),
                 "{label} should be in the batch"
