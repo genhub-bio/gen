@@ -32,18 +32,24 @@ __all__ = [
 @typing.final
 class Allele:
     r"""
-    The result of editing a sequence graph.
+    The result of a sequence insertion, replacement, deletion or alternative edit.
 
     Insertions and replacements have a ``locus`` covering the introduced bases.
     Deletions and bypasses have a ``span`` holding the requested inclusive endpoints,
     even when adjacent deletions share a single stored edge. The other property
-    is ``None``. Alleles compare and hash by their locus or requested span.
+    is ``None``. A single deleted position ``p`` gives ``(p, p)``. Alleles compare
+    and hash by their locus or requested span.
+
+    Pass ``allele.locus`` to `SequenceGraph.add_annotation` for newly introduced bases.
+    A deletion or bypass has no new bases to annotate. Keep alleles from
+    `SequenceGraph.add_variant`, `SequenceGraph.add_insertion` and `SequenceGraph.add_bypass`
+    to select a route with `SequenceGraph.compose`.
 
     Examples
     --------
     >>> variant = graph.add_variant(graph[1], "T")
-    >>> graph.add_annotation(variant.locus, "alternative")
-    >>> graph.delete(variant.locus.start).span
+    >>> label = graph.add_annotation(variant.locus, "alternative")
+    >>> selected = graph.compose([variant])
     """
     @property
     def locus(self) -> typing.Optional[Locus]:
@@ -70,9 +76,10 @@ class Annotation:
     ``(annotation.locus.start, annotation.locus.end)``
     as the inclusive span for `SequenceGraph.replace` or `SequenceGraph.delete`.
 
-    ``Annotation(locus, name)`` makes an annotation in memory only, for example to show a search hit
-    in a plot; `SequenceGraph.add_annotation` stores one in the repository. ``len(annotation)`` is
-    its length in bases.
+    ``Annotation(locus, name)`` creates a temporary label, for example to highlight
+    a search hit in a plot. Use `SequenceGraph.add_annotation` to store a feature.
+    Read ``annotation.locus.sequence`` for its sequence in reading order and
+    ``len(annotation)`` for its length. Equality compares both id and location.
 
     Parameters
     ----------
@@ -92,7 +99,9 @@ class Annotation:
         r"""
         The `Locus` this annotation covers.
 
-        It keeps naming the same bases after edits elsewhere in the graph.
+        A saved locus keeps naming the same bases after edits elsewhere. Looking up
+        an attached file feature again reads its coordinates on the current path,
+        which may have shifted. See `Repository.import_annotations`.
         """
     @property
     def id(self) -> HashId:
@@ -125,8 +134,9 @@ class Annotation:
         The annotation's other data, such as its feature type and qualifiers, as a dict, or
         ``None``.
 
-        The keys are the same whatever file the annotation came from. For example, a GenBank feature
-        gives a dict like::
+        Tracks attached with `Repository.import_annotations` have ``metadata=None``.
+        Use `kind` for the feature type when available. A feature stored by
+        `Repository.import_genbank` can include qualifiers, for example::
 
             {"kind": "CDS", "location_operator": None,
              "qualifiers": [{"key": "gene", "value": "bla"}, ...]}
@@ -166,7 +176,9 @@ class Asset:
     @property
     def id(self) -> HashId:
         r"""
-        Hash of the file's contents.
+        Identifier for this stored file, including its name, role and provenance.
+
+        Files with identical contents can have different asset ids.
         """
     @property
     def name(self) -> typing.Optional[builtins.str]:
@@ -191,6 +203,10 @@ class Asset:
     ) -> pathlib.Path:
         r"""
         Write a readable copy of the file.
+
+        Use this to recover a file under its original name or share it outside Gen.
+        Write the copy after committing. A transaction rollback leaves exported files
+        on disk.
 
         Parameters
         ----------
@@ -224,6 +240,9 @@ class Branch:
     merged. Get branches from `Repository.branches`, `Repository.current_branch`,
     `Repository.create_branch` or `Repository.checkout`. Methods that take a branch accept either a
     `Branch` or its name. ``str(branch)`` is its name.
+
+    Branch fields describe the branch when you retrieved it. Read `Repository.current_branch`
+    again after editing or switching branches to see the new head and working state.
 
     Examples
     --------
@@ -261,11 +280,12 @@ class Branch:
 @typing.final
 class HashId:
     r"""
-    A content hash identifying a stored object, such as a sequence graph, an annotation or an
-    operation.
+    A hash identifying a stored object or a history entry.
 
     Use it as a dict key or compare it with ``==``. ``str(hash_id)`` gives its hex digits, which
-    methods that take a hash also accept.
+    methods that take a hash also accept. Use `SequenceGraph.id` to look up a graph
+    and `Operation.id` or `Branch.head` to refer to a point in history. A graph's
+    id stays the same across edits.
 
     Examples
     --------
@@ -297,6 +317,11 @@ class Locus:
     reading order. ``str(locus)`` is its sequence. Loci keep naming the same bases after edits
     elsewhere in the graph, compare equal when they cover the same bases in the same direction, and
     work as dict keys.
+
+    A saved locus describes one route as you read it. An edit using its endpoints
+    affects the graph **now**, including any new routes between those bases. Read the
+    region again after edits if you need its current contents. An empty locus has
+    no endpoints and accessing `start` or `end` raises `ValueError`.
 
     Examples
     --------
@@ -374,8 +399,10 @@ class Locus:
         """
     def slice(self, start: builtins.int, end: builtins.int) -> Locus:
         r"""
-        The part of the locus from ``start`` to ``end``, counted in reading order like a Python
-        slice.
+        Return a nonempty interval in reading order, excluding ``end``.
+
+        Both bounds must lie within the locus. Use ``locus[start:end]`` for Python's
+        negative indices and clipping, or `reverse_complement` to switch strands.
 
         Parameters
         ----------
@@ -412,6 +439,11 @@ class Node:
     bases, both read on the forward strand, so a node can name where to cut or edit. Negative
     indices count from the end, as for Python lists. ``node.start`` and ``node.end`` are its first
     and last positions.
+
+    Offsets are local to this node. An edit can split it into smaller nodes. Keep a
+    `Position` on a base you need and read `Position.node` again after the edit.
+    Use `Locus.sequence` for the bases covered by a feature that spans several nodes
+    or only part of one.
 
     Examples
     --------
@@ -529,14 +561,19 @@ class Position:
 
     Use a position with `SequenceGraph.insert` or a widget's ``go_to()``. For
     `SequenceGraph.replace` and `SequenceGraph.delete`, pass an inclusive pair
-    such as ``(locus[0], locus[2])``. Use ``(pos, pos)`` to edit just one base.
+    such as ``(locus[0], locus[2])``. To change one base, pass the position directly,
+    as in ``graph.replace(pos, "A")``.
 
     A position keeps naming the same base after edits elsewhere split its node, and two positions
     are equal when they name the same base on the same strand.
 
     On an attached position, ``position + n`` and ``position - n`` walk the graph
     along its strand. One distinct endpoint gives a `Position` and several give
-    a `SuperPosition`. Use ``a | b`` to combine positions explicitly.
+    a `SuperPosition`. Walking follows every route, even when the starting position
+    came from a single search hit. Use ``hit[i]`` to stay on that hit's route.
+
+    Use ``a | b`` to combine positions on the same graph as one boundary. To use
+    a position on a sample copy, first attach it with `on`.
 
     Examples
     --------
@@ -587,6 +624,8 @@ class Position:
 
         Use ``reference[i].on(edited)`` to locate the same base after edits have shifted
         its linear coordinate. Both graphs must share the base in the same underlying node.
+        Equal sequence text alone is insufficient, for example after copying a subgraph
+        with ``relabel_nodes=True``.
 
         Parameters
         ----------
@@ -650,6 +689,10 @@ class Remote:
 
     Add one with `Repository.add_remote` and list them with `Repository.remotes`. Methods that take
     a remote accept either a `Remote` or its name. ``str(remote)`` is its name.
+
+    An explicit remote takes precedence over branch tracking, then the default remote.
+    Configure remotes outside graph transactions. Rolling back edits leaves remote
+    configuration changes in place.
     """
     @property
     def name(self) -> builtins.str:
@@ -667,12 +710,16 @@ class Remote:
 @typing.final
 class Repository:
     r"""
-    A Gen repository: sequence graphs, their history, branches and remotes.
+    Open or create a workspace for sequence graphs, their history, branches and remotes.
 
-    ``Repository(path)`` opens the repository at ``path``, creating it if needed. Import sequences
-    with the ``import_*`` methods, which return the new `Sample` or `SequenceGraph`, then read and
-    edit them through those objects. Every import and edit is recorded as an `Operation`, so the
-    repository can list its history, branch, merge, reset and sync with remotes.
+    Pass the directory **containing** ``.gen``. Passing ``.gen`` itself creates a nested workspace.
+    Check `gen_dir` to see which repository you opened. Relative import and export filenames
+    are resolved from Python's working directory.
+
+    Use `import_sequence` for one graph, `import_fasta` for a sample of independent records
+    or `import_alignment` for one graph with a route per aligned row. To resume work, use
+    `get_sample` and look up a graph by name. Standalone changes commit immediately.
+    Use `transaction` to group related imports, edits and checks into one `Operation`.
 
     Parameters
     ----------
@@ -715,7 +762,10 @@ class Repository:
     @property
     def samples(self) -> builtins.list[Sample]:
         r"""
-        Every sample in the repository that holds at least one sequence graph.
+        Populated samples across all collections.
+
+        The same name can occur in several collections. Check `Sample.collection` to
+        tell them apart. A view from `new_sample` appears here after its first import.
         """
     @property
     def remotes(self) -> builtins.list[Remote]:
@@ -740,12 +790,12 @@ class Repository:
         chromosome: typing.Optional[builtins.int] = None,
     ) -> None:
         r"""
-        Declare other names for a reference sequence, so files that use them still match it.
+        Declare alternative names for a reference sequence used by `update_with_vcf`.
 
-        VCF and annotation files often name a chromosome differently from the FASTA it came from,
-        for example ``chr7``, ``7`` and ``NC_000007.14``. After declaring the aliases, a file that
-        uses any of them resolves to the sequence graph. One of the identifiers must equal the name
-        of the sequence graph in the repository.
+        Supply the graph name and the VCF contig name as identifiers. The first
+        argument labels the group. Gen already knows some common aliases, and adding
+        a duplicate identifier can fail. For tracks attached with `import_annotations`,
+        use the exact graph name and check that the features appear.
 
         Matching is forgiving where the naming schemes are: ``refseq_accession_id`` and
         ``genbank_id`` also match without their version suffix, and ``ensembl_id``, ``custom_id``
@@ -776,11 +826,10 @@ class Repository:
 
         Examples
         --------
-        >>> repo.import_fasta("GRCh38_chr7.fa")  # one graph named "NC_000007.14"
-        >>> repo.add_reference_alias(
-        ...     "chromosome 7", refseq_accession_id="NC_000007.14", ucsc_id="chr7", chromosome=7
-        ... )
-        >>> repo.update_with_vcf("variants.vcf", reference="reference")  # VCF uses "chr7"
+        >>> ref = repo.import_reference_fasta("vector.fa", "ref")  # record named vector
+        >>> with repo.transaction("Match VCF contigs and import calls"):
+        ...     repo.add_reference_alias("vector aliases", custom_id="vector", ucsc_id="chrVectorA")
+        ...     samples = repo.update_with_vcf("variants.vcf", reference=ref.name)
         """
     def stitch(
         self,
@@ -791,13 +840,16 @@ class Repository:
         r"""
         Join sequence graphs, or parts of them, end to end into a new sequence graph.
 
-        The end of each part is connected to the start of the next, so a construct can be assembled
-        from pieces of several graphs. Every variant inside a part is kept: a `Locus` contributes
-        every route between its first and last base, not only the sequence it reads along the
-        current path, and a whole `SequenceGraph` contributes all of its routes. The new graph's
-        current path reads the parts' own current paths one after another. Each part's stored
-        annotations are copied, clipped to the sequence the part contributes; a feature that spans
-        two parts is copied as one piece per part. To close the assembly, call
+        This leaves the inputs intact. Use `SequenceGraph.splice` when an existing
+        graph should receive the insert. A whole graph contributes all its routes.
+        A `Locus` contributes every route between its endpoints, including variants
+        outside the selected route. For a locus from a circular graph, stitching
+        omits the closing links and leaves the source circular.
+
+        The new current path concatenates each whole graph's current path and each
+        locus's selected route. Stored annotations are clipped to each part. A feature
+        that spans two parts remains split in the result. If you split a graph with
+        overlaps, include each overlap only once. To close the assembly, call
         `SequenceGraph.circularize` on the result.
 
         Parameters
@@ -819,8 +871,10 @@ class Repository:
         Raises
         ------
         ValueError
-            If parts come from different collections, a locus is on the reverse strand, or parts
-            overlap.
+            If there are no parts, they come from different collections or a locus is reversed.
+        RuntimeError
+            If a whole graph has no current path, appears twice or shares internal edges
+            with another whole graph.
 
         Examples
         --------
@@ -832,7 +886,17 @@ class Repository:
         """
     def transaction(self, message: typing.Optional[builtins.str] = None) -> Transaction:
         r"""
-        Start a transaction, to record several changes as one operation.
+        Start a transaction immediately to record several changes as one operation.
+
+        Use graphs and samples obtained from this repository object. Opening the same
+        workspace again creates a separate connection whose edits are outside this
+        transaction. You can read back changes inside the block. `get_operations` lists
+        them only after the outermost commit.
+
+        Normal exit commits. Let an exception leave the block to roll back, or call
+        `Transaction.rollback` as the last step of a trial. Switch branches and sync
+        outside the block. Export files after commit because rollback cannot undo a
+        file written to disk.
 
         Parameters
         ----------
@@ -903,6 +967,10 @@ class Repository:
         r"""
         Switch to a branch, optionally creating it first.
 
+        Check out the branch before starting a `transaction`. Look up samples and graphs
+        again on the selected branch, which may have different sequences or membership.
+        Use `Sample.copy` to keep two designs side by side on one branch.
+
         Parameters
         ----------
         branch : str or Branch
@@ -923,15 +991,22 @@ class Repository:
         Raises
         ------
         RuntimeError
-            If the branch does not exist and ``create`` is not set, or exists and ``exist_ok`` is
-            not set.
+            If the branch is missing without ``create=True``, or if creation was requested
+            for an existing branch without ``exist_ok=True``.
+        ValueError
+            If ``start`` cannot be resolved or is supplied without creating a new branch.
 
         Examples
         --------
-        >>> repo.checkout("golden-gate-site", create=True)
-        >>> graph.replace((site.start, site.end), "GGTCTC")
-        >>> repo.checkout("main")
-        >>> repo.merge("golden-gate-site")
+        Starting with a sample named ``parent`` and its graph ``vector``, change
+        the first base on a branch and merge it back into the original branch.
+
+        >>> baseline = repo.current_branch
+        >>> experiment = repo.checkout("experiment", create=True)
+        >>> graph = repo.get_sample("parent")["vector"]
+        >>> change = graph.replace(graph[0], "T")
+        >>> restored = repo.checkout(baseline)
+        >>> merged = repo.merge(experiment)
         """
     def get_operations(
         self,
@@ -939,7 +1014,10 @@ class Repository:
         limit: typing.Optional[builtins.int] = None,
     ) -> builtins.list[Operation]:
         r"""
-        The history of a branch, newest operation first.
+        The committed history of a branch, newest operation first.
+
+        Use ``repo.get_operations(limit=1)[0]`` for the latest entry. Changes in an open
+        `transaction` only appear here after the outermost commit.
 
         Parameters
         ----------
@@ -955,7 +1033,10 @@ class Repository:
         """
     def get_assets(self, branch: str | Branch | None = None) -> builtins.list[Asset]:
         r"""
-        The files stored on a branch.
+        List committed files on a branch.
+
+        Even on the current branch, changes in an open `transaction` are excluded.
+        Use `get_working_assets` to inspect pending additions and replacements.
 
         Parameters
         ----------
@@ -972,7 +1053,8 @@ class Repository:
         The files stored on the current branch, including those added or replaced but not committed
         yet.
 
-        Inside a `transaction`, files added since it started are only listed here.
+        Inside a `transaction`, a pending replacement takes the place of the committed
+        file at the same path. Compare with `get_assets` to see the committed version.
 
         Returns
         -------
@@ -985,7 +1067,10 @@ class Repository:
         message: typing.Optional[builtins.str] = None,
     ) -> Asset:
         r"""
-        Store a file in the repository, as its own operation.
+        Store a file in the repository.
+
+        Inside a `transaction`, use `get_working_assets` to see the new file before commit.
+        Outside a transaction the file is recorded as its own operation.
 
         The file is kept as it is, not imported as sequence data. Use it for notes, protocols, plate
         maps or any other file that belongs with the sequences. `Asset.save_as` writes a readable
@@ -1013,6 +1098,9 @@ class Repository:
     def merge(self, branch: str | Branch) -> Operation:
         r"""
         Merge another branch into the current branch.
+
+        Check out the destination first and pass the source branch here. Use `apply` to
+        bring over just one operation. Look up affected samples again after the merge.
 
         Parameters
         ----------
@@ -1045,7 +1133,12 @@ class Repository:
         """
     def reset(self, operation: str | HashId | Operation) -> Operation:
         r"""
-        Move the current branch back to an earlier operation, discarding the operations after it.
+        Reset the current branch and its working state to the selected operation.
+
+        This discards uncommitted changes and removes later operations from this branch.
+        Check `Branch.dirty` first. To undo the last commit, use its `Operation.parent_id`
+        if it has one. To undo a pending edit, use `Transaction.undo` instead.
+        Look up samples and graphs again after resetting.
 
         Parameters
         ----------
@@ -1079,10 +1172,18 @@ class Repository:
         r"""
         Record a GFF3, BED or GenBank annotation file in the repository.
 
-        The file is stored as part of the repository's history. Its features then appear in
-        `SequenceGraph.annotations` and in plots of every sequence graph whose name matches a
-        sequence name in the file; use `add_reference_alias` when the names differ. Large files can
-        be compressed with bgzip and indexed with tabix, and plots then read only the part in view.
+        Attach the file as a track to existing graphs. Use `import_genbank` to import
+        sequences and store their features together. For large files, bgzip compression
+        and a tabix index let plots read just the visible region.
+
+        Check `SequenceGraph.annotations` for the expected features after import. A file can
+        be recorded successfully even if no sequence names match. Use the graph's exact
+        name in the file. A VCF alias may not match an attached track.
+
+        File coordinates are interpreted on the current path **when the track is read**.
+        For example, after inserting two bases upstream of a feature at GFF positions 5–8,
+        Gen still reads positions 5–8 even though the original bases moved to 7–10.
+        Verify the path before using a feature as an edit target.
 
         Parameters
         ----------
@@ -1124,19 +1225,23 @@ class Repository:
         r"""
         Import every record of a FASTA file, each as a sequence graph.
 
+        Pass a sample name as a string. Look up a record on the returned `Sample` by
+        name or index. To reopen an existing import, use `get_sample`. For aligned rows
+        that should share one graph, use `import_alignment`.
+
         Parameters
         ----------
         filename : str
-            Path or URL of the FASTA file, optionally bgzip-compressed. Relative paths are resolved
-            against the current working directory.
+            Local path of the FASTA file, optionally bgzip-compressed. Relative paths
+            are resolved against the current working directory.
         sample : str, optional
             Sample to import into. Defaults to the default sample, ``"reference"``.
         collection : str, optional
             Collection to import into. Defaults to the repository's default collection.
         fai : str, optional
-            The ``.fai`` index of a remote, indexed, bgzip-compressed FASTA.
+            FASTA index (``.fai``). This also works for a local uncompressed FASTA.
         gzi : str, optional
-            The ``.gzi`` index of a remote, indexed, bgzip-compressed FASTA.
+            Compression index (``.gzi``) for BGZF files only.
 
         Returns
         -------
@@ -1171,16 +1276,16 @@ class Repository:
         Parameters
         ----------
         filename : str
-            Path or URL of the FASTA file, optionally bgzip-compressed. Relative paths are resolved
-            against the current working directory.
+            Local path of the FASTA file, optionally bgzip-compressed. Relative paths
+            are resolved against the current working directory.
         reference : str
             Name of the reference sample.
         collection : str, optional
             Collection to import into. Defaults to the repository's default collection.
         fai : str, optional
-            The ``.fai`` index of a remote, indexed, bgzip-compressed FASTA.
+            FASTA index (``.fai``). This also works for a local uncompressed FASTA.
         gzi : str, optional
-            The ``.gzi`` index of a remote, indexed, bgzip-compressed FASTA.
+            Compression index (``.gzi``) for BGZF files only.
 
         Returns
         -------
@@ -1202,14 +1307,30 @@ class Repository:
         Pass a Biopython ``Bio.Align.Alignment`` from ``Align.read()``, a
         ``Bio.Align.MultipleSeqAlignment`` from ``AlignIO.read()``, or an iterable
         of equal-width strings or ``SeqRecord`` objects. Use ``-`` for gaps.
-        Every row must contain at least one residue.
+        Every row must contain at least one residue. Pass the alignment itself to keep
+        gap positions. The ``.sequences`` attribute of a Biopython ``Alignment`` omits gaps.
+
+        Choose a new graph ``name`` in the destination sample. As for `import_sequence`,
+        ``sample`` can be a name or a `Sample` object. An explicit ``collection`` overrides
+        the object's collection.
 
         The sequence type defaults to ``"DNA"``. Pass ``"AA"`` for proteins, ``"RNA"`` for RNA,
         or any nonblank type label. Gen stores this label for the whole alignment.
 
-        The returned loci preserve row order and duplicates. Only the first row
-        is stored as the reference path and supplies graph coordinates.
-        Row labels stay with the alignment.
+        The first ungapped row defines the graph's coordinates. Keep the returned
+        loci to recover the exact input routes, in row order, including duplicates.
+        `SequenceGraph.all_sequences` can include new combinations where rows meet
+        and diverge again. Row labels stay with the alignment. Pair the loci with
+        ``alignment.sequences`` for ``Alignment`` or with the records themselves for
+        ``MultipleSeqAlignment``.
+
+        Examples
+        --------
+        >>> graph, rows = repo.import_alignment("aligned", ["MAK", "FAC"], sequence_type="AA")
+        >>> [row.sequence for row in rows]
+        ['MAK', 'FAC']
+        >>> len(graph.all_sequences())
+        4
         """
     def import_sequence(
         self,
@@ -1225,9 +1346,10 @@ class Repository:
         r"""
         Add one sequence, given in Python, as a new sequence graph.
 
-        Use it for sequences you have in hand rather than in a file. Call it repeatedly with the
-        same ``sample`` to build up a sample from several sequences. For many sequences,
-        `import_fasta` is faster.
+        Use a different graph name for each sequence in a sample. Pass the same sample
+        name on each call, or obtain a live `Sample` with `new_sample` before the first
+        import. For a file of independent records, use `import_fasta`. A ``SeqRecord``
+        contributes only its sequence and name. To keep GenBank features, use `import_genbank`.
 
         Parameters
         ----------
@@ -1235,16 +1357,17 @@ class Repository:
             The sequence. A Biopython ``SeqRecord`` supplies its id as the name unless ``name`` is
             given.
         name : str, optional
-            Name of the new sequence graph, used in region strings such as ``"name:0-100"``.
+            Graph name used in regions such as ``"name:0-100"``. Required for strings and ``Seq``.
         sample : str or Sample, optional
             Sample to add it to. Defaults to the default sample, ``"reference"``.
         circular : bool, default False
             Store the sequence as a circular molecule, such as a plasmid.
         collection : str, optional
-            Collection to add it to. Defaults to the repository's default collection.
+            Defaults to the supplied `Sample` object's collection, otherwise the repository default.
         exist_ok : bool, default False
-            If the sample already holds a graph of this name with exactly this sequence, return it
-            instead of raising. An explicitly supplied sequence type must also match.
+            Reuse a graph of this name only if it spells exactly one distinct sequence
+            matching the input. Matching just the current path is insufficient. An explicit
+            ``sequence_type`` must also match.
         sequence_type : str, optional
             Molecule type to store with the sequence. Defaults to ``"DNA"``.
             Use ``"AA"`` for a protein.
@@ -1252,13 +1375,14 @@ class Repository:
         Returns
         -------
         SequenceGraph
-            The new sequence graph.
+            The new graph, or the matching graph reused with ``exist_ok=True``.
 
         Raises
         ------
+        ValueError
+            If the sequence or name is empty, the required name is missing or the type is blank.
         RuntimeError
-            If the sample already holds a sequence graph of this name, unless ``exist_ok`` is set
-            and its sequence is the same.
+            If the name is taken and the graph cannot be reused.
 
         Examples
         --------
@@ -1281,7 +1405,9 @@ class Repository:
         r"""
         Add one sequence, given in Python, to a reference sample.
 
-        Like `import_sequence`, but into a reference sample, which other samples are derived from.
+        Use the reference sample's name with `update_with_vcf`. As with `import_sequence`,
+        strings and Biopython ``Seq`` values require ``name``. A ``SeqRecord`` supplies its
+        id by default and its features are ignored.
 
         Parameters
         ----------
@@ -1294,14 +1420,14 @@ class Repository:
         circular : bool, default False
             Store the sequence as a circular molecule.
         collection : str, optional
-            Collection to add it to. Defaults to the repository's default collection.
+            Defaults to the supplied `Sample` object's collection, otherwise the repository default.
         exist_ok : bool, default False
-            Return an existing graph of this name with exactly this sequence instead of raising.
+            Reuse a graph of this name only if its sole distinct sequence matches the input.
 
         Returns
         -------
         SequenceGraph
-            The new sequence graph.
+            The new or reused reference graph.
         """
     def import_gfa(
         self,
@@ -1374,7 +1500,9 @@ class Repository:
 
         The library is a list of columns, or slots, each holding alternative parts. Every route
         through the graph picks one part per column, so the graph holds every combination without
-        listing them. Read the designs with `SequenceGraph.all_sequences`.
+        listing them. Use `SequenceGraph.all_sequences` only for small libraries. It
+        materializes every distinct sequence and can grow exponentially. Use
+        `SequenceGraph.mandatory_nodes` to find shared stretches without enumerating routes.
 
         To attach the library to a target, import it in a separate sample so the donor
         stays out of target exports. Use `SequenceGraph.add_subgraph` to keep the target's
@@ -1429,7 +1557,9 @@ class Repository:
         r"""
         Build a combinatorial library from a parts FASTA file and a layout CSV file.
 
-        The same as `import_library`, with the parts and columns read from files.
+        Each column specifies alternatives for one slot. For example, two rows
+        ``p1,g1`` and ``p2,g2`` allow four combinations, including ``p1`` with ``g2``.
+        Use the FASTA record names in the CSV. See `import_library` for the in-memory form.
         Pass the returned graph to `SequenceGraph.add_subgraph` or `SequenceGraph.splice`
         in the same repository.
 
@@ -1485,7 +1615,7 @@ class Repository:
         Raises
         ------
         ValueError
-            If ``id`` is a string that is not a hex hash.
+            If ``id`` is an invalid graph hash or identifies an operation.
         RuntimeError
             If no sequence graph has this id.
         """
@@ -1572,7 +1702,8 @@ class Repository:
         name : str, optional
             Keep only graphs with this name, such as a chromosome name.
         sample : str or Sample, optional
-            Keep only graphs of this sample.
+            A name matches across collections. A `Sample` also selects its own
+            collection unless ``collection`` is given explicitly.
         collection : str, optional
             Keep only graphs of this collection.
 
@@ -1587,7 +1718,11 @@ class Repository:
         """
     def add_remote(self, name: builtins.str, url: builtins.str) -> Remote:
         r"""
-        Add a remote.
+        Register a remote for an existing repository.
+
+        This saves the address locally. Use `fetch` to download a remote-tracking
+        branch, `pull` to merge changes or `push` to send commits. For a fresh
+        workspace, `clone` registers the remote and downloads the repository.
 
         Parameters
         ----------
@@ -1654,6 +1789,9 @@ class Repository:
         r"""
         Send a branch's new operations to a remote.
 
+        Finish any open transaction before syncing. Like `pull` and `fetch`, this refreshes
+        the repository connection. Look up samples and graphs again after syncing.
+
         Remotes that need authentication, such as GenHub, use the ``GENHUB_API_KEY`` environment
         variable when it is set, and otherwise the login of the ``gen`` command-line client.
 
@@ -1678,6 +1816,10 @@ class Repository:
         r"""
         Fetch a branch from a remote and merge it into the local branch.
 
+        Check out the intended local branch first and finish any open transaction.
+        Pull also transfers assets. Look up samples and graphs again to see the merged
+        state. Use `fetch` to update only the remote-tracking branch.
+
         Remotes that need authentication, such as GenHub, use the ``GENHUB_API_KEY`` environment
         variable when it is set, and otherwise the login of the ``gen`` command-line client.
 
@@ -1697,7 +1839,9 @@ class Repository:
         self, remote: str | Remote | None = None, branch: str | Branch | None = None
     ) -> None:
         r"""
-        Download a branch from a remote without changing the local branch.
+        Update the remote-tracking branch without changing the local checkout.
+
+        Finish any open transaction first. Use `pull` to merge the remote changes.
 
         Remotes that need authentication, such as GenHub, use the ``GENHUB_API_KEY`` environment
         variable when it is set, and otherwise the login of the ``gen`` command-line client.
@@ -1747,7 +1891,8 @@ class Repository:
         query : str
             The sequence to find.
         sgs : list of SequenceGraph, optional
-            The sequence graphs to search. Defaults to every sequence graph in the repository.
+            Pass a nonempty list to restrict the search. Both ``None`` and ``[]`` search
+            every graph in the repository.
         sequence_kind : {"dna", "ssdna", "exact", "protein"}, default "dna"
             How to read the query, as in `SequenceGraph.search`.
 
@@ -1776,7 +1921,8 @@ class Repository:
         Parameters
         ----------
         sgs : list of SequenceGraph, optional
-            The sequence graphs whose indexes to remove. Defaults to every index in the repository.
+            Pass a nonempty list to remove only those graphs' indexes. Both ``None``
+            and ``[]`` remove **all** search indexes in the repository.
         """
     def update_with_fasta(
         self,
@@ -1787,7 +1933,13 @@ class Repository:
         collection: typing.Optional[builtins.str] = None,
     ) -> Sample:
         r"""
-        Replace a region of a sample with the sequence in a FASTA file, as a new sample.
+        Derive a new sample with FASTA alternatives at a region of the parent.
+
+        A single record updates the current path for a named path region. Multiple
+        records add alternatives and leave the current path unchanged. Inspect the
+        routes with `SequenceGraph.all_sequences` on a small result. For a literal
+        replacement that removes the original span, use `Sample.copy` followed by
+        `SequenceGraph.replace` on the copy.
 
         Parameters
         ----------
@@ -1799,7 +1951,7 @@ class Repository:
         new_sample : str
             Name of the sample to create for the result.
         region_name : str
-            The region to replace, such as ``"chr1:100-200"``.
+            Zero-based, half-open region. ``"chr1:100-200"`` covers offsets 100 through 199.
         collection : str, optional
             Collection of the samples. Defaults to the repository's default collection.
 
@@ -1886,7 +2038,7 @@ class Repository:
         collection: typing.Optional[builtins.str] = None,
     ) -> builtins.list[Sample]:
         r"""
-        Apply the variants in a VCF file to a reference sample.
+        Create or update samples from VCF calls relative to a reference.
 
         By default each sample column of the VCF becomes a new sample derived from the reference,
         with the genotypes of that column, so heterozygous variants become alternative routes.
@@ -1914,7 +2066,8 @@ class Repository:
         Returns
         -------
         list of Sample
-            The samples created or updated.
+            The samples created or updated, even for a single output. Order can vary.
+            Use ``{s.name: s for s in samples}`` to select results by name.
 
         Raises
         ------
@@ -1926,9 +2079,15 @@ class Repository:
 
         Examples
         --------
-        >>> repo.import_fasta("hbb_reference.fa")
-        >>> patients = repo.update_with_vcf("hbb_sickle_cell.vcf", reference="reference")
-        >>> [sample.name for sample in patients]
+        >>> ref = repo.import_reference_fasta("reference.fa", "ref")
+        >>> samples = repo.update_with_vcf("calls.vcf", reference=ref.name)
+        >>> by_name = {s.name: s for s in samples}
+
+        For a file without sample columns, supply both an output name and a genotype.
+
+        >>> [design] = repo.update_with_vcf(
+        ...     "sites.vcf", reference=ref.name, sample="design", genotype="1"
+        ... )
         """
     def update_with_genbank(
         self,
@@ -1938,7 +2097,10 @@ class Repository:
         collection: typing.Optional[builtins.str] = None,
     ) -> Sample:
         r"""
-        Update a sample with the sequences and features of a GenBank file.
+        Update the named sample with sequences and features from a GenBank file.
+
+        To keep the parent unchanged, first use `Sample.copy` and pass the copy's
+        ``name`` here. Use `import_genbank` for an initial import.
 
         Parameters
         ----------
@@ -1967,10 +2129,10 @@ class Sample:
     sequence graphs of one sample. Get a sample from an import such as `Repository.import_fasta`,
     with `Repository.get_sample` or `Repository.new_sample`, or from `SequenceGraph.sample`.
 
-    A sample acts like a read-only list of its `SequenceGraph` objects: index it, iterate over it
-    and take its ``len()``. A graph can also be looked up by name, as in ``sample["chrI"]``, and
-    ``"chrI" in sample`` tests whether it is there. It reads the repository each time, so it sees graphs added after it was
-    created, and it can exist before any graph does.
+    A sample is a live view of the graphs sharing its name and collection. Indexing,
+    membership tests and ``len(sample)`` see the latest changes. Each iteration uses the
+    graphs present when it began. Use ``"chrI" in sample`` to test for a name and
+    ``sample["chrI"]`` to retrieve a unique match.
 
     Examples
     --------
@@ -2001,26 +2163,36 @@ class Sample:
         r"""
         The metadata of this sample, as a new dict.
 
-        Values keep their types: string, integer, float or boolean. A sample without metadata gives
-        an empty dict. Changing the dict does not change the sample; use `add_metadata`.
+        Metadata belongs to the sample name across collections. Graph membership
+        is specific to a collection. An existing sample without metadata gives an
+        empty dict. Values keep their original types. Use `add_metadata` to persist
+        changes made to the returned dict.
 
         Raises
         ------
         ValueError
             If the sample does not exist.
         """
-    def __len__(self) -> builtins.int: ...
+    def __len__(self) -> builtins.int:
+        r"""
+        Number of graphs currently in this sample and collection.
+        """
     def __getitem__(self, key: int | str) -> SequenceGraph:
         r"""
         One sequence graph, by position or by name.
 
-        Raises ``IndexError`` for a position out of range and ``KeyError`` for an unknown name.
+        Negative indices count from the end. Raises ``IndexError`` for an index out of
+        range and ``KeyError`` for a missing or ambiguous name. To inspect all matches,
+        use ``repo.get_sequence_graphs(name="chrI", sample=sample)``.
         """
     def __contains__(self, item: typing.Any) -> builtins.bool:
         r"""
         Whether the sample holds a sequence graph, given as a `SequenceGraph` or by name.
         """
-    def __iter__(self) -> SampleIterator: ...
+    def __iter__(self) -> SampleIterator:
+        r"""
+        Iterate over the graphs present at the start of this iteration.
+        """
     def plot(
         self,
         rows: typing.Optional[builtins.int] = None,
@@ -2036,9 +2208,12 @@ class Sample:
         r"""
         Draw this sample as an interactive widget, as text or as a PNG image.
 
-        The renderers are those of `SequenceGraph.plot`. The widget and the text drawing page
-        through the sample's sequence graphs with ``next_page()`` and ``prev_page()``. An image
-        shows the first graph.
+        The text and interactive widgets open on the first graph. Use ``next_page()``
+        and ``prev_page()`` to switch graphs, and the scroll methods to move within
+        one graph. Call ``save_png(path)`` on the desired page.
+
+        An image shows only the first graph. Use ``sample["chrI"].plot(renderer="image")``
+        for a specific graph. Only `SequenceGraph.plot` accepts ``detail``.
 
         Parameters
         ----------
@@ -2055,10 +2230,10 @@ class Sample:
         show_history : bool, default False
             Also draw the connections that edits retired, dimmed.
         align_path : bool, default True
-            Draw the current path as one straight row, with variants branching above and below it.
+            Draw the current path as one straight row, with variants branching above it.
         renderer : {"widget", "text", "image"}, optional
-            What to return, as in `SequenceGraph.plot`. Defaults to the widget in Jupyter and
-            to text elsewhere.
+            What to return, as in `SequenceGraph.plot`. Defaults to ``GEN_PLOT_RENDERER``
+            when set, otherwise the widget in Jupyter and text elsewhere.
         go_to : Position or SuperPosition or Locus or Annotation, optional
             Move the view to this target before drawing.
         font_size : float, default 13
@@ -2084,8 +2259,9 @@ class Sample:
         r"""
         Copy this sample, with all of its sequence graphs, into a new sample.
 
-        Edit the copy to keep the original as it was, for example to compare an engineered strain
-        with its parent.
+        Edit the copy independently of its parent. The copy stays in this collection
+        and inherits annotations. It starts with empty sample metadata. To carry over
+        the parent's metadata, call ``copy.add_metadata(parent.metadata)`` on the result.
 
         Parameters
         ----------
@@ -2102,33 +2278,43 @@ class Sample:
         Raises
         ------
         ValueError
-            If ``new_name`` is empty or this sample's own name.
+            If ``new_name`` is empty or already used by any sample in this repository.
         RuntimeError
-            If this sample has no sequence graphs, or ``new_name`` is taken.
+            If this sample has no sequence graphs in this collection.
 
         Examples
         --------
-        >>> engineered = repo.get_sample("reference").copy("engineered")
-        >>> graph = engineered[0]
-        >>> graph.replace((graph[1000], graph[1005]), "GGATCC")
+        Group the copy and its edits in one `Repository.transaction` so a failed edit
+        also discards the new sample.
+
+        >>> parent = repo.get_sample("reference")
+        >>> with repo.transaction("Copy and edit the first chromosome"):
+        ...     engineered = parent.copy("engineered")
+        ...     graph = engineered[0]
+        ...     change = graph.replace((graph[1000], graph[1005]), "GGATCC")
         """
     def add_metadata(self, metadata: dict) -> None:
         r"""
         Add or update metadata of this sample, such as its strain, organism or growth temperature.
 
-        Keys already present are updated and others are kept. The change is recorded as an
-        operation, so it follows branches, checkout and reset like any other change.
+        Update the supplied keys and keep the others. The entire dictionary is
+        validated before writing. Repeating an update with identical values creates
+        no history entry. Like sequence edits, changes follow branches and resets.
 
         Parameters
         ----------
         metadata : dict
-            Keys are strings. Values are strings, integers that fit in 64 bits, finite floats or
-            booleans.
+            Keys are strings. Values are strings, signed 64-bit integers, finite
+            floats or booleans.
 
         Raises
         ------
+        TypeError
+            If a key or value has an unsupported type.
         ValueError
-            If a key or value has another type, or a float is not finite. Nothing is written then.
+            If the sample does not exist yet or a float is infinite or NaN.
+        OverflowError
+            If an integer falls outside the signed 64-bit range.
 
         Examples
         --------
@@ -2154,7 +2340,9 @@ class Sequence:
     combinatorial libraries are built from named ones with `Repository.import_library`. A `Sequence`
     behaves like the string of its bases: ``str(sequence)`` gives them, and it compares, sorts,
     hashes, slices and has a length like that string. Comparisons and hashes use only the bases.
-    Slices keep the strand and drop the name.
+    Slices keep the strand and drop the name. Pass ``None`` for an unnamed sequence,
+    as in ``gen.Sequence(None, "ACGT")``. Use `Repository.import_sequence` with a
+    string to create a graph you can edit.
 
     Parameters
     ----------
@@ -2208,13 +2396,19 @@ class Sequence:
         """
     def __str__(self) -> builtins.str: ...
     def __repr__(self) -> builtins.str: ...
-    def __len__(self) -> builtins.int: ...
+    def __len__(self) -> builtins.int:
+        r"""
+        Number of bases or amino acids in the sequence.
+        """
     def __hash__(self) -> builtins.int: ...
     def __richcmp__(self, other: typing.Any, operator: int) -> builtins.bool:
         r"""
         Compare the bases with another `Sequence` or a string; the name is not compared.
         """
-    def __contains__(self, needle: builtins.str) -> builtins.bool: ...
+    def __contains__(self, needle: builtins.str) -> builtins.bool:
+        r"""
+        Whether the sequence contains the literal string, matching case.
+        """
     def __getitem__(self, key: typing.Any) -> typing.Any:
         r"""
         One base as a string, or a slice as a `Sequence`. Slices take a step of 1 only.
@@ -2227,21 +2421,24 @@ class SequenceGraph:
 
     A sequence graph stores sequence in nodes joined by edges. Every route from the start of the
     graph to its end spells one possible sequence, so a single graph can hold a reference together
-    with its variants, edits and design alternatives. The graph's current path is one such route,
-    and region strings such as ``"chr1:100-200"`` and integer coordinates count along it.
-    Use ``graph[i]`` for a single `Position`, ``graph[i:j]`` for a `Locus` or ``graph[:]`` for the
-    entire current path. Negative indices count from the end.
+    with its variants, edits and design alternatives. The current path defines the coordinates for
+    indexing and graph regions such as ``"chr1:100-200"``. An edit can shift those coordinates.
+    Read ``graph.current_path`` (shorthand ``graph[:]``) for the entire path as a `Locus`.
+    Use ``graph[i]`` for one `Position` or ``graph[i:j]`` for a slice. Negative indices count
+    from the end.
 
     Get a sequence graph from a `Repository` import, such as `Repository.import_fasta` or
-    `Repository.import_sequence`, from a `Sample`, or with `Repository.get_sequence_graphs`. Every
-    edit made through it is recorded in the repository's history.
+    `Repository.import_sequence`, from a `Sample`, or with `Repository.get_sequence_graphs`.
+    Use `replace`, `insert` and `delete` to change existing routes. Use `add_variant`,
+    `add_insertion` and `add_bypass` to keep the originals and leave the current path
+    unchanged. Group related edits with `transaction`.
 
     A sequence graph keeps a connection to the repository that returned it, so it cannot be passed
     to another thread. Pass its `id` instead and look it up again from a `Repository` opened in that
     thread::
 
         graph_id = graph.id
-        path = str(repo.gen_dir)
+        path = str(repo.gen_dir.parent)
 
         def worker():
             graph = gen.Repository(path).get_sequence_graph(graph_id)
@@ -2268,15 +2465,26 @@ class SequenceGraph:
     @property
     def id(self) -> HashId:
         r"""
-        Content hash identifying this sequence graph.
+        Identifier for this graph in its sample and collection.
 
-        Pass it to `Repository.get_sequence_graph` to get the graph again, for example from another
-        `Repository` object.
+        The id stays the same when you edit the graph. Use `Repository.get_sequence_graph`
+        to retrieve it again and `Repository.get_operations` to inspect its history.
         """
     @property
     def sample(self) -> Sample:
         r"""
         The `Sample` this sequence graph belongs to.
+        """
+    @property
+    def current_path(self) -> Locus:
+        r"""
+        A `Locus` snapshot of the current path at the time of access.
+
+        Later edits leave this snapshot unchanged. Read ``graph.current_path`` again
+        for the updated path. ``graph[:]`` is shorthand for this read-only property.
+        An empty path gives a locus of length zero. A missing path raises `ValueError`.
+        Use `all_sequences` for distinct sequences across routes, or `set_path` to
+        choose a complete route for indexing and default FASTA export.
         """
     @property
     def annotations(self) -> builtins.list[Annotation]:
@@ -2285,8 +2493,10 @@ class SequenceGraph:
 
         Annotations stored in the repository, such as GenBank features and those added with
         `add_annotation`, come first. The features of files recorded with
-        `Repository.import_annotations` follow, read in full, with the file's name as their
-        ``track``.
+        `Repository.import_annotations` follow, read in full. Their `Annotation.track`
+        uses the display name supplied at import or the file name. Check the current
+        path before using file features as edit targets. An upstream insertion or
+        deletion can shift the bases under the file's fixed coordinates.
 
         Returns
         -------
@@ -2352,9 +2562,12 @@ class SequenceGraph:
         r"""
         Start a transaction on this graph's repository.
 
-        The same as `Repository.transaction`, for code that only has the graph. It covers the whole
-        repository, not only this graph: edits to other graphs made while it is open are recorded in
-        the same operation, or discarded with it.
+        Use this form of `Repository.transaction` when you only have a graph. It starts
+        immediately and covers every graph on the same repository connection. A separate
+        `Repository` opened on the same folder has its own transaction.
+
+        Use ``with graph.transaction("Edit and annotate"):`` to commit on normal exit
+        and roll back if an exception leaves the block.
 
         Parameters
         ----------
@@ -2385,11 +2598,14 @@ class SequenceGraph:
         r"""
         Draw this sequence graph as an interactive widget, as text or as a PNG image.
 
-        In a Jupyter notebook this returns the interactive widget, which needs the ``jupyter`` extra.
-        Anywhere else, such as a terminal, a script or an AI agent's Python session, it returns a
-        text drawing. ``renderer`` chooses one explicitly, or a PNG image. The widget and the text drawing have the same
-        navigation methods, such as ``go_to()``, ``show()`` and ``save_png(path)``; see
-        :doc:`/api/widgets`.
+        Use ``print(graph.plot(renderer="text"))`` in a terminal. Read the drawing
+        from left to right. Nodes hold sequence fragments, lines show connections
+        and ellipses stand for omitted bases.
+
+        The interactive and text widgets share the :doc:`/api/widgets` controls.
+        Use ``go_to()`` to navigate, ``show()`` to highlight, then ``save_png(path)``
+        to capture the view. After editing the sequence, call `plot` again to load
+        the updated graph.
 
         Parameters
         ----------
@@ -2415,11 +2631,13 @@ class SequenceGraph:
 
             Defaults to the theme's palette.
         show_history : bool, default False
-            Also draw the connections that edits retired, dimmed, instead of hiding them along with
-            the nodes only they reach.
+            Include dimmed alternatives and dashed connections retired by edits.
+            This shows previous routes. Use `Repository.get_operations` for the edit history.
         align_path : bool, default True
-            Draw the current path as one straight row, with variants branching above and below it
-            and annotations below the sequence. Without a current path, no row is aligned.
+            Draw the current path as one straight row, with variants above it and
+            annotations below the sequence. The scale follows the current path,
+            which edits can change. Set to ``False`` for a centered layout.
+            Without a current path, no row is aligned.
         renderer : {"widget", "text", "image"}, optional
             What to return. ``"widget"`` is the interactive Jupyter widget, ``"text"`` a drawing in
             characters to print and navigate, and ``"image"`` a PNG image that notebooks display
@@ -2446,7 +2664,8 @@ class SequenceGraph:
 
         Examples
         --------
-        >>> widget = graph.plot(detail="full", go_to=graph.search("CCCGGG")[0])
+        >>> [hit] = graph.search("CCCGGG", sequence_kind="ssdna")
+        >>> widget = graph.plot(renderer="text", detail="full", go_to=hit)
         >>> widget.save_png("orf.png")
         >>> print(graph.plot(renderer="text"))
         >>> graph.plot(renderer="image").save_png("graph.png")
@@ -2461,7 +2680,9 @@ class SequenceGraph:
         alternative that the current path does not take.
 
         With the default ``"dna"`` kind, a palindromic query, such as the EcoRI site, is found once
-        on each strand.
+        on each strand. Check the number and strand of hits before choosing an edit
+        target. To require a single forward hit, unpack the result as
+        ``[hit] = graph.search("GAATTC", sequence_kind="ssdna")``.
 
         Parameters
         ----------
@@ -2502,20 +2723,42 @@ class SequenceGraph:
         r"""
         Read a `Position` or a slice of the graph's current path.
 
-        Slice bounds are zero-based and half-open. An empty slice or out-of-range index
-        raises `IndexError`. A missing current path or a step other than 1 raises `ValueError`.
+        Slice bounds are zero-based and half-open. ``graph[:]`` returns the entire path,
+        even when it has no bases. Other empty slices and out-of-range indices
+        raise `IndexError`. A missing current path or a step other than 1 raises `ValueError`.
+        """
+    def set_path(self, path: Locus) -> None:
+        r"""
+        Make a complete forward `Locus` the current path without changing any graph edges.
+
+        This changes the coordinates used by indexing, `region` and plots with
+        ``align_path=True``, as well as the default FASTA output. To inspect a route
+        without selecting it, use `compose`.
+
+        The locus omits the zero-width sentinels. Its first base must follow
+        ``graph.source`` and its last base must lead to ``graph.sink``. Every join
+        must still exist. A partial or disconnected route raises ``ValueError``.
+        An empty locus is valid only for a direct source-to-sink bypass.
+
+        Examples
+        --------
+        >>> original = graph.current_path
+        >>> variant = graph.add_variant(graph[2], "TT")
+        >>> graph.set_path(path=graph.compose([variant]))
+        >>> graph.set_path(path=original)
         """
     def locus(self, start: int | Position, end: int | Position) -> Locus:
         r"""
         The `Locus` between two coordinates of the current path.
 
-        Coordinates are 0-based and half-open, like Python slices, and count along the graph's
-        current path. ``graph.locus(100, 110)`` is the same as ``graph.region("name:100-110")``
-        without building the string.
+        Integer bounds are zero-based and half-open. ``graph.locus(4, 8)`` covers
+        offsets 4 through 7, even on an unnamed graph. Both bounds must be in range.
+        Use ``graph[4:8]`` for Python slice clipping.
 
-        Two `Position` arguments name the span by its first and last base, both included, so
-        ``graph.locus(locus.start, locus.end)`` gives back ``locus``. Both positions must lie
-        on the current path, read on its strand, and the start must not come after the end.
+        Two `Position` arguments include **both** bases. For example,
+        ``graph.locus(graph[4], graph[7])`` covers the same four bases. Supply positions
+        in reading order on the current path's strand. This returns a single route.
+        Use `subgraph` to keep alternatives between the endpoints.
 
         Parameters
         ----------
@@ -2552,9 +2795,10 @@ class SequenceGraph:
         r"""
         The `Locus` a region string names, without editing anything.
 
-        A region string is ``"name:start-end"``: the name of the sequence graph and a 0-based,
-        half-open interval along its current path. Use its endpoints for edits, read
-        its ``.sequence``, or move a widget with ``go_to()``.
+        Use ``"name:start-end"`` with a graph, path or annotation name. Coordinates are
+        zero-based and exclude the end. A graph name uses its current path when present,
+        so upstream edits can shift the bases under the same region string. Use `locus`
+        for an unnamed graph.
 
         Parameters
         ----------
@@ -2569,7 +2813,8 @@ class SequenceGraph:
         Raises
         ------
         ValueError
-            If the region cannot be resolved in this sequence graph.
+            If the name cannot be resolved, belongs to another graph, or the interval
+            is empty, out of range or ambiguous across routes.
 
         Examples
         --------
@@ -2592,8 +2837,9 @@ class SequenceGraph:
 
         Examples
         --------
+        >>> graph = repo.import_sequence("AAAACCCCGGGGTTTT", name="alternatives")
         >>> hit = graph.locus(4, 8)
-        >>> graph.add_variant((hit.start, hit.end), "AAAA")
+        >>> variant = graph.add_variant((hit.start, hit.end), "AAAA")
         >>> [str(sequence) for sequence in graph.all_sequences()]
         ['AAAAAAAAGGGGTTTT', 'AAAACCCCGGGGTTTT']
         """
@@ -2659,14 +2905,21 @@ class SequenceGraph:
         r"""
         Whether a directed path leads from ``source`` to ``target`` in the current graph.
 
-        A node reaches itself in zero steps. Raises ``ValueError`` if either node is absent.
+        A node reaches itself in zero steps. Indirect routes count. To test whether
+        two bases are directly adjacent in reading order, use ``right in (left + 1)``
+        on their positions. Raises ``ValueError`` if either node is absent.
         """
     def to_dict(self) -> typing.Any:
         r"""
         The graph as a Python dict, for analysis with your own code.
 
-        This export includes junctions and connections before pruning. Use `successors`
-        and `predecessors` to navigate the current routes through junctions.
+        This snapshot includes junctions and connections before pruning. A route in it
+        may be absent from the current graph. Use `successors` and `predecessors` to
+        navigate current routes through junctions.
+
+        Editing the dictionary leaves the repository unchanged. Refresh it after edits.
+        The `Node` objects still use the repository to read sequence and positions.
+        Each ``edge_id`` is a hashable `HashId` you can compare across snapshots.
 
         The dict has two keys:
 
@@ -2702,7 +2955,12 @@ class SequenceGraph:
         Paths follow the direction of the graph's connections and cover the routes that sequence
         reading sees, so a route removed by an edit does not count, while an alternative kept with
         `add_variant` does. Each position stands for the whole node it is on, whatever its strand.
-        Neither end node is listed, nor are nodes without sequence.
+        Both boundary nodes are excluded in full, even when a bound lies midway through
+        a node. Nodes without sequence are omitted too.
+
+        Use this to find possible cut sites shared by all designs without enumerating
+        a library. Equal bases on separate branches can be conserved without belonging
+        to a shared node. A part annotation may also span several nodes.
 
         Parameters
         ----------
@@ -2725,13 +2983,15 @@ class SequenceGraph:
         Examples
         --------
         >>> [node.sequence for node in graph.mandatory_nodes()]
-        >>> left, right = graph.search("GAATTC")[0], graph.search("GGATCC")[0]
+        >>> [left] = graph.search("GAATTC", sequence_kind="ssdna")
+        >>> [right] = graph.search("GGATCC", sequence_kind="ssdna")
         >>> shared = graph.mandatory_nodes(start=left.end, end=right.start)
         """
     def to_rustworkx(self) -> typing.Any:
         r"""
         The graph as a `rustworkx.PyDiGraph`.
 
+        This snapshot includes junctions and unpruned connections. Rebuild it after edits.
         Each node's data is a dict whose ``key`` is the `Node`. Each edge's data is the list of
         connection dicts described in `to_dict`. Requires the optional ``rustworkx`` package.
 
@@ -2749,6 +3009,7 @@ class SequenceGraph:
         r"""
         The graph as a `networkx.DiGraph`.
 
+        This snapshot includes junctions and unpruned connections. Rebuild it after edits.
         Nodes are `Node` objects. Each edge's ``attr_dict`` is the list of connection dicts
         described in `to_dict`. Requires the optional ``networkx`` package.
 
@@ -2775,15 +3036,17 @@ class SequenceGraph:
         r"""
         Write the sequence graphs of this graph's sample to a FASTA file.
 
-        Every sequence graph in the same sample and collection is written, not only this one.
+        This writes the **whole sample** in this collection. The default export follows
+        current paths, so newly added alternatives may be absent. For just one graph's
+        current sequence, read ``graph.current_path.sequence``.
 
         Parameters
         ----------
         filename : str
             Path of the FASTA file to write.
         all_sequences : bool, default False
-            Write every sequence the graphs can spell, as in `all_sequences`, named ``"{graph
-            name}.{n}"`` from 1. By default only the current path of each graph is written.
+            Enumerate distinct sequences as in `all_sequences`, with headers such as
+            ``chr1.1`` and ``chr1.2``. Large libraries can produce exponentially many records.
         """
     def export_gfa(
         self, filename: builtins.str, node_max: typing.Optional[builtins.int] = None
@@ -2791,8 +3054,9 @@ class SequenceGraph:
         r"""
         Write the sequence graphs of this graph's sample to a GFA file.
 
-        Every sequence graph in the same sample and collection is written, with its nodes, edges and
-        paths.
+        This writes nodes, edges and paths for the **whole sample** in this collection.
+        The file can include retired connections after edits. Use `export_fasta` for
+        the sequences of current paths.
 
         Parameters
         ----------
@@ -2805,8 +3069,10 @@ class SequenceGraph:
         r"""
         Write the sequence graphs of this graph's sample to a GenBank file, with their annotations.
 
-        Every sequence graph in the same sample and collection is written, each along its current
-        path.
+        This writes current paths for the **whole sample** in this collection. Only
+        stored annotations that project onto those paths are included. Tracks attached
+        with `Repository.import_annotations` are visible in `annotations` but omitted
+        from GenBank output.
 
         Parameters
         ----------
@@ -2900,7 +3166,9 @@ class SequenceGraph:
         ----------
         target : Locus
             The span to annotate. It must cover at least one base of this sequence graph.
-            For introduced sequence, pass the ``locus`` of the edit's `Allele`.
+            For introduced sequence, pass ``allele.locus``. Deletions and bypasses
+            introduce no bases to annotate. For a temporary label, construct an
+            `Annotation` directly.
         name : str
             Name of the annotation.
         track : str, default "default"
@@ -2939,9 +3207,12 @@ class SequenceGraph:
             First base to read, on its own strand. Omit to include every starting branch.
             ``graph[0]`` selects only the first base of the current path.
         strand : {"forward", "reverse"}, optional
-            Direction for whole-graph translation. Defaults to forward.
+            Direction for whole-graph translation. Defaults to forward. Use ``"reverse"``
+            to read from the opposite end. Omit this argument when supplying ``start``.
         frame : {0, 1, 2}, default 0
-            Number of bases already read in the initial codon. Skip any incomplete codon.
+            Number of bases already read in the initial codon. With ``0``, translation
+            begins at the first base. With ``1``, skip two bases to finish the partial
+            codon. With ``2``, skip one. A trailing incomplete codon is dropped.
         codon_table : int, default 1
             NCBI genetic code number.
         name : str, optional
@@ -2952,7 +3223,8 @@ class SequenceGraph:
         Returns
         -------
         SequenceGraph
-            A new protein graph stored in the same sample.
+            A new protein graph with the same sample name. Choose a different graph
+            name when translating another region into the same sample and collection.
 
         Raises
         ------
@@ -2961,6 +3233,8 @@ class SequenceGraph:
         ValueError
             If the start is a graph terminal, the base cannot be found, or both
             ``start`` and ``strand`` are given.
+        RuntimeError
+            If the strand, frame or genetic code is unknown, or the destination name is taken.
 
         Examples
         --------
@@ -2982,10 +3256,14 @@ class SequenceGraph:
         Reverse translate a protein graph into DNA with DNA Chisel.
 
         Install the optional dependency with ``python -m pip install "gen[codon]"``.
-        Gen preserves the amino acid sequence on each route. It optimizes the
-        current path first. Without a live current path, it favors chromosome-zero
-        edges, then fewer edges. Shared residues keep their assigned codons as
-        Gen covers remaining residues and deletions with representative paths.
+        Import ``gen.codon_optimization`` to check it is available. Gen reads the
+        graph as amino acids and preserves translation automatically. It satisfies
+        required constraints before optimizing preferences.
+
+        Gen optimizes the current path first. Without a live current path, it favors
+        chromosome-zero edges, then fewer edges. Shared residues keep their assigned
+        codons as Gen covers remaining residues and deletions with representative paths.
+        These paths can cover every residue without visiting every combination.
 
         Use `SequenceGraph.reverse_translate_with_paths` to check specific
         combinations and get their DNA sequences in order. If DNA Chisel
@@ -2998,19 +3276,24 @@ class SequenceGraph:
             from ``gen.codon_optimization``.
             Locations use DNA coordinates on each complete path. Only whole-sequence
             ``AvoidPattern`` constraints with ``EnzymeSitePattern`` get an additional
-            graph-wide check, including junctions on unselected paths.
+            graph-wide check, including junctions on unselected paths. For other constraints
+            such as GC content or plain motifs, supply all intended combinations to
+            `reverse_translate_with_paths` to check each one.
         objectives : iterable, optional
-            Preferences to optimize while satisfying the constraints. For codon
-            usage, pass ``CodonOptimize`` with a species or a custom ``codon_usage_table``.
+            Preferences to optimize while satisfying the constraints. For codon usage,
+            pass ``CodonOptimize`` with a species or a custom ``codon_usage_table``.
+            Objectives guide the search and carry no guarantee for every route.
         codon_table : int, default 1
-            NCBI genetic code number.
+            NCBI genetic code number. Choose host codon preferences in ``objectives``.
         output_collection : str, optional
             Destination collection. Defaults to this graph's collection.
         name : str, optional
-            Name of the DNA graph. Defaults to ``"{graph.name} (DNA)"``.
+            Name of the DNA graph. Defaults to ``"{graph.name} (DNA)"``. Choose a
+            distinct name to keep multiple results in the same sample and collection.
         seed : int, optional
             Unsigned 32-bit integer to replay the starting codons and DNA Chisel
             search with the same inputs and dependency versions. Omit for a fresh run.
+            Each call makes one attempt and restores NumPy's global random state.
 
         Returns
         -------
@@ -3049,12 +3332,12 @@ class SequenceGraph:
 
         Pass an iterable of nonempty, live forward `Locus` objects from this
         graph, for example the result of `SequenceGraph.compose_many`. After the
-        reference, Gen processes the loci in caller order. Put a combination
-        first to optimize its new codons together.
-        Assigned codons stay fixed, so order can affect success. Gen checks each
-        distinct combination, then covers remaining residues and deletions with
-        complete paths. Empty input uses the same representatives as
-        `SequenceGraph.reverse_translate`.
+        reference, Gen processes the loci in caller order. If you need both a double
+        variant and its single variants, put the double variant first so its two new
+        codons can be optimized together. Earlier assignments stay fixed. Gen checks
+        each distinct combination, then covers remaining residues and deletions with
+        representative routes. An empty list uses the same representatives as
+        `SequenceGraph.reverse_translate` and returns no projected loci.
 
         Partial loci retain their chosen variants. Gen checks complete routes
         with reference flanks where possible, then clips the result. A locus
@@ -3062,9 +3345,13 @@ class SequenceGraph:
         Only global restriction enzyme site constraints get a graph-wide check.
 
         The DNA graph retains all live variants and stores only the reference
-        as a named path. The returned list of DNA loci preserves input order,
-        duplicates and exact routes, with three bases per residue. A failed
-        check leaves no derived graph.
+        as a named path. A failed check leaves no derived graph.
+
+        Unpack the result as ``dna, projected = protein.reverse_translate_with_paths(paths)``.
+        Keep ``projected`` to match each input locus to its DNA in order, including
+        duplicates. Each residue maps to three bases, so ``projected[0][3:6]`` is the
+        second codon of the first selection. Calling ``dna.all_sequences()`` would
+        collapse identical strings and could include additional combinations.
 
         Accepts the same options as `SequenceGraph.reverse_translate`, including ``seed`` for
         reproducible starting codons and optimization. For constraints and objectives,
@@ -3092,17 +3379,34 @@ class SequenceGraph:
         r"""
         Split a graph into ordered pieces in one transaction.
 
-        Supply one kind of breakpoint in traversal order. Integers cut at zero-based
-        current-path offsets. Forward positions cut before the given base. Each
-        forward locus specifies an unbranched overlap shared by two adjacent pieces.
-        Overlapping pieces require distinct samples. An empty list gives one piece.
+        Returns one more graph than there are breakpoints, in traversal order.
+        An empty list copies the whole graph. Supply ``new_sample``, ``new_name`` or
+        both. Each sample and graph name pair must be unique and available.
 
-        Pass a string for a shared new_sample or one sample per piece. Supply
-        new_name for multiple pieces in one sample. Omitting new_sample uses
-        the source sample. Each list must have one entry per piece. Pieces that
-        keep the graph name inherit annotations. Renamed pieces copy intersecting
-        database annotations. A permanent ``..`` prefix or suffix marks a
-        clipped start or end in feature reading order.
+        Parameters
+        ----------
+        breakpoints : list of int or list of Position or list of Locus
+            Use one kind of breakpoint throughout, in traversal order.
+
+            - Increasing integer offsets cut inside the current path. A cut at 4
+              starts the next piece at ``graph[4]``.
+            - A forward `Position` starts the next piece and needs one preceding base.
+            - A nonempty forward `Locus` is included in both neighboring pieces.
+              Overlaps must be unbranched and disjoint. Use separate samples for them.
+        new_sample : str or list of str, optional
+            One sample for all pieces or one name per piece. Defaults to the source sample.
+        new_name : list of str, optional
+            One graph name per piece. Required when several pieces share a sample.
+            Keeping the source name lets pieces inherit later parent annotations.
+            Renaming copies a snapshot of stored annotations, excluding file tracks.
+            A permanent ``..`` prefix or suffix marks a clipped end in feature reading order.
+
+        Examples
+        --------
+        Keep the graph name across three samples, or name three parts in one sample.
+
+        >>> pieces = graph.chunks([4, 8], new_sample=["left", "middle", "right"])
+        >>> parts = graph.chunks([4, 8], new_sample="parts", new_name=["x", "y", "z"])
         """
     def subgraph(
         self,
@@ -3115,10 +3419,16 @@ class SequenceGraph:
         r"""
         Copy every route between the selected starts and ends into a new sample.
 
-        Position bounds include both endpoints. Either side can be a `SuperPosition`
-        to select several arms. Every endpoint must participate in a route, but
-        parallel arms can remain separate. The copy has a current path when the
-        source's current path crosses both boundaries.
+        The copy keeps the graph name. Pass two integers for a half-open interval,
+        or pass forward positions separately to include both endpoints. In the
+        position form, use ``None`` for an open end or a `SuperPosition` for several
+        arms. Every endpoint must participate in a route, but parallel arms can
+        remain separate.
+
+        The copy has a current path only when the source's path crosses both
+        boundaries. On an off-path copy, use `search` to find a route. To return
+        an edited piece to its parent with `splice`, save the positions just
+        outside the selected interval before editing.
 
         Parameters
         ----------
@@ -3150,12 +3460,13 @@ class SequenceGraph:
 
         Examples
         --------
-        >>> mcs = graph.subgraph("mcs", 390, 460)
-        >>> hit = graph.search("GAATTC")[0]
-        >>> site = graph.subgraph("ecori-site", hit.start, hit.end)
-        >>> starts = first.start | second.start
-        >>> ends = first.end | second.end
-        >>> arms = graph.subgraph("arms", starts, ends, relabel_nodes=True)
+        >>> graph = repo.import_sequence("AAAACCCCGGGG", name="parent")
+        >>> piece = graph.subgraph("middle", 4, 8)
+        >>> piece.current_path.sequence
+        'CCCC'
+        >>> independent = graph.subgraph("copy", graph[4], graph[7], relabel_nodes=True)
+        >>> independent.current_path.sequence
+        'CCCC'
         """
     def replace(
         self,
@@ -3165,16 +3476,28 @@ class SequenceGraph:
         r"""
         Replace a single position or an inclusive span with one shared sequence.
 
-        The endpoints must enclose all affected routes in strand reading order.
-        On the reverse strand, the new sequence is read on that strand. The
-        current path changes if it crosses the span. The reference stays intact.
+        Pass one `Position` for a single base or one tuple ``(hit.start, hit.end)``
+        for a whole locus. Both endpoints are included. Give them in reading order
+        on one strand and supply the new sequence as read on that strand.
+
+        An edit affects every route between the endpoints, including alternatives
+        added since you found the hit. To edit one fork arm, keep both endpoints
+        on that arm. Each endpoint can be a `SuperPosition`. Choose at most one
+        start and one end per route. A side entrance or exit raises `ValueError`.
+
+        One replacement joins every incoming flank to every outgoing flank. Edit
+        independent arms separately to preserve their pairings. The current path
+        changes if it crosses the span. Use `add_variant` to retain the original
+        routes or `delete` to remove the span without introducing bases.
 
         Returns an `Allele` whose ``locus`` covers the new sequence.
 
         Examples
         --------
-        >>> hit = graph.search("GAATTC")[0]
-        >>> new = graph.replace((hit.start, hit.end), "GAGTTC")
+        >>> [hit] = graph.search("GAATTC", sequence_kind="ssdna")
+        >>> with graph.transaction("Replace and label the site"):
+        ...     new = graph.replace((hit.start, hit.end), "GAGTTC")
+        ...     label = graph.add_annotation(new.locus, "replacement")
         """
     def add_variant(
         self,
@@ -3192,8 +3515,9 @@ class SequenceGraph:
 
         Examples
         --------
-        >>> hit = graph.search("GAATTC")[0]
+        >>> [hit] = graph.search("GAATTC", sequence_kind="ssdna")
         >>> variant = graph.add_variant((hit.start, hit.end), "GAGTTC")
+        >>> alternative = graph.compose([variant])
         """
     def delete(
         self, span: Position | tuple[Position | SuperPosition, Position | SuperPosition]
@@ -3201,8 +3525,13 @@ class SequenceGraph:
         r"""
         Remove one position or an inclusive span and join every incoming flank to every outgoing flank.
 
-        The endpoints must enclose all affected routes. The current path changes
-        if it crosses the span. The reference stays intact.
+        Pass a `Position` or a tuple ``(start, end)`` in reading order, as for `replace`.
+        Both endpoints are removed. A span across a fork removes the enclosed alternatives
+        too. To keep independent pairs of flanks, delete each arm separately.
+
+        The current path changes if it crosses the span. Use `add_bypass` to retain
+        the original routes. The returned `Allele` holds the requested endpoints in
+        ``span`` and has no ``locus``.
 
         Examples
         --------
@@ -3216,8 +3545,14 @@ class SequenceGraph:
         r"""
         Add a route skipping the inclusive span, retaining all existing paths.
 
-        Pass a single position or a pair as for `delete`. The returned `Allele`
-        records the requested span.
+        Pass a single position or a pair as for `delete`. The current path stays
+        unchanged. The returned `Allele` records the requested ``span`` and has no
+        ``locus``. Pass it to `compose` to read the route that skips those bases.
+
+        Examples
+        --------
+        >>> skip = graph.add_bypass((graph[2], graph[4]))
+        >>> shorter = graph.compose([skip])
         """
     def span_between(
         self, after: Position | SuperPosition, before: Position | SuperPosition
@@ -3225,12 +3560,53 @@ class SequenceGraph:
         r"""
         Return the inclusive span strictly between two flanks in reading order.
 
-        Step inward on this graph, collecting parallel bases into a `SuperPosition`.
-        Adjacent boundaries have no inclusive span and raise `ValueError`.
+        Both flanks are preserved. Step inward on this graph, collecting parallel
+        bases into a `SuperPosition`. The returned pair can be passed directly to
+        `replace` or `delete`. Adjacent boundaries have no span and raise `ValueError`.
+        Use `insert` to put new bases between adjacent flanks.
 
         Examples
         --------
         >>> graph.delete(graph.span_between(after=graph[1], before=graph[5]))
+        """
+    def connect(
+        self, *, before: Position | SuperPosition, after: Position | SuperPosition
+    ) -> None:
+        r"""
+        Connect every ``after`` position directly to every ``before`` position.
+
+        Supply both keywords in reading order on one strand. The positions can be on
+        different branches. With superpositions this adds every missing pairing.
+        Use separate calls to allow only specific pairs.
+        To close the ends and mark the graph as circular, use `circularize`.
+
+        Existing routes and the current path stay intact. To skip a span and get an
+        `Allele` for `compose`, use `add_bypass`. If no pair changes, `connect` raises
+        `ValueError` and records no operation.
+
+        Examples
+        --------
+        >>> graph.connect(after=graph[1], before=graph[5])
+        """
+    def disconnect(
+        self, *, before: Position | SuperPosition, after: Position | SuperPosition
+    ) -> None:
+        r"""
+        Retire the direct connections from ``after`` to ``before`` in reading order.
+
+        Supply both keywords on the same strand. With superpositions this cuts all
+        existing pairs between the sets, affecting every route that uses those steps.
+        No bypass is created. Use `delete` to remove a span and join its flanks.
+        If no pair changes, `disconnect` raises `ValueError` and records no operation.
+
+        The saved current path stays unchanged even if it uses a removed connection.
+        Use `set_path` to select a remaining route for indexing and default FASTA export.
+
+        Examples
+        --------
+        >>> left, right = graph[1], graph[5]
+        >>> graph.connect(after=left, before=right)
+        >>> graph.disconnect(after=left, before=right)
         """
     def insert(
         self,
@@ -3289,6 +3665,7 @@ class SequenceGraph:
             Insert just before this position.
         after : Position or SuperPosition, optional
             Insert just after this position.
+
         Returns
         -------
         Allele
@@ -3304,9 +3681,10 @@ class SequenceGraph:
 
         Examples
         --------
-        >>> hit = graph.search("ATG")[0]
-        >>> tag = graph.insert("CATCACCATCACCATCAC", after=hit.end)
-        >>> graph.insert("TAA", before=hit.start)
+        >>> [hit] = graph.search("ATG", sequence_kind="ssdna")
+        >>> tag = graph.insert("AC", after=hit.end)
+        >>> tag.locus.sequence
+        'AC'
         """
     def add_insertion(
         self,
@@ -3318,9 +3696,11 @@ class SequenceGraph:
         r"""
         Insert a sequence next to a position as an alternative, retaining all existing paths.
 
-        Takes the same flanks as `insert`, so two flanks must be adjacent. Existing routes
-        and the current path stay intact. To offer an alternative to existing bases, use
-        `add_variant`.
+        As with `insert`, supply ``after``, ``before`` or both. When both are given,
+        each position needs an adjacent match on the other side. One shared insertion
+        can create new pairings between branches. Use separate calls for independent
+        insertions. Existing routes and the current path stay intact. To offer an
+        alternative to existing bases, use `add_variant`.
 
         Returns an `Allele` whose ``locus`` covers the new sequence.
 
@@ -3339,17 +3719,25 @@ class SequenceGraph:
         r"""
         Insert the donor graph or its inclusive span, including all selected routes.
 
-        Give one exclusive flank for an insertion or both to replace the region
-        strictly between them. The destination flanks must enclose all affected
-        routes. With a single `SuperPosition`, its members must share the same
-        neighbors on the insertion side.
+        Edit this graph in place and return ``None``. Supply one forward flank
+        for an insertion, or both to replace only the bases strictly between them.
+        For example, ``after=graph[3], before=graph[8]`` keeps both flanks and
+        replaces ``graph[4:8]`` on a linear graph. Adjacent flanks give an insertion.
+
+        The destination flanks must enclose all affected routes. With both sides,
+        every left flank must reach every right flank. With one `SuperPosition`,
+        its members must have identical neighbors on the insertion side.
+        Use `add_subgraph` to keep the original routes or `Repository.stitch` to
+        create a new graph without editing either input. To close a linear
+        assembly after splicing, call `circularize`.
 
         If the current path crosses the site, it follows the donor's current
         path through the selected span. A missing donor path then raises
         `ValueError`. The reference path stays intact.
 
         Both graphs must belong to the same repository. Omit ``span`` to select
-        the entire donor. Every forward endpoint must resolve on the donor.
+        the entire donor. Supply a pair of inclusive forward endpoints on the donor
+        for a partial insert, even for one base ``(p, p)``.
         Gen reuses donor nodes unless a selected position also occurs on a
         retained route. In that case it copies the entire selection and its
         stored annotations. Returning a piece to its original span can
@@ -3357,8 +3745,11 @@ class SequenceGraph:
 
         Examples
         --------
-        >>> graph.splice(source, (source[1], source[3]), before=graph.sink)
-        >>> graph.splice(graph, (graph[0], graph[2]), before=graph.sink)
+        >>> graph = repo.import_sequence("AAAACCCCGGGG", name="target")
+        >>> donor = repo.import_sequence("GTA", name="part", sample="parts")
+        >>> graph.splice(donor, after=graph[3], before=graph[8])
+        >>> graph.current_path.sequence
+        'AAAAGTAGGGG'
         """
     def add_subgraph(
         self,
@@ -3371,42 +3762,90 @@ class SequenceGraph:
         r"""
         Add the donor graph or its inclusive span as an alternative route.
 
-        Give one exclusive flank for an insertion or both to offer an alternative
-        between them. All existing routes and the current path stay intact.
-        The selected donor routes may have no designated path.
+        Edit this graph in place and return ``None``. Use the same exclusive forward
+        flanks as `splice`. One flank offers an optional insertion. With two flanks,
+        the donor offers a route between them. All existing routes and the current
+        path stay intact. The selected donor routes may have no designated path.
+
+        When adding a library, keep the donor in its own sample for separate exports.
+        To find nodes shared by every library route, call `mandatory_nodes` on the
+        donor. The unchanged route in the destination can bypass the entire library.
 
         Both graphs must belong to the same repository. Omit ``span`` to select
-        the entire donor. Every forward endpoint must resolve on the donor.
+        the entire donor. Supply a pair of inclusive forward endpoints on the donor
+        for a partial insert, even for one base ``(p, p)``.
         Gen reuses donor nodes unless a selected position already occurs
         anywhere in this graph. In that case it copies the entire selection
         and its stored annotations.
-        """
-    def compose(self, alleles: typing.Sequence[Allele]) -> Locus:
-        r"""
-        Follow the graph's current path except at the selected alleles.
-
-        Uses the same current path as ``graph[:]``. It must be nonempty and forward.
-        Introduced bases use the nearest connected flanks on the current path.
-        Deletions use their inclusive span. Repeated blocks, overlapping intervals
-        and disconnected selections raise ``ValueError``.
-        Adjacent deletions may share a bypass. A complete bypass returns an empty locus.
-        """
-    def compose_many(
-        self, combinations: typing.Sequence[typing.Sequence[Allele]]
-    ) -> builtins.list[Locus]:
-        r"""
-        Return one locus per selection, projecting the current path once.
-
-        Each selection follows the rules of ``compose``. An empty selection returns
-        the current path. Supply insertions at the same site in forward graph order.
-        Other edits can be given in any order.
 
         Examples
         --------
-        >>> reference = graph[:]
+        >>> graph = repo.import_sequence("AACCTT", name="target")
+        >>> donor = repo.import_sequence("GG", name="part", sample="parts")
+        >>> graph.add_subgraph(donor, after=graph[1], before=graph[4])
+        >>> [str(s) for s in graph.all_sequences()]
+        ['AACCTT', 'AAGGTT']
+        """
+    def compose(
+        self,
+        alleles: typing.Sequence[Allele],
+        *,
+        reference_path: typing.Optional[Locus] = None,
+    ) -> Locus:
+        r"""
+        Return a route through this graph with the selected alleles.
+
+        Pass a list of alleles returned by `SequenceGraph.add_variant`,
+        `SequenceGraph.add_insertion` or `SequenceGraph.add_bypass`. An empty list
+        returns the starting route. Read the result with ``locus.sequence``.
+        Composition leaves the graph and its current path unchanged. Use
+        `SequenceGraph.set_path` to select the result for indexing and export,
+        or `SequenceGraph.compose_many` to try several combinations in one call.
+
+        By default, composition starts from ``graph.current_path``. Pass a complete,
+        nonempty forward route as ``reference_path`` to use it without changing
+        the current path. This also works on graphs with no current path.
+
+        Composition follows existing connections in the live graph. If ``replace``
+        or ``delete`` removed bases from the route or an allele, it raises
+        ``ValueError``. It cannot replay an earlier edit.
+
+        Introduced bases use the nearest connected flanks on the route. Bypasses
+        use their inclusive span. Adjacent deletions may share a bypass. A complete
+        bypass returns an empty locus. Repeated blocks, overlapping intervals and
+        disconnected selections raise ``ValueError``.
+
+        Examples
+        --------
+        To select a variant inside an insertion, compose the insertion first.
+
+        >>> insertion = graph.add_insertion("GACT", before=graph[4])
+        >>> nested = graph.add_variant(insertion.locus[1], "C")
+        >>> inserted = graph.compose([insertion])
+        >>> changed = graph.compose([nested], reference_path=inserted)
+        """
+    def compose_many(
+        self,
+        combinations: typing.Sequence[typing.Sequence[Allele]],
+        *,
+        reference_path: typing.Optional[Locus] = None,
+    ) -> builtins.list[Locus]:
+        r"""
+        Return one locus per allele combination in input order, loading the graph once.
+
+        Group alleles returned by ``add_variant``, ``add_insertion`` or ``add_bypass``.
+        Each combination follows the rules of `SequenceGraph.compose` and starts
+        from ``reference_path`` or, if omitted, ``graph.current_path``.
+
+        An empty selection returns the starting route. Supply insertions at the
+        same site in forward graph order. Other edits can be given in any order.
+
+        Examples
+        --------
+        >>> reference = graph.current_path
         >>> a = graph.add_bypass(reference[1])
         >>> b = graph.add_bypass(reference[2])
-        >>> current, first, both = graph.compose_many([[], [a], [a, b]])
+        >>> original, first, both = graph.compose_many([[], [a], [a, b]], reference_path=reference)
         """
     def circularize(self) -> None:
         r"""
@@ -3414,7 +3853,8 @@ class SequenceGraph:
 
         Call this after `Repository.stitch` or `splice` to close a linear assembly.
         Every last base connects to every first base, including branches outside
-        the current path.
+        the current path. Use `connect` for individual pairs. Adding a connection
+        alone does not mark the graph as circular.
 
         Stepping forward from the last base can now reach both the first base and
         the sink. Indexing and default FASTA export still read the current path
@@ -3434,7 +3874,7 @@ class SequenceGraph:
         >>> construct.circularize()
         >>> construct[0] in (construct[-1] + 1)
         True
-        >>> construct[:].sequence
+        >>> construct.current_path.sequence
         'AACC'
         """
 
@@ -3525,7 +3965,10 @@ class SuperPosition:
         r"""
         The positions ``delta`` bases back along the strand; the same as ``superposition + -delta``.
         """
-    def __len__(self) -> builtins.int: ...
+    def __len__(self) -> builtins.int:
+        r"""
+        Number of distinct positions held together at this step.
+        """
     def __contains__(self, other: typing.Any) -> builtins.bool:
         r"""
         Whether this superposition covers a `Position`, or every position of another
@@ -3543,7 +3986,15 @@ class Transaction:
     Start one with `Repository.transaction` or `SequenceGraph.transaction`. Imports and edits made
     while it is open are not recorded one by one. Leaving a ``with`` block normally commits them as
     a single operation, and leaving it with an exception discards them. Outside a ``with`` block,
-    call `commit` or `rollback` yourself.
+    call `commit` or `rollback` yourself. Dropping an open transaction rolls it back.
+
+    The transaction starts immediately. Keep the transaction object alive across notebook
+    cells if you manage it manually. A failed call rolls back that call only. Let the
+    exception leave the block to discard earlier changes too.
+
+    An explicit `commit` or `rollback` closes the transaction immediately. Make it the last
+    statement in the block. Subsequent edits join the enclosing transaction or commit
+    individually, even before the block ends.
 
     The operation's message is the one given to `commit`, otherwise the one given when the
     transaction started, otherwise the messages of the changes it holds, one per line.
@@ -3557,9 +4008,10 @@ class Transaction:
     >>> with repo.transaction("Swap the promoter") as transaction:
     ...     replacement = graph.replace((promoter.start, promoter.end), new_promoter)
     ...     graph.add_annotation(replacement.locus, "pTet")
-    >>> transaction = repo.transaction()
-    >>> graph.delete((graph[4], graph[7]))
-    >>> transaction.rollback()  # nothing is recorded
+    >>> with repo.transaction() as trial:
+    ...     graph.delete((graph[4], graph[7]))
+    ...     print(graph.current_path.sequence)
+    ...     trial.rollback()  # inspect a trial deletion without recording it
     """
     def __enter__(self) -> Transaction:
         r"""
@@ -3583,7 +4035,11 @@ class Transaction:
         """
     def undo(self) -> builtins.bool:
         r"""
-        Undo the most recent change made in the transaction.
+        Undo the latest successful change on this connection and keep the transaction open.
+
+        Use this for individual edits before committing. In a nested transaction, stop
+        before undoing edits from the outer scope. Crossing that boundary can invalidate
+        the inner transaction. To discard the entire inner scope, use `rollback`.
 
         Returns
         -------
@@ -3619,6 +4075,10 @@ def clone(
     r"""
     Copy a remote Gen repository to this computer and open it.
 
+    Use the returned repository directly and check `Repository.current_branch` before editing.
+    To connect a workspace that already has history, use `Repository.add_remote` and
+    `Repository.pull` instead.
+
     Parameters
     ----------
     url : str
@@ -3652,8 +4112,19 @@ def install_skill(
     skills_directory: typing.Optional[builtins.str | os.PathLike | pathlib.Path] = None,
 ) -> pathlib.Path:
     r"""
-    Install the bundled gen-sequences skill and return its absolute path.
+    Install the gen-sequences skill bundled with this version of Gen.
 
-    The default skills directory is `.agents/skills` in the current directory.
-    Reinstalling overwrites bundled files, including local edits.
+    The skill gives coding agents examples and guidance for using the Python API.
+    Reinstalling replaces the bundled files, including any local edits to them.
+
+    Parameters
+    ----------
+    skills_directory : str or os.PathLike, optional
+        Parent directory for the skill. Defaults to ``.agents/skills`` under the current
+        working directory. Gen creates the directory if needed.
+
+    Returns
+    -------
+    pathlib.Path
+        Absolute path to the installed ``gen-sequences`` directory containing ``SKILL.md``.
     """

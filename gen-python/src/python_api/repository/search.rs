@@ -76,7 +76,8 @@ impl PyRepository {
     /// query : str
     ///     The sequence to find.
     /// sgs : list of SequenceGraph, optional
-    ///     The sequence graphs to search. Defaults to every sequence graph in the repository.
+    ///     Pass a nonempty list to restrict the search. Both ``None`` and ``[]`` search
+    ///     every graph in the repository.
     /// sequence_kind : {"dna", "ssdna", "exact", "protein"}, default "dna"
     ///     How to read the query, as in `SequenceGraph.search`.
     ///
@@ -165,7 +166,8 @@ impl PyRepository {
     /// Parameters
     /// ----------
     /// sgs : list of SequenceGraph, optional
-    ///     The sequence graphs whose indexes to remove. Defaults to every index in the repository.
+    ///     Pass a nonempty list to remove only those graphs' indexes. Both ``None``
+    ///     and ``[]`` remove **all** search indexes in the repository.
     #[pyo3(signature = (sgs=None))]
     pub fn clear_index(&self, sgs: Option<Vec<PySequenceGraph>>) -> PyResult<()> {
         let index_dir = self

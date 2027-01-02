@@ -1,4 +1,4 @@
-//! Compose walks by substituting live blocks into the same path used by graph[:].
+//! Compose walks by substituting live blocks into a chosen route.
 
 use core::ops::Range;
 use std::{
@@ -40,18 +40,33 @@ struct Reference {
 }
 
 impl Reference {
-    fn load(owner: &PySequenceGraph) -> PyResult<Self> {
-        let path = owner.current_locus()?;
+    fn load(
+        python: Python<'_>,
+        owner: &PySequenceGraph,
+        reference_path: Option<&PyGraphLocus>,
+    ) -> PyResult<Self> {
+        let current;
+        let path = match reference_path {
+            Some(path) => path,
+            None => {
+                current = owner.current_locus()?;
+                &current
+            }
+        };
         let graph = current_graph(owner.require_context("compose")?, &owner.id)?;
         let loaded = LoadedNodeSlices::new(&graph);
-        let slices = path.live_slices(&loaded, owner)?;
+        let slices = path.live_slices(&loaded, owner).map_err(|error| {
+            PyValueError::new_err(format!("Invalid reference path: {}", error.value(python)))
+        })?;
+        // Exact search hits are unstranded but follow graph order, as in set_path.
         if slices.is_empty()
-            || slices
-                .iter()
-                .any(|slice| *slice != GraphNodeSlice::full(slice.block, Strand::Forward))
+            || slices.iter().any(|slice| {
+                !matches!(slice.strand, Strand::Forward | Strand::Unknown)
+                    || *slice != GraphNodeSlice::full(slice.block, slice.strand)
+            })
         {
             return Err(PyValueError::new_err(
-                "composition requires a nonempty current path of whole forward blocks",
+                "composition requires a nonempty route of whole forward blocks",
             ));
         }
         let mut before = Boundary::from([((PATH_END_NODE_ID, 0), slices.len())]);
@@ -63,12 +78,12 @@ impl Reference {
                 .is_some()
             {
                 return Err(PyValueError::new_err(
-                    "current path visits a block more than once",
+                    "reference route visits a block more than once",
                 ));
             }
             after.insert((block.node_id, block.sequence_end), index + 1);
         }
-        Ok(Self {
+        let reference = Self {
             slices,
             source: PySequenceGraph::sentinel(&graph, PATH_START_NODE_ID)?,
             sink: PySequenceGraph::sentinel(&graph, PATH_END_NODE_ID)?,
@@ -76,11 +91,18 @@ impl Reference {
             loaded,
             before,
             after,
-        })
+        };
+        // A selection could otherwise bridge a missing join in a saved route.
+        if reference_path.is_some() && !reference.is_walk(&reference.slices)? {
+            return Err(PyValueError::new_err(
+                "reference path must be a complete live route from source to sink",
+            ));
+        }
+        Ok(reference)
     }
 
     /// Bypasses beside a variant can add edges to more distant reference
-    /// blocks. Keep as much of the current path as possible on both sides.
+    /// blocks. Keep as much of the chosen route as possible on both sides.
     fn flanks(&self, slices: &[GraphNodeSlice]) -> PyResult<Range<usize>> {
         let first = slices.first().expect("should have introduced bases");
         let last = slices.last().expect("should have introduced bases");
@@ -179,68 +201,118 @@ impl Reference {
         }
         slices.extend_from_slice(&self.slices[cursor..]);
 
-        // Check the actual neighbors, including both ends of a complete bypass.
-        // A route through any other sequence would silently change the selection.
-        let mut previous = self.source;
         let mut visited = HashSet::with_capacity(slices.len());
+        if slices.iter().any(|slice| !visited.insert(slice.block)) {
+            return Err(PyValueError::new_err(
+                "selection visits a block more than once",
+            ));
+        }
+        if !self.is_walk(&slices)? {
+            return Err(PyValueError::new_err(
+                "selected alleles do not form a walk in the live graph",
+            ));
+        }
+        Ok(GraphLocus { slices })
+    }
+
+    /// Only zero-width routing blocks may be implicit between consecutive bases.
+    fn is_walk(&self, slices: &[GraphNodeSlice]) -> PyResult<bool> {
+        let mut previous = self.source;
         for next in slices.iter().map(|slice| slice.block).chain([self.sink]) {
-            if !visited.insert(next) {
-                return Err(PyValueError::new_err(
-                    "selection visits a block more than once",
-                ));
-            }
             if !forward_edge(&self.graph, previous, next)
                 && !blocks_past_routing(&self.graph, previous, true)?.contains(&next)
             {
-                return Err(PyValueError::new_err(
-                    "selected alleles do not form a walk in the live graph",
-                ));
+                return Ok(false);
             }
             previous = next;
         }
-        Ok(GraphLocus { slices })
+        Ok(true)
     }
 }
 
 #[gen_stub_pymethods]
 #[pymethods]
 impl PySequenceGraph {
-    /// Follow the graph's current path except at the selected alleles.
+    /// Return a route through this graph with the selected alleles.
     ///
-    /// Uses the same current path as ``graph[:]``. It must be nonempty and forward.
-    /// Introduced bases use the nearest connected flanks on the current path.
-    /// Deletions use their inclusive span. Repeated blocks, overlapping intervals
-    /// and disconnected selections raise ``ValueError``.
-    /// Adjacent deletions may share a bypass. A complete bypass returns an empty locus.
-    fn compose(&self, python: Python<'_>, alleles: Vec<Py<PyAllele>>) -> PyResult<PyGraphLocus> {
-        let mut loci = self.compose_many(python, vec![alleles])?;
-        Ok(loci.pop().expect("should have one locus for one selection"))
-    }
-
-    /// Return one locus per selection, projecting the current path once.
+    /// Pass a list of alleles returned by `SequenceGraph.add_variant`,
+    /// `SequenceGraph.add_insertion` or `SequenceGraph.add_bypass`. An empty list
+    /// returns the starting route. Read the result with ``locus.sequence``.
+    /// Composition leaves the graph and its current path unchanged. Use
+    /// `SequenceGraph.set_path` to select the result for indexing and export,
+    /// or `SequenceGraph.compose_many` to try several combinations in one call.
     ///
-    /// Each selection follows the rules of ``compose``. An empty selection returns
-    /// the current path. Supply insertions at the same site in forward graph order.
-    /// Other edits can be given in any order.
+    /// By default, composition starts from ``graph.current_path``. Pass a complete,
+    /// nonempty forward route as ``reference_path`` to use it without changing
+    /// the current path. This also works on graphs with no current path.
+    ///
+    /// Composition follows existing connections in the live graph. If ``replace``
+    /// or ``delete`` removed bases from the route or an allele, it raises
+    /// ``ValueError``. It cannot replay an earlier edit.
+    ///
+    /// Introduced bases use the nearest connected flanks on the route. Bypasses
+    /// use their inclusive span. Adjacent deletions may share a bypass. A complete
+    /// bypass returns an empty locus. Repeated blocks, overlapping intervals and
+    /// disconnected selections raise ``ValueError``.
     ///
     /// Examples
     /// --------
-    /// >>> reference = graph[:]
+    /// To select a variant inside an insertion, compose the insertion first.
+    ///
+    /// >>> insertion = graph.add_insertion("GACT", before=graph[4])
+    /// >>> nested = graph.add_variant(insertion.locus[1], "C")
+    /// >>> inserted = graph.compose([insertion])
+    /// >>> changed = graph.compose([nested], reference_path=inserted)
+    #[pyo3(signature = (alleles, *, reference_path=None))]
+    fn compose(
+        &self,
+        python: Python<'_>,
+        alleles: Vec<Py<PyAllele>>,
+        reference_path: Option<&PyGraphLocus>,
+    ) -> PyResult<PyGraphLocus> {
+        let mut loci = self.compose_many(python, vec![alleles], reference_path)?;
+        Ok(loci.pop().expect("should have one locus for one selection"))
+    }
+
+    /// Return one locus per allele combination in input order, loading the graph once.
+    ///
+    /// Group alleles returned by ``add_variant``, ``add_insertion`` or ``add_bypass``.
+    /// Each combination follows the rules of `SequenceGraph.compose` and starts
+    /// from ``reference_path`` or, if omitted, ``graph.current_path``.
+    ///
+    /// An empty selection returns the starting route. Supply insertions at the
+    /// same site in forward graph order. Other edits can be given in any order.
+    ///
+    /// Examples
+    /// --------
+    /// >>> reference = graph.current_path
     /// >>> a = graph.add_bypass(reference[1])
     /// >>> b = graph.add_bypass(reference[2])
-    /// >>> current, first, both = graph.compose_many([[], [a], [a, b]])
+    /// >>> original, first, both = graph.compose_many([[], [a], [a, b]], reference_path=reference)
+    #[pyo3(signature = (combinations, *, reference_path=None))]
     fn compose_many(
         &self,
         python: Python<'_>,
         combinations: Vec<Vec<Py<PyAllele>>>,
+        reference_path: Option<&PyGraphLocus>,
     ) -> PyResult<Vec<PyGraphLocus>> {
-        let reference = Reference::load(self)?;
+        let reference = Reference::load(python, self, reference_path)?;
         let graph = Rc::new(self.clone());
         // The batch owns all handles while their addresses identify repeated alleles.
         let mut changes = HashMap::new();
-        for allele in combinations.iter().flatten() {
-            if let Entry::Vacant(entry) = changes.entry(allele.as_ptr()) {
-                entry.insert(reference.project(python, self, &allele.borrow(python).value)?);
+        for (index, selection) in combinations.iter().enumerate() {
+            for (position, allele) in selection.iter().enumerate() {
+                if let Entry::Vacant(entry) = changes.entry(allele.as_ptr()) {
+                    let change = reference
+                        .project(python, self, &allele.borrow(python).value)
+                        .map_err(|error| {
+                            PyValueError::new_err(format!(
+                                "Invalid allele {position} in combination {index}: {}",
+                                error.value(python)
+                            ))
+                        })?;
+                    entry.insert(change);
+                }
             }
         }
         combinations

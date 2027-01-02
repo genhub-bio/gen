@@ -38,6 +38,10 @@ pub mod updates;
 
 /// Copy a remote Gen repository to this computer and open it.
 ///
+/// Use the returned repository directly and check `Repository.current_branch` before editing.
+/// To connect a workspace that already has history, use `Repository.add_remote` and
+/// `Repository.pull` instead.
+///
 /// Parameters
 /// ----------
 /// url : str
@@ -136,13 +140,16 @@ fn discard_untouched_workspace(workspace: &Workspace) -> PyResult<()> {
 
 /// Records one graph operation in the connection's current transaction mode.
 ///
-pub(crate) fn run_context_operation_write<F, T, M>(
+/// An operation can return `None` for its summary to roll back a no-op without
+/// adding history or consuming a transaction undo step.
+pub(crate) fn run_context_operation_write<F, T, S, M>(
     context: &DbContext,
     op: F,
     map_operation_error: M,
 ) -> PyResult<T>
 where
-    F: FnOnce(&DbContext) -> PyResult<(T, OperationSummary)>,
+    F: FnOnce(&DbContext) -> PyResult<(T, S)>,
+    S: Into<Option<OperationSummary>>,
     M: FnOnce(OperationError) -> PyErr,
 {
     let graph = context.graph().conn();
@@ -151,6 +158,9 @@ where
         let result = (|| {
             let changes_before = graph.total_changes();
             let (value, operation_summary) = op(context)?;
+            let Some(operation_summary) = operation_summary.into() else {
+                return Ok((value, false));
+            };
             let changed = graph.total_changes() != changes_before;
             if changed {
                 record_operation_summary(context, &operation_summary)
@@ -179,7 +189,9 @@ where
     // the guard alive until then so failures also roll back the graph mutations.
     let _transaction = graph.unchecked_transaction().map_err(sqlite_err_to_pyerr)?;
     let (value, operation_summary) = op(context)?;
-    commit_operation_summary(context, &operation_summary).map_err(map_operation_error)?;
+    if let Some(operation_summary) = operation_summary.into() {
+        commit_operation_summary(context, &operation_summary).map_err(map_operation_error)?;
+    }
 
     Ok(value)
 }
@@ -235,12 +247,16 @@ where
     }
 }
 
-/// A Gen repository: sequence graphs, their history, branches and remotes.
+/// Open or create a workspace for sequence graphs, their history, branches and remotes.
 ///
-/// ``Repository(path)`` opens the repository at ``path``, creating it if needed. Import sequences
-/// with the ``import_*`` methods, which return the new `Sample` or `SequenceGraph`, then read and
-/// edit them through those objects. Every import and edit is recorded as an `Operation`, so the
-/// repository can list its history, branch, merge, reset and sync with remotes.
+/// Pass the directory **containing** ``.gen``. Passing ``.gen`` itself creates a nested workspace.
+/// Check `gen_dir` to see which repository you opened. Relative import and export filenames
+/// are resolved from Python's working directory.
+///
+/// Use `import_sequence` for one graph, `import_fasta` for a sample of independent records
+/// or `import_alignment` for one graph with a route per aligned row. To resume work, use
+/// `get_sample` and look up a graph by name. Standalone changes commit immediately.
+/// Use `transaction` to group related imports, edits and checks into one `Operation`.
 ///
 /// Parameters
 /// ----------
@@ -473,7 +489,7 @@ impl PyRepository {
     /// Raises
     /// ------
     /// ValueError
-    ///     If ``id`` is a string that is not a hex hash.
+    ///     If ``id`` is an invalid graph hash or identifies an operation.
     /// RuntimeError
     ///     If no sequence graph has this id.
     fn get_sequence_graph(
@@ -598,7 +614,8 @@ impl PyRepository {
     /// name : str, optional
     ///     Keep only graphs with this name, such as a chromosome name.
     /// sample : str or Sample, optional
-    ///     Keep only graphs of this sample.
+    ///     A name matches across collections. A `Sample` also selects its own
+    ///     collection unless ``collection`` is given explicitly.
     /// collection : str, optional
     ///     Keep only graphs of this collection.
     ///
@@ -648,7 +665,10 @@ impl PyRepository {
             .collect())
     }
 
-    /// Every sample in the repository that holds at least one sequence graph.
+    /// Populated samples across all collections.
+    ///
+    /// The same name can occur in several collections. Check `Sample.collection` to
+    /// tell them apart. A view from `new_sample` appears here after its first import.
     #[getter]
     fn samples(&self) -> PyResult<Vec<PySample>> {
         let conn = self.context.graph().conn();

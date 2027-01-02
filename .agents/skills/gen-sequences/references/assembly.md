@@ -301,4 +301,5 @@ construct.circularize()
 ```
 
 This joins every last base to every first base, marks the graph as circular and
-keeps the current path's original coordinates.
+keeps the current path's original coordinates. Use `connect()` for individual
+pairings. A direct connection alone does not mark the graph as circular.

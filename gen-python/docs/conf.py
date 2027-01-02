@@ -131,7 +131,7 @@ nitpick_ignore = [
         "Comm",
         "GraphWidget",
         "PngImage",
-        "SampleIterator",
+        "gen.gen.SampleIterator",
         "Bio.Seq.Seq",
         "Bio.SeqRecord.SeqRecord",
         "ipywidgets.Widget",

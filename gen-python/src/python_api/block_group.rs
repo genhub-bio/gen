@@ -40,7 +40,7 @@ use petgraph::{
 use pyo3::{
     exceptions::{PyRuntimeError, PyTypeError, PyValueError},
     prelude::*,
-    types::{PyDict, PyTuple},
+    types::{PyDict, PySlice, PyTuple},
 };
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
@@ -48,8 +48,8 @@ use super::{
     allele::PyAllele,
     annotation::{PyAnnotation, annotation_lookup_error},
     editing::{
-        TargetInterval, TargetSite, delete_span, derive_fragment, insert_at_positions, junctions,
-        replace_span, span_between, splice_graph,
+        ConnectionEdit, TargetInterval, TargetSite, delete_span, derive_fragment,
+        insert_at_positions, junctions, replace_span, set_path, span_between, splice_graph,
     },
     graph_node::PyGraphNode,
     graph_read::{
@@ -132,21 +132,24 @@ where
 ///
 /// A sequence graph stores sequence in nodes joined by edges. Every route from the start of the
 /// graph to its end spells one possible sequence, so a single graph can hold a reference together
-/// with its variants, edits and design alternatives. The graph's current path is one such route,
-/// and region strings such as ``"chr1:100-200"`` and integer coordinates count along it.
-/// Use ``graph[i]`` for a single `Position`, ``graph[i:j]`` for a `Locus` or ``graph[:]`` for the
-/// entire current path. Negative indices count from the end.
+/// with its variants, edits and design alternatives. The current path defines the coordinates for
+/// indexing and graph regions such as ``"chr1:100-200"``. An edit can shift those coordinates.
+/// Read ``graph.current_path`` (shorthand ``graph[:]``) for the entire path as a `Locus`.
+/// Use ``graph[i]`` for one `Position` or ``graph[i:j]`` for a slice. Negative indices count
+/// from the end.
 ///
 /// Get a sequence graph from a `Repository` import, such as `Repository.import_fasta` or
-/// `Repository.import_sequence`, from a `Sample`, or with `Repository.get_sequence_graphs`. Every
-/// edit made through it is recorded in the repository's history.
+/// `Repository.import_sequence`, from a `Sample`, or with `Repository.get_sequence_graphs`.
+/// Use `replace`, `insert` and `delete` to change existing routes. Use `add_variant`,
+/// `add_insertion` and `add_bypass` to keep the originals and leave the current path
+/// unchanged. Group related edits with `transaction`.
 ///
 /// A sequence graph keeps a connection to the repository that returned it, so it cannot be passed
 /// to another thread. Pass its `id` instead and look it up again from a `Repository` opened in that
 /// thread::
 ///
 ///     graph_id = graph.id
-///     path = str(repo.gen_dir)
+///     path = str(repo.gen_dir.parent)
 ///
 ///     def worker():
 ///         graph = gen.Repository(path).get_sequence_graph(graph_id)
@@ -292,8 +295,13 @@ impl PySequenceGraph {
     }
 
     fn boundary(&self, node_id: HashId) -> PyResult<PyPosition> {
-        let graph = current_graph(self.require_context("graph boundary")?, &self.id)?;
-        let block = Self::sentinel(&graph, node_id)?;
+        self.require_context("graph boundary")?;
+        // The sink remains a valid connection target even when no route reaches it.
+        let block = GraphNode {
+            node_id,
+            sequence_start: 0,
+            sequence_end: 0,
+        };
         Ok(
             PyPosition::in_block(block, 0, Strand::Forward)
                 .attached_to(Some(Rc::new(self.clone()))),
@@ -367,10 +375,10 @@ impl PySequenceGraph {
         }
     }
 
-    /// Content hash identifying this sequence graph.
+    /// Identifier for this graph in its sample and collection.
     ///
-    /// Pass it to `Repository.get_sequence_graph` to get the graph again, for example from another
-    /// `Repository` object.
+    /// The id stays the same when you edit the graph. Use `Repository.get_sequence_graph`
+    /// to retrieve it again and `Repository.get_operations` to inspect its history.
     #[getter]
     fn id(&self) -> PyHashId {
         PyHashId::new(self.id)
@@ -389,9 +397,12 @@ impl PySequenceGraph {
 
     /// Start a transaction on this graph's repository.
     ///
-    /// The same as `Repository.transaction`, for code that only has the graph. It covers the whole
-    /// repository, not only this graph: edits to other graphs made while it is open are recorded in
-    /// the same operation, or discarded with it.
+    /// Use this form of `Repository.transaction` when you only have a graph. It starts
+    /// immediately and covers every graph on the same repository connection. A separate
+    /// `Repository` opened on the same folder has its own transaction.
+    ///
+    /// Use ``with graph.transaction("Edit and annotate"):`` to commit on normal exit
+    /// and roll back if an exception leaves the block.
     ///
     /// Parameters
     /// ----------
@@ -436,11 +447,14 @@ impl PySequenceGraph {
 
     /// Draw this sequence graph as an interactive widget, as text or as a PNG image.
     ///
-    /// In a Jupyter notebook this returns the interactive widget, which needs the ``jupyter`` extra.
-    /// Anywhere else, such as a terminal, a script or an AI agent's Python session, it returns a
-    /// text drawing. ``renderer`` chooses one explicitly, or a PNG image. The widget and the text drawing have the same
-    /// navigation methods, such as ``go_to()``, ``show()`` and ``save_png(path)``; see
-    /// :doc:`/api/widgets`.
+    /// Use ``print(graph.plot(renderer="text"))`` in a terminal. Read the drawing
+    /// from left to right. Nodes hold sequence fragments, lines show connections
+    /// and ellipses stand for omitted bases.
+    ///
+    /// The interactive and text widgets share the :doc:`/api/widgets` controls.
+    /// Use ``go_to()`` to navigate, ``show()`` to highlight, then ``save_png(path)``
+    /// to capture the view. After editing the sequence, call `plot` again to load
+    /// the updated graph.
     ///
     /// Parameters
     /// ----------
@@ -466,11 +480,13 @@ impl PySequenceGraph {
     ///
     ///     Defaults to the theme's palette.
     /// show_history : bool, default False
-    ///     Also draw the connections that edits retired, dimmed, instead of hiding them along with
-    ///     the nodes only they reach.
+    ///     Include dimmed alternatives and dashed connections retired by edits.
+    ///     This shows previous routes. Use `Repository.get_operations` for the edit history.
     /// align_path : bool, default True
-    ///     Draw the current path as one straight row, with variants branching above and below it
-    ///     and annotations below the sequence. Without a current path, no row is aligned.
+    ///     Draw the current path as one straight row, with variants above it and
+    ///     annotations below the sequence. The scale follows the current path,
+    ///     which edits can change. Set to ``False`` for a centered layout.
+    ///     Without a current path, no row is aligned.
     /// renderer : {"widget", "text", "image"}, optional
     ///     What to return. ``"widget"`` is the interactive Jupyter widget, ``"text"`` a drawing in
     ///     characters to print and navigate, and ``"image"`` a PNG image that notebooks display
@@ -497,7 +513,8 @@ impl PySequenceGraph {
     ///
     /// Examples
     /// --------
-    /// >>> widget = graph.plot(detail="full", go_to=graph.search("CCCGGG")[0])
+    /// >>> [hit] = graph.search("CCCGGG", sequence_kind="ssdna")
+    /// >>> widget = graph.plot(renderer="text", detail="full", go_to=hit)
     /// >>> widget.save_png("orf.png")
     /// >>> print(graph.plot(renderer="text"))
     /// >>> graph.plot(renderer="image").save_png("graph.png")
@@ -553,7 +570,9 @@ impl PySequenceGraph {
     /// alternative that the current path does not take.
     ///
     /// With the default ``"dna"`` kind, a palindromic query, such as the EcoRI site, is found once
-    /// on each strand.
+    /// on each strand. Check the number and strand of hits before choosing an edit
+    /// target. To require a single forward hit, unpack the result as
+    /// ``[hit] = graph.search("GAATTC", sequence_kind="ssdna")``.
     ///
     /// Parameters
     /// ----------
@@ -650,24 +669,68 @@ impl PySequenceGraph {
             .collect())
     }
 
+    /// A `Locus` snapshot of the current path at the time of access.
+    ///
+    /// Later edits leave this snapshot unchanged. Read ``graph.current_path`` again
+    /// for the updated path. ``graph[:]`` is shorthand for this read-only property.
+    /// An empty path gives a locus of length zero. A missing path raises `ValueError`.
+    /// Use `all_sequences` for distinct sequences across routes, or `set_path` to
+    /// choose a complete route for indexing and default FASTA export.
+    #[getter]
+    fn current_path(&self) -> PyResult<PyGraphLocus> {
+        self.current_locus()
+    }
+
     /// Read a `Position` or a slice of the graph's current path.
     ///
-    /// Slice bounds are zero-based and half-open. An empty slice or out-of-range index
-    /// raises `IndexError`. A missing current path or a step other than 1 raises `ValueError`.
+    /// Slice bounds are zero-based and half-open. ``graph[:]`` returns the entire path,
+    /// even when it has no bases. Other empty slices and out-of-range indices
+    /// raise `IndexError`. A missing current path or a step other than 1 raises `ValueError`.
     #[gen_stub(override_return_type(type_repr = "Position | Locus", imports = ()))]
     fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        self.current_locus()?.__getitem__(key)
+        let path = self.current_locus()?;
+        // A whole path can be empty, while a slice selecting no bases is invalid.
+        if let Ok(slice) = key.cast::<PySlice>()
+            && slice.getattr("start")?.is_none()
+            && slice.getattr("stop")?.is_none()
+            && slice.getattr("step")?.is_none()
+        {
+            return Py::new(key.py(), path).map(Py::into_any);
+        }
+        path.__getitem__(key)
+    }
+
+    /// Make a complete forward `Locus` the current path without changing any graph edges.
+    ///
+    /// This changes the coordinates used by indexing, `region` and plots with
+    /// ``align_path=True``, as well as the default FASTA output. To inspect a route
+    /// without selecting it, use `compose`.
+    ///
+    /// The locus omits the zero-width sentinels. Its first base must follow
+    /// ``graph.source`` and its last base must lead to ``graph.sink``. Every join
+    /// must still exist. A partial or disconnected route raises ``ValueError``.
+    /// An empty locus is valid only for a direct source-to-sink bypass.
+    ///
+    /// Examples
+    /// --------
+    /// >>> original = graph.current_path
+    /// >>> variant = graph.add_variant(graph[2], "TT")
+    /// >>> graph.set_path(path=graph.compose([variant]))
+    /// >>> graph.set_path(path=original)
+    fn set_path(&self, path: &PyGraphLocus) -> PyResult<()> {
+        set_path(self, path)
     }
 
     /// The `Locus` between two coordinates of the current path.
     ///
-    /// Coordinates are 0-based and half-open, like Python slices, and count along the graph's
-    /// current path. ``graph.locus(100, 110)`` is the same as ``graph.region("name:100-110")``
-    /// without building the string.
+    /// Integer bounds are zero-based and half-open. ``graph.locus(4, 8)`` covers
+    /// offsets 4 through 7, even on an unnamed graph. Both bounds must be in range.
+    /// Use ``graph[4:8]`` for Python slice clipping.
     ///
-    /// Two `Position` arguments name the span by its first and last base, both included, so
-    /// ``graph.locus(locus.start, locus.end)`` gives back ``locus``. Both positions must lie
-    /// on the current path, read on its strand, and the start must not come after the end.
+    /// Two `Position` arguments include **both** bases. For example,
+    /// ``graph.locus(graph[4], graph[7])`` covers the same four bases. Supply positions
+    /// in reading order on the current path's strand. This returns a single route.
+    /// Use `subgraph` to keep alternatives between the endpoints.
     ///
     /// Parameters
     /// ----------
@@ -741,9 +804,10 @@ impl PySequenceGraph {
 
     /// The `Locus` a region string names, without editing anything.
     ///
-    /// A region string is ``"name:start-end"``: the name of the sequence graph and a 0-based,
-    /// half-open interval along its current path. Use its endpoints for edits, read
-    /// its ``.sequence``, or move a widget with ``go_to()``.
+    /// Use ``"name:start-end"`` with a graph, path or annotation name. Coordinates are
+    /// zero-based and exclude the end. A graph name uses its current path when present,
+    /// so upstream edits can shift the bases under the same region string. Use `locus`
+    /// for an unnamed graph.
     ///
     /// Parameters
     /// ----------
@@ -758,7 +822,8 @@ impl PySequenceGraph {
     /// Raises
     /// ------
     /// ValueError
-    ///     If the region cannot be resolved in this sequence graph.
+    ///     If the name cannot be resolved, belongs to another graph, or the interval
+    ///     is empty, out of range or ambiguous across routes.
     ///
     /// Examples
     /// --------
@@ -784,8 +849,9 @@ impl PySequenceGraph {
     ///
     /// Examples
     /// --------
+    /// >>> graph = repo.import_sequence("AAAACCCCGGGGTTTT", name="alternatives")
     /// >>> hit = graph.locus(4, 8)
-    /// >>> graph.add_variant((hit.start, hit.end), "AAAA")
+    /// >>> variant = graph.add_variant((hit.start, hit.end), "AAAA")
     /// >>> [str(sequence) for sequence in graph.all_sequences()]
     /// ['AAAAAAAAGGGGTTTT', 'AAAACCCCGGGGTTTT']
     fn all_sequences(&self) -> PyResult<Vec<PySequence>> {
@@ -904,7 +970,9 @@ impl PySequenceGraph {
 
     /// Whether a directed path leads from ``source`` to ``target`` in the current graph.
     ///
-    /// A node reaches itself in zero steps. Raises ``ValueError`` if either node is absent.
+    /// A node reaches itself in zero steps. Indirect routes count. To test whether
+    /// two bases are directly adjacent in reading order, use ``right in (left + 1)``
+    /// on their positions. Raises ``ValueError`` if either node is absent.
     fn has_path(&self, source: &PyGraphNode, target: &PyGraphNode) -> PyResult<bool> {
         let source = source.block();
         let target = target.block();
@@ -914,8 +982,13 @@ impl PySequenceGraph {
 
     /// The graph as a Python dict, for analysis with your own code.
     ///
-    /// This export includes junctions and connections before pruning. Use `successors`
-    /// and `predecessors` to navigate the current routes through junctions.
+    /// This snapshot includes junctions and connections before pruning. A route in it
+    /// may be absent from the current graph. Use `successors` and `predecessors` to
+    /// navigate current routes through junctions.
+    ///
+    /// Editing the dictionary leaves the repository unchanged. Refresh it after edits.
+    /// The `Node` objects still use the repository to read sequence and positions.
+    /// Each ``edge_id`` is a hashable `HashId` you can compare across snapshots.
     ///
     /// The dict has two keys:
     ///
@@ -987,7 +1060,12 @@ impl PySequenceGraph {
     /// Paths follow the direction of the graph's connections and cover the routes that sequence
     /// reading sees, so a route removed by an edit does not count, while an alternative kept with
     /// `add_variant` does. Each position stands for the whole node it is on, whatever its strand.
-    /// Neither end node is listed, nor are nodes without sequence.
+    /// Both boundary nodes are excluded in full, even when a bound lies midway through
+    /// a node. Nodes without sequence are omitted too.
+    ///
+    /// Use this to find possible cut sites shared by all designs without enumerating
+    /// a library. Equal bases on separate branches can be conserved without belonging
+    /// to a shared node. A part annotation may also span several nodes.
     ///
     /// Parameters
     /// ----------
@@ -1010,7 +1088,8 @@ impl PySequenceGraph {
     /// Examples
     /// --------
     /// >>> [node.sequence for node in graph.mandatory_nodes()]
-    /// >>> left, right = graph.search("GAATTC")[0], graph.search("GGATCC")[0]
+    /// >>> [left] = graph.search("GAATTC", sequence_kind="ssdna")
+    /// >>> [right] = graph.search("GGATCC", sequence_kind="ssdna")
     /// >>> shared = graph.mandatory_nodes(start=left.end, end=right.start)
     #[pyo3(signature = (start=None, end=None))]
     fn mandatory_nodes(
@@ -1052,6 +1131,7 @@ impl PySequenceGraph {
 
     /// The graph as a `rustworkx.PyDiGraph`.
     ///
+    /// This snapshot includes junctions and unpruned connections. Rebuild it after edits.
     /// Each node's data is a dict whose ``key`` is the `Node`. Each edge's data is the list of
     /// connection dicts described in `to_dict`. Requires the optional ``rustworkx`` package.
     ///
@@ -1111,6 +1191,7 @@ impl PySequenceGraph {
 
     /// The graph as a `networkx.DiGraph`.
     ///
+    /// This snapshot includes junctions and unpruned connections. Rebuild it after edits.
     /// Nodes are `Node` objects. Each edge's ``attr_dict`` is the list of connection dicts
     /// described in `to_dict`. Requires the optional ``networkx`` package.
     ///
@@ -1189,15 +1270,17 @@ impl PySequenceGraph {
 impl PySequenceGraph {
     /// Write the sequence graphs of this graph's sample to a FASTA file.
     ///
-    /// Every sequence graph in the same sample and collection is written, not only this one.
+    /// This writes the **whole sample** in this collection. The default export follows
+    /// current paths, so newly added alternatives may be absent. For just one graph's
+    /// current sequence, read ``graph.current_path.sequence``.
     ///
     /// Parameters
     /// ----------
     /// filename : str
     ///     Path of the FASTA file to write.
     /// all_sequences : bool, default False
-    ///     Write every sequence the graphs can spell, as in `all_sequences`, named ``"{graph
-    ///     name}.{n}"`` from 1. By default only the current path of each graph is written.
+    ///     Enumerate distinct sequences as in `all_sequences`, with headers such as
+    ///     ``chr1.1`` and ``chr1.2``. Large libraries can produce exponentially many records.
     #[pyo3(signature = (filename, all_sequences=false))]
     fn export_fasta(&self, filename: String, all_sequences: bool) -> PyResult<()> {
         let ctx = self.require_context("export_fasta()")?;
@@ -1223,8 +1306,9 @@ impl PySequenceGraph {
 
     /// Write the sequence graphs of this graph's sample to a GFA file.
     ///
-    /// Every sequence graph in the same sample and collection is written, with its nodes, edges and
-    /// paths.
+    /// This writes nodes, edges and paths for the **whole sample** in this collection.
+    /// The file can include retired connections after edits. Use `export_fasta` for
+    /// the sequences of current paths.
     ///
     /// Parameters
     /// ----------
@@ -1250,8 +1334,10 @@ impl PySequenceGraph {
 
     /// Write the sequence graphs of this graph's sample to a GenBank file, with their annotations.
     ///
-    /// Every sequence graph in the same sample and collection is written, each along its current
-    /// path.
+    /// This writes current paths for the **whole sample** in this collection. Only
+    /// stored annotations that project onto those paths are included. Tracks attached
+    /// with `Repository.import_annotations` are visible in `annotations` but omitted
+    /// from GenBank output.
     ///
     /// Parameters
     /// ----------
@@ -1280,8 +1366,10 @@ impl PySequenceGraph {
     ///
     /// Annotations stored in the repository, such as GenBank features and those added with
     /// `add_annotation`, come first. The features of files recorded with
-    /// `Repository.import_annotations` follow, read in full, with the file's name as their
-    /// ``track``.
+    /// `Repository.import_annotations` follow, read in full. Their `Annotation.track`
+    /// uses the display name supplied at import or the file name. Check the current
+    /// path before using file features as edit targets. An upstream insertion or
+    /// deletion can shift the bases under the file's fixed coordinates.
     ///
     /// Returns
     /// -------
@@ -1448,7 +1536,9 @@ impl PySequenceGraph {
     /// ----------
     /// target : Locus
     ///     The span to annotate. It must cover at least one base of this sequence graph.
-    ///     For introduced sequence, pass the ``locus`` of the edit's `Allele`.
+    ///     For introduced sequence, pass ``allele.locus``. Deletions and bypasses
+    ///     introduce no bases to annotate. For a temporary label, construct an
+    ///     `Annotation` directly.
     /// name : str
     ///     Name of the annotation.
     /// track : str, default "default"
@@ -1556,9 +1646,12 @@ impl PySequenceGraph {
     ///     First base to read, on its own strand. Omit to include every starting branch.
     ///     ``graph[0]`` selects only the first base of the current path.
     /// strand : {"forward", "reverse"}, optional
-    ///     Direction for whole-graph translation. Defaults to forward.
+    ///     Direction for whole-graph translation. Defaults to forward. Use ``"reverse"``
+    ///     to read from the opposite end. Omit this argument when supplying ``start``.
     /// frame : {0, 1, 2}, default 0
-    ///     Number of bases already read in the initial codon. Skip any incomplete codon.
+    ///     Number of bases already read in the initial codon. With ``0``, translation
+    ///     begins at the first base. With ``1``, skip two bases to finish the partial
+    ///     codon. With ``2``, skip one. A trailing incomplete codon is dropped.
     /// codon_table : int, default 1
     ///     NCBI genetic code number.
     /// name : str, optional
@@ -1569,7 +1662,8 @@ impl PySequenceGraph {
     /// Returns
     /// -------
     /// SequenceGraph
-    ///     A new protein graph stored in the same sample.
+    ///     A new protein graph with the same sample name. Choose a different graph
+    ///     name when translating another region into the same sample and collection.
     ///
     /// Raises
     /// ------
@@ -1578,6 +1672,8 @@ impl PySequenceGraph {
     /// ValueError
     ///     If the start is a graph terminal, the base cannot be found, or both
     ///     ``start`` and ``strand`` are given.
+    /// RuntimeError
+    ///     If the strand, frame or genetic code is unknown, or the destination name is taken.
     ///
     /// Examples
     /// --------
@@ -1627,10 +1723,14 @@ impl PySequenceGraph {
     /// Reverse translate a protein graph into DNA with DNA Chisel.
     ///
     /// Install the optional dependency with ``python -m pip install "gen[codon]"``.
-    /// Gen preserves the amino acid sequence on each route. It optimizes the
-    /// current path first. Without a live current path, it favors chromosome-zero
-    /// edges, then fewer edges. Shared residues keep their assigned codons as
-    /// Gen covers remaining residues and deletions with representative paths.
+    /// Import ``gen.codon_optimization`` to check it is available. Gen reads the
+    /// graph as amino acids and preserves translation automatically. It satisfies
+    /// required constraints before optimizing preferences.
+    ///
+    /// Gen optimizes the current path first. Without a live current path, it favors
+    /// chromosome-zero edges, then fewer edges. Shared residues keep their assigned
+    /// codons as Gen covers remaining residues and deletions with representative paths.
+    /// These paths can cover every residue without visiting every combination.
     ///
     /// Use `SequenceGraph.reverse_translate_with_paths` to check specific
     /// combinations and get their DNA sequences in order. If DNA Chisel
@@ -1643,19 +1743,24 @@ impl PySequenceGraph {
     ///     from ``gen.codon_optimization``.
     ///     Locations use DNA coordinates on each complete path. Only whole-sequence
     ///     ``AvoidPattern`` constraints with ``EnzymeSitePattern`` get an additional
-    ///     graph-wide check, including junctions on unselected paths.
+    ///     graph-wide check, including junctions on unselected paths. For other constraints
+    ///     such as GC content or plain motifs, supply all intended combinations to
+    ///     `reverse_translate_with_paths` to check each one.
     /// objectives : iterable, optional
-    ///     Preferences to optimize while satisfying the constraints. For codon
-    ///     usage, pass ``CodonOptimize`` with a species or a custom ``codon_usage_table``.
+    ///     Preferences to optimize while satisfying the constraints. For codon usage,
+    ///     pass ``CodonOptimize`` with a species or a custom ``codon_usage_table``.
+    ///     Objectives guide the search and carry no guarantee for every route.
     /// codon_table : int, default 1
-    ///     NCBI genetic code number.
+    ///     NCBI genetic code number. Choose host codon preferences in ``objectives``.
     /// output_collection : str, optional
     ///     Destination collection. Defaults to this graph's collection.
     /// name : str, optional
-    ///     Name of the DNA graph. Defaults to ``"{graph.name} (DNA)"``.
+    ///     Name of the DNA graph. Defaults to ``"{graph.name} (DNA)"``. Choose a
+    ///     distinct name to keep multiple results in the same sample and collection.
     /// seed : int, optional
     ///     Unsigned 32-bit integer to replay the starting codons and DNA Chisel
     ///     search with the same inputs and dependency versions. Omit for a fresh run.
+    ///     Each call makes one attempt and restores NumPy's global random state.
     ///
     /// Returns
     /// -------
@@ -1709,12 +1814,12 @@ impl PySequenceGraph {
     ///
     /// Pass an iterable of nonempty, live forward `Locus` objects from this
     /// graph, for example the result of `SequenceGraph.compose_many`. After the
-    /// reference, Gen processes the loci in caller order. Put a combination
-    /// first to optimize its new codons together.
-    /// Assigned codons stay fixed, so order can affect success. Gen checks each
-    /// distinct combination, then covers remaining residues and deletions with
-    /// complete paths. Empty input uses the same representatives as
-    /// `SequenceGraph.reverse_translate`.
+    /// reference, Gen processes the loci in caller order. If you need both a double
+    /// variant and its single variants, put the double variant first so its two new
+    /// codons can be optimized together. Earlier assignments stay fixed. Gen checks
+    /// each distinct combination, then covers remaining residues and deletions with
+    /// representative routes. An empty list uses the same representatives as
+    /// `SequenceGraph.reverse_translate` and returns no projected loci.
     ///
     /// Partial loci retain their chosen variants. Gen checks complete routes
     /// with reference flanks where possible, then clips the result. A locus
@@ -1722,9 +1827,13 @@ impl PySequenceGraph {
     /// Only global restriction enzyme site constraints get a graph-wide check.
     ///
     /// The DNA graph retains all live variants and stores only the reference
-    /// as a named path. The returned list of DNA loci preserves input order,
-    /// duplicates and exact routes, with three bases per residue. A failed
-    /// check leaves no derived graph.
+    /// as a named path. A failed check leaves no derived graph.
+    ///
+    /// Unpack the result as ``dna, projected = protein.reverse_translate_with_paths(paths)``.
+    /// Keep ``projected`` to match each input locus to its DNA in order, including
+    /// duplicates. Each residue maps to three bases, so ``projected[0][3:6]`` is the
+    /// second codon of the first selection. Calling ``dna.all_sequences()`` would
+    /// collapse identical strings and could include additional combinations.
     ///
     /// Accepts the same options as `SequenceGraph.reverse_translate`, including ``seed`` for
     /// reproducible starting codons and optimization. For constraints and objectives,
@@ -1886,17 +1995,34 @@ impl PySequenceGraph {
 
     /// Split a graph into ordered pieces in one transaction.
     ///
-    /// Supply one kind of breakpoint in traversal order. Integers cut at zero-based
-    /// current-path offsets. Forward positions cut before the given base. Each
-    /// forward locus specifies an unbranched overlap shared by two adjacent pieces.
-    /// Overlapping pieces require distinct samples. An empty list gives one piece.
+    /// Returns one more graph than there are breakpoints, in traversal order.
+    /// An empty list copies the whole graph. Supply ``new_sample``, ``new_name`` or
+    /// both. Each sample and graph name pair must be unique and available.
     ///
-    /// Pass a string for a shared new_sample or one sample per piece. Supply
-    /// new_name for multiple pieces in one sample. Omitting new_sample uses
-    /// the source sample. Each list must have one entry per piece. Pieces that
-    /// keep the graph name inherit annotations. Renamed pieces copy intersecting
-    /// database annotations. A permanent ``..`` prefix or suffix marks a
-    /// clipped start or end in feature reading order.
+    /// Parameters
+    /// ----------
+    /// breakpoints : list of int or list of Position or list of Locus
+    ///     Use one kind of breakpoint throughout, in traversal order.
+    ///
+    ///     - Increasing integer offsets cut inside the current path. A cut at 4
+    ///       starts the next piece at ``graph[4]``.
+    ///     - A forward `Position` starts the next piece and needs one preceding base.
+    ///     - A nonempty forward `Locus` is included in both neighboring pieces.
+    ///       Overlaps must be unbranched and disjoint. Use separate samples for them.
+    /// new_sample : str or list of str, optional
+    ///     One sample for all pieces or one name per piece. Defaults to the source sample.
+    /// new_name : list of str, optional
+    ///     One graph name per piece. Required when several pieces share a sample.
+    ///     Keeping the source name lets pieces inherit later parent annotations.
+    ///     Renaming copies a snapshot of stored annotations, excluding file tracks.
+    ///     A permanent ``..`` prefix or suffix marks a clipped end in feature reading order.
+    ///
+    /// Examples
+    /// --------
+    /// Keep the graph name across three samples, or name three parts in one sample.
+    ///
+    /// >>> pieces = graph.chunks([4, 8], new_sample=["left", "middle", "right"])
+    /// >>> parts = graph.chunks([4, 8], new_sample="parts", new_name=["x", "y", "z"])
     #[pyo3(signature = (breakpoints, *, new_sample=None, new_name=None))]
     #[gen_stub(override_return_type(type_repr = "list[SequenceGraph]", imports = ()))]
     fn chunks<'py>(
@@ -1914,10 +2040,16 @@ impl PySequenceGraph {
 
     /// Copy every route between the selected starts and ends into a new sample.
     ///
-    /// Position bounds include both endpoints. Either side can be a `SuperPosition`
-    /// to select several arms. Every endpoint must participate in a route, but
-    /// parallel arms can remain separate. The copy has a current path when the
-    /// source's current path crosses both boundaries.
+    /// The copy keeps the graph name. Pass two integers for a half-open interval,
+    /// or pass forward positions separately to include both endpoints. In the
+    /// position form, use ``None`` for an open end or a `SuperPosition` for several
+    /// arms. Every endpoint must participate in a route, but parallel arms can
+    /// remain separate.
+    ///
+    /// The copy has a current path only when the source's path crosses both
+    /// boundaries. On an off-path copy, use `search` to find a route. To return
+    /// an edited piece to its parent with `splice`, save the positions just
+    /// outside the selected interval before editing.
     ///
     /// Parameters
     /// ----------
@@ -1949,12 +2081,13 @@ impl PySequenceGraph {
     ///
     /// Examples
     /// --------
-    /// >>> mcs = graph.subgraph("mcs", 390, 460)
-    /// >>> hit = graph.search("GAATTC")[0]
-    /// >>> site = graph.subgraph("ecori-site", hit.start, hit.end)
-    /// >>> starts = first.start | second.start
-    /// >>> ends = first.end | second.end
-    /// >>> arms = graph.subgraph("arms", starts, ends, relabel_nodes=True)
+    /// >>> graph = repo.import_sequence("AAAACCCCGGGG", name="parent")
+    /// >>> piece = graph.subgraph("middle", 4, 8)
+    /// >>> piece.current_path.sequence
+    /// 'CCCC'
+    /// >>> independent = graph.subgraph("copy", graph[4], graph[7], relabel_nodes=True)
+    /// >>> independent.current_path.sequence
+    /// 'CCCC'
     // Integer coordinates follow the current path. A `backbone` argument naming another path to
     // count along can be added once named paths are supported.
     #[pyo3(signature = (new_sample, start, end, *, relabel_nodes=false))]
@@ -2107,16 +2240,28 @@ impl PySequenceGraph {
 impl PySequenceGraph {
     /// Replace a single position or an inclusive span with one shared sequence.
     ///
-    /// The endpoints must enclose all affected routes in strand reading order.
-    /// On the reverse strand, the new sequence is read on that strand. The
-    /// current path changes if it crosses the span. The reference stays intact.
+    /// Pass one `Position` for a single base or one tuple ``(hit.start, hit.end)``
+    /// for a whole locus. Both endpoints are included. Give them in reading order
+    /// on one strand and supply the new sequence as read on that strand.
+    ///
+    /// An edit affects every route between the endpoints, including alternatives
+    /// added since you found the hit. To edit one fork arm, keep both endpoints
+    /// on that arm. Each endpoint can be a `SuperPosition`. Choose at most one
+    /// start and one end per route. A side entrance or exit raises `ValueError`.
+    ///
+    /// One replacement joins every incoming flank to every outgoing flank. Edit
+    /// independent arms separately to preserve their pairings. The current path
+    /// changes if it crosses the span. Use `add_variant` to retain the original
+    /// routes or `delete` to remove the span without introducing bases.
     ///
     /// Returns an `Allele` whose ``locus`` covers the new sequence.
     ///
     /// Examples
     /// --------
-    /// >>> hit = graph.search("GAATTC")[0]
-    /// >>> new = graph.replace((hit.start, hit.end), "GAGTTC")
+    /// >>> [hit] = graph.search("GAATTC", sequence_kind="ssdna")
+    /// >>> with graph.transaction("Replace and label the site"):
+    /// ...     new = graph.replace((hit.start, hit.end), "GAGTTC")
+    /// ...     label = graph.add_annotation(new.locus, "replacement")
     fn replace(
         &self,
         #[gen_stub(override_type(type_repr = "Position | tuple[Position | SuperPosition, Position | SuperPosition]", imports = ()))]
@@ -2142,8 +2287,9 @@ impl PySequenceGraph {
     ///
     /// Examples
     /// --------
-    /// >>> hit = graph.search("GAATTC")[0]
+    /// >>> [hit] = graph.search("GAATTC", sequence_kind="ssdna")
     /// >>> variant = graph.add_variant((hit.start, hit.end), "GAGTTC")
+    /// >>> alternative = graph.compose([variant])
     fn add_variant(
         &self,
         #[gen_stub(override_type(type_repr = "Position | tuple[Position | SuperPosition, Position | SuperPosition]", imports = ()))]
@@ -2161,8 +2307,13 @@ impl PySequenceGraph {
 
     /// Remove one position or an inclusive span and join every incoming flank to every outgoing flank.
     ///
-    /// The endpoints must enclose all affected routes. The current path changes
-    /// if it crosses the span. The reference stays intact.
+    /// Pass a `Position` or a tuple ``(start, end)`` in reading order, as for `replace`.
+    /// Both endpoints are removed. A span across a fork removes the enclosed alternatives
+    /// too. To keep independent pairs of flanks, delete each arm separately.
+    ///
+    /// The current path changes if it crosses the span. Use `add_bypass` to retain
+    /// the original routes. The returned `Allele` holds the requested endpoints in
+    /// ``span`` and has no ``locus``.
     ///
     /// Examples
     /// --------
@@ -2179,8 +2330,14 @@ impl PySequenceGraph {
 
     /// Add a route skipping the inclusive span, retaining all existing paths.
     ///
-    /// Pass a single position or a pair as for `delete`. The returned `Allele`
-    /// records the requested span.
+    /// Pass a single position or a pair as for `delete`. The current path stays
+    /// unchanged. The returned `Allele` records the requested ``span`` and has no
+    /// ``locus``. Pass it to `compose` to read the route that skips those bases.
+    ///
+    /// Examples
+    /// --------
+    /// >>> skip = graph.add_bypass((graph[2], graph[4]))
+    /// >>> shorter = graph.compose([skip])
     fn add_bypass(
         &self,
         #[gen_stub(override_type(type_repr = "Position | tuple[Position | SuperPosition, Position | SuperPosition]", imports = ()))]
@@ -2191,8 +2348,10 @@ impl PySequenceGraph {
 
     /// Return the inclusive span strictly between two flanks in reading order.
     ///
-    /// Step inward on this graph, collecting parallel bases into a `SuperPosition`.
-    /// Adjacent boundaries have no inclusive span and raise `ValueError`.
+    /// Both flanks are preserved. Step inward on this graph, collecting parallel
+    /// bases into a `SuperPosition`. The returned pair can be passed directly to
+    /// `replace` or `delete`. Adjacent boundaries have no span and raise `ValueError`.
+    /// Use `insert` to put new bases between adjacent flanks.
     ///
     /// Examples
     /// --------
@@ -2217,6 +2376,57 @@ impl PySequenceGraph {
             PySuperPosition::attached(positions, Rc::clone(&owner)).into_endpoint(python)
         };
         Ok((endpoint(span.starts)?, endpoint(span.ends)?))
+    }
+
+    /// Connect every ``after`` position directly to every ``before`` position.
+    ///
+    /// Supply both keywords in reading order on one strand. The positions can be on
+    /// different branches. With superpositions this adds every missing pairing.
+    /// Use separate calls to allow only specific pairs.
+    /// To close the ends and mark the graph as circular, use `circularize`.
+    ///
+    /// Existing routes and the current path stay intact. To skip a span and get an
+    /// `Allele` for `compose`, use `add_bypass`. If no pair changes, `connect` raises
+    /// `ValueError` and records no operation.
+    ///
+    /// Examples
+    /// --------
+    /// >>> graph.connect(after=graph[1], before=graph[5])
+    #[pyo3(signature = (*, before, after))]
+    fn connect(
+        &self,
+        #[gen_stub(override_type(type_repr = "Position | SuperPosition", imports = ()))]
+        before: &Bound<'_, PyAny>,
+        #[gen_stub(override_type(type_repr = "Position | SuperPosition", imports = ()))]
+        after: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        ConnectionEdit::Connect.apply(self, &positions_of(after)?, &positions_of(before)?)
+    }
+
+    /// Retire the direct connections from ``after`` to ``before`` in reading order.
+    ///
+    /// Supply both keywords on the same strand. With superpositions this cuts all
+    /// existing pairs between the sets, affecting every route that uses those steps.
+    /// No bypass is created. Use `delete` to remove a span and join its flanks.
+    /// If no pair changes, `disconnect` raises `ValueError` and records no operation.
+    ///
+    /// The saved current path stays unchanged even if it uses a removed connection.
+    /// Use `set_path` to select a remaining route for indexing and default FASTA export.
+    ///
+    /// Examples
+    /// --------
+    /// >>> left, right = graph[1], graph[5]
+    /// >>> graph.connect(after=left, before=right)
+    /// >>> graph.disconnect(after=left, before=right)
+    #[pyo3(signature = (*, before, after))]
+    fn disconnect(
+        &self,
+        #[gen_stub(override_type(type_repr = "Position | SuperPosition", imports = ()))]
+        before: &Bound<'_, PyAny>,
+        #[gen_stub(override_type(type_repr = "Position | SuperPosition", imports = ()))]
+        after: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        ConnectionEdit::Disconnect.apply(self, &positions_of(after)?, &positions_of(before)?)
     }
 
     /// Insert a sequence next to a position.
@@ -2268,6 +2478,7 @@ impl PySequenceGraph {
     ///     Insert just before this position.
     /// after : Position or SuperPosition, optional
     ///     Insert just after this position.
+    ///
     /// Returns
     /// -------
     /// Allele
@@ -2283,9 +2494,10 @@ impl PySequenceGraph {
     ///
     /// Examples
     /// --------
-    /// >>> hit = graph.search("ATG")[0]
-    /// >>> tag = graph.insert("CATCACCATCACCATCAC", after=hit.end)
-    /// >>> graph.insert("TAA", before=hit.start)
+    /// >>> [hit] = graph.search("ATG", sequence_kind="ssdna")
+    /// >>> tag = graph.insert("AC", after=hit.end)
+    /// >>> tag.locus.sequence
+    /// 'AC'
     #[pyo3(signature = (sequence, *, before=None, after=None))]
     fn insert(
         &self,
@@ -2301,9 +2513,11 @@ impl PySequenceGraph {
 
     /// Insert a sequence next to a position as an alternative, retaining all existing paths.
     ///
-    /// Takes the same flanks as `insert`, so two flanks must be adjacent. Existing routes
-    /// and the current path stay intact. To offer an alternative to existing bases, use
-    /// `add_variant`.
+    /// As with `insert`, supply ``after``, ``before`` or both. When both are given,
+    /// each position needs an adjacent match on the other side. One shared insertion
+    /// can create new pairings between branches. Use separate calls for independent
+    /// insertions. Existing routes and the current path stay intact. To offer an
+    /// alternative to existing bases, use `add_variant`.
     ///
     /// Returns an `Allele` whose ``locus`` covers the new sequence.
     ///
@@ -2325,17 +2539,25 @@ impl PySequenceGraph {
 
     /// Insert the donor graph or its inclusive span, including all selected routes.
     ///
-    /// Give one exclusive flank for an insertion or both to replace the region
-    /// strictly between them. The destination flanks must enclose all affected
-    /// routes. With a single `SuperPosition`, its members must share the same
-    /// neighbors on the insertion side.
+    /// Edit this graph in place and return ``None``. Supply one forward flank
+    /// for an insertion, or both to replace only the bases strictly between them.
+    /// For example, ``after=graph[3], before=graph[8]`` keeps both flanks and
+    /// replaces ``graph[4:8]`` on a linear graph. Adjacent flanks give an insertion.
+    ///
+    /// The destination flanks must enclose all affected routes. With both sides,
+    /// every left flank must reach every right flank. With one `SuperPosition`,
+    /// its members must have identical neighbors on the insertion side.
+    /// Use `add_subgraph` to keep the original routes or `Repository.stitch` to
+    /// create a new graph without editing either input. To close a linear
+    /// assembly after splicing, call `circularize`.
     ///
     /// If the current path crosses the site, it follows the donor's current
     /// path through the selected span. A missing donor path then raises
     /// `ValueError`. The reference path stays intact.
     ///
     /// Both graphs must belong to the same repository. Omit ``span`` to select
-    /// the entire donor. Every forward endpoint must resolve on the donor.
+    /// the entire donor. Supply a pair of inclusive forward endpoints on the donor
+    /// for a partial insert, even for one base ``(p, p)``.
     /// Gen reuses donor nodes unless a selected position also occurs on a
     /// retained route. In that case it copies the entire selection and its
     /// stored annotations. Returning a piece to its original span can
@@ -2343,8 +2565,11 @@ impl PySequenceGraph {
     ///
     /// Examples
     /// --------
-    /// >>> graph.splice(source, (source[1], source[3]), before=graph.sink)
-    /// >>> graph.splice(graph, (graph[0], graph[2]), before=graph.sink)
+    /// >>> graph = repo.import_sequence("AAAACCCCGGGG", name="target")
+    /// >>> donor = repo.import_sequence("GTA", name="part", sample="parts")
+    /// >>> graph.splice(donor, after=graph[3], before=graph[8])
+    /// >>> graph.current_path.sequence
+    /// 'AAAAGTAGGGG'
     #[pyo3(signature = (donor, span=None, *, before=None, after=None))]
     fn splice(
         &self,
@@ -2361,15 +2586,29 @@ impl PySequenceGraph {
 
     /// Add the donor graph or its inclusive span as an alternative route.
     ///
-    /// Give one exclusive flank for an insertion or both to offer an alternative
-    /// between them. All existing routes and the current path stay intact.
-    /// The selected donor routes may have no designated path.
+    /// Edit this graph in place and return ``None``. Use the same exclusive forward
+    /// flanks as `splice`. One flank offers an optional insertion. With two flanks,
+    /// the donor offers a route between them. All existing routes and the current
+    /// path stay intact. The selected donor routes may have no designated path.
+    ///
+    /// When adding a library, keep the donor in its own sample for separate exports.
+    /// To find nodes shared by every library route, call `mandatory_nodes` on the
+    /// donor. The unchanged route in the destination can bypass the entire library.
     ///
     /// Both graphs must belong to the same repository. Omit ``span`` to select
-    /// the entire donor. Every forward endpoint must resolve on the donor.
+    /// the entire donor. Supply a pair of inclusive forward endpoints on the donor
+    /// for a partial insert, even for one base ``(p, p)``.
     /// Gen reuses donor nodes unless a selected position already occurs
     /// anywhere in this graph. In that case it copies the entire selection
     /// and its stored annotations.
+    ///
+    /// Examples
+    /// --------
+    /// >>> graph = repo.import_sequence("AACCTT", name="target")
+    /// >>> donor = repo.import_sequence("GG", name="part", sample="parts")
+    /// >>> graph.add_subgraph(donor, after=graph[1], before=graph[4])
+    /// >>> [str(s) for s in graph.all_sequences()]
+    /// ['AACCTT', 'AAGGTT']
     #[pyo3(signature = (donor, span=None, *, before=None, after=None))]
     fn add_subgraph(
         &self,

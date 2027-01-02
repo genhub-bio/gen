@@ -42,9 +42,12 @@ repo.import_library_files(library_name, parts, library, sample=None, collection=
 | sequence, reference sequence | `SequenceGraph` |
 | alignment | `tuple[SequenceGraph, list[Locus]]` |
 
-`fai` supplies a FASTA index, including for a local plain FASTA. `gzi` requires BGZF
-compression. Supply both for indexed access to remote BGZF files. FASTA imports have
-no `shallow=` argument. GenBank imports load features into `graph.annotations`.
+Pass a local FASTA path to Python. `fai` supplies a FASTA index, including for a
+plain FASTA. `gzi` requires BGZF compression. FASTA imports have no `shallow=`
+argument. For indexed access to a remote BGZF file, use the
+[CLI with both indexes](cli.md#importing-genomes-plasmids-and-libraries).
+
+GenBank imports load features into `graph.annotations`.
 Records marked circular on the LOCUS line are already closed. Their first base
 stays at index zero.
 
@@ -122,6 +125,16 @@ input routes in row order, including duplicates. Row labels stay with the
 alignment. `graph.all_sequences()` can include combinations absent from the input.
 
 ## Annotation files
+
+**Check which sequence the GFF or BED file uses as its reference.** Gen interprets
+feature coordinates on the selected graph's current path when it reads the file.
+Importing the file before editing does not freeze those coordinates. An upstream
+insertion or deletion can silently move a feature onto different bases.
+
+For example, after a two-base insertion before a feature at GFF positions 5–8,
+the original bases are now at positions 7–10. Gen still reads positions 5–8.
+Even if the contig names match, verify that the current path uses the file's
+coordinate system before relying on the annotations.
 
 ```python
 op = repo.import_annotations(filename, format=None, index=None, name=None, message=None)
@@ -208,17 +221,25 @@ with repo.transaction("Import the reference and apply VCF calls"):
 
 ## Keeping other files
 
+Keep readable originals in the project directory alongside `.gen/`. Add the project
+README and final report when ready. Choose files individually. Gen stores imported
+files and files you explicitly add as assets, without scanning neighboring files.
+
+`repo.add_file(filename, message=None)` returns an `Asset` snapshot without importing
+the file as sequence. Add it again after changing the contents. Adding an unchanged
+file twice raises `RuntimeError`. Verify the returned asset so an older version with
+the same name cannot pass the check.
+
 ```python
-asset = repo.add_file("protocol.md", message=None)   # stored, not imported as sequence
-repo.get_assets()                                    # committed assets on the current branch
-repo.get_working_assets()                            # committed assets plus pending additions/updates
+asset = repo.add_file(repo.gen_dir.parent / "README.md")
+assert asset in repo.get_assets()  # after commit
 print(asset.id, asset.name, asset.path)
 asset.save_as("copy.md", overwrite=False)
 ```
 
-Assets are files kept in the repository: imported files, annotation files, and anything added
-with `repo.add_file()`, which stores a file (a README, a protocol, a plate map) without
-importing it as sequence and returns its `Asset`. `Asset` has `id` (`HashId`), `name`
+Inside a transaction, check `asset in repo.get_working_assets()` before commit.
+
+`Asset` has `id` (`HashId`), `name`
 (original file name or `None`), `path` (the stored copy under `.gen`, which has a hashed filename;
 raises `FileNotFoundError` if not downloaded yet) and `save_as(destination, *, overwrite=False)`,
 which writes a readable copy and returns its `pathlib.Path`. For a directory destination, Gen

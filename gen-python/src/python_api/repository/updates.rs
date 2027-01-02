@@ -23,7 +23,13 @@ use crate::python_api::{sample::PySample, utils::absolute_path_string};
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyRepository {
-    /// Replace a region of a sample with the sequence in a FASTA file, as a new sample.
+    /// Derive a new sample with FASTA alternatives at a region of the parent.
+    ///
+    /// A single record updates the current path for a named path region. Multiple
+    /// records add alternatives and leave the current path unchanged. Inspect the
+    /// routes with `SequenceGraph.all_sequences` on a small result. For a literal
+    /// replacement that removes the original span, use `Sample.copy` followed by
+    /// `SequenceGraph.replace` on the copy.
     ///
     /// Parameters
     /// ----------
@@ -35,7 +41,7 @@ impl PyRepository {
     /// new_sample : str
     ///     Name of the sample to create for the result.
     /// region_name : str
-    ///     The region to replace, such as ``"chr1:100-200"``.
+    ///     Zero-based, half-open region. ``"chr1:100-200"`` covers offsets 100 through 199.
     /// collection : str, optional
     ///     Collection of the samples. Defaults to the repository's default collection.
     ///
@@ -206,7 +212,7 @@ impl PyRepository {
         )
     }
 
-    /// Apply the variants in a VCF file to a reference sample.
+    /// Create or update samples from VCF calls relative to a reference.
     ///
     /// By default each sample column of the VCF becomes a new sample derived from the reference,
     /// with the genotypes of that column, so heterozygous variants become alternative routes.
@@ -234,7 +240,8 @@ impl PyRepository {
     /// Returns
     /// -------
     /// list of Sample
-    ///     The samples created or updated.
+    ///     The samples created or updated, even for a single output. Order can vary.
+    ///     Use ``{s.name: s for s in samples}`` to select results by name.
     ///
     /// Raises
     /// ------
@@ -246,9 +253,15 @@ impl PyRepository {
     ///
     /// Examples
     /// --------
-    /// >>> repo.import_fasta("hbb_reference.fa")
-    /// >>> patients = repo.update_with_vcf("hbb_sickle_cell.vcf", reference="reference")
-    /// >>> [sample.name for sample in patients]
+    /// >>> ref = repo.import_reference_fasta("reference.fa", "ref")
+    /// >>> samples = repo.update_with_vcf("calls.vcf", reference=ref.name)
+    /// >>> by_name = {s.name: s for s in samples}
+    ///
+    /// For a file without sample columns, supply both an output name and a genotype.
+    ///
+    /// >>> [design] = repo.update_with_vcf(
+    /// ...     "sites.vcf", reference=ref.name, sample="design", genotype="1"
+    /// ... )
     #[pyo3(signature = (filename, reference=None, genotype=None, sample=None, in_place=false, collection=None))]
     fn update_with_vcf(
         &self,
@@ -318,7 +331,10 @@ impl PyRepository {
         )
     }
 
-    /// Update a sample with the sequences and features of a GenBank file.
+    /// Update the named sample with sequences and features from a GenBank file.
+    ///
+    /// To keep the parent unchanged, first use `Sample.copy` and pass the copy's
+    /// ``name`` here. Use `import_genbank` for an initial import.
     ///
     /// Parameters
     /// ----------

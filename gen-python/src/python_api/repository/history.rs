@@ -52,6 +52,9 @@ fn add_files_err_to_pyerr(path: &str, error: AddFilesOperationError) -> PyErr {
 /// `Repository.create_branch` or `Repository.checkout`. Methods that take a branch accept either a
 /// `Branch` or its name. ``str(branch)`` is its name.
 ///
+/// Branch fields describe the branch when you retrieved it. Read `Repository.current_branch`
+/// again after editing or switching branches to see the new head and working state.
+///
 /// Examples
 /// --------
 /// >>> repo.current_branch.name
@@ -151,7 +154,15 @@ pub struct PyOperation {
 /// Start one with `Repository.transaction` or `SequenceGraph.transaction`. Imports and edits made
 /// while it is open are not recorded one by one. Leaving a ``with`` block normally commits them as
 /// a single operation, and leaving it with an exception discards them. Outside a ``with`` block,
-/// call `commit` or `rollback` yourself.
+/// call `commit` or `rollback` yourself. Dropping an open transaction rolls it back.
+///
+/// The transaction starts immediately. Keep the transaction object alive across notebook
+/// cells if you manage it manually. A failed call rolls back that call only. Let the
+/// exception leave the block to discard earlier changes too.
+///
+/// An explicit `commit` or `rollback` closes the transaction immediately. Make it the last
+/// statement in the block. Subsequent edits join the enclosing transaction or commit
+/// individually, even before the block ends.
 ///
 /// The operation's message is the one given to `commit`, otherwise the one given when the
 /// transaction started, otherwise the messages of the changes it holds, one per line.
@@ -165,9 +176,10 @@ pub struct PyOperation {
 /// >>> with repo.transaction("Swap the promoter") as transaction:
 /// ...     replacement = graph.replace((promoter.start, promoter.end), new_promoter)
 /// ...     graph.add_annotation(replacement.locus, "pTet")
-/// >>> transaction = repo.transaction()
-/// >>> graph.delete((graph[4], graph[7]))
-/// >>> transaction.rollback()  # nothing is recorded
+/// >>> with repo.transaction() as trial:
+/// ...     graph.delete((graph[4], graph[7]))
+/// ...     print(graph.current_path.sequence)
+/// ...     trial.rollback()  # inspect a trial deletion without recording it
 #[gen_stub_pyclass]
 #[pyclass(name = "Transaction", unsendable)]
 pub struct PyTransaction {
@@ -290,7 +302,11 @@ impl PyTransaction {
         Ok(())
     }
 
-    /// Undo the most recent change made in the transaction.
+    /// Undo the latest successful change on this connection and keep the transaction open.
+    ///
+    /// Use this for individual edits before committing. In a nested transaction, stop
+    /// before undoing edits from the outer scope. Crossing that boundary can invalidate
+    /// the inner transaction. To discard the entire inner scope, use `rollback`.
     ///
     /// Returns
     /// -------
@@ -397,7 +413,9 @@ impl PyAsset {
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyAsset {
-    /// Hash of the file's contents.
+    /// Identifier for this stored file, including its name, role and provenance.
+    ///
+    /// Files with identical contents can have different asset ids.
     #[getter]
     fn id(&self) -> PyHashId {
         PyHashId::new(self.asset.id)
@@ -425,6 +443,10 @@ impl PyAsset {
     }
 
     /// Write a readable copy of the file.
+    ///
+    /// Use this to recover a file under its original name or share it outside Gen.
+    /// Write the copy after committing. A transaction rollback leaves exported files
+    /// on disk.
     ///
     /// Parameters
     /// ----------
@@ -573,7 +595,17 @@ impl PyRepository {
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyRepository {
-    /// Start a transaction, to record several changes as one operation.
+    /// Start a transaction immediately to record several changes as one operation.
+    ///
+    /// Use graphs and samples obtained from this repository object. Opening the same
+    /// workspace again creates a separate connection whose edits are outside this
+    /// transaction. You can read back changes inside the block. `get_operations` lists
+    /// them only after the outermost commit.
+    ///
+    /// Normal exit commits. Let an exception leave the block to roll back, or call
+    /// `Transaction.rollback` as the last step of a trial. Switch branches and sync
+    /// outside the block. Export files after commit because rollback cannot undo a
+    /// file written to disk.
     ///
     /// Parameters
     /// ----------
@@ -687,6 +719,10 @@ impl PyRepository {
 
     /// Switch to a branch, optionally creating it first.
     ///
+    /// Check out the branch before starting a `transaction`. Look up samples and graphs
+    /// again on the selected branch, which may have different sequences or membership.
+    /// Use `Sample.copy` to keep two designs side by side on one branch.
+    ///
     /// Parameters
     /// ----------
     /// branch : str or Branch
@@ -707,15 +743,22 @@ impl PyRepository {
     /// Raises
     /// ------
     /// RuntimeError
-    ///     If the branch does not exist and ``create`` is not set, or exists and ``exist_ok`` is
-    ///     not set.
+    ///     If the branch is missing without ``create=True``, or if creation was requested
+    ///     for an existing branch without ``exist_ok=True``.
+    /// ValueError
+    ///     If ``start`` cannot be resolved or is supplied without creating a new branch.
     ///
     /// Examples
     /// --------
-    /// >>> repo.checkout("golden-gate-site", create=True)
-    /// >>> graph.replace((site.start, site.end), "GGTCTC")
-    /// >>> repo.checkout("main")
-    /// >>> repo.merge("golden-gate-site")
+    /// Starting with a sample named ``parent`` and its graph ``vector``, change
+    /// the first base on a branch and merge it back into the original branch.
+    ///
+    /// >>> baseline = repo.current_branch
+    /// >>> experiment = repo.checkout("experiment", create=True)
+    /// >>> graph = repo.get_sample("parent")["vector"]
+    /// >>> change = graph.replace(graph[0], "T")
+    /// >>> restored = repo.checkout(baseline)
+    /// >>> merged = repo.merge(experiment)
     #[pyo3(signature = (branch, *, create=false, exist_ok=false, start=None))]
     fn checkout(
         &self,
@@ -772,7 +815,10 @@ impl PyRepository {
         self.find_branch(&name)
     }
 
-    /// The history of a branch, newest operation first.
+    /// The committed history of a branch, newest operation first.
+    ///
+    /// Use ``repo.get_operations(limit=1)[0]`` for the latest entry. Changes in an open
+    /// `transaction` only appear here after the outermost commit.
     ///
     /// Parameters
     /// ----------
@@ -803,7 +849,10 @@ impl PyRepository {
         Ok(entries.into_iter().map(PyOperation::from).collect())
     }
 
-    /// The files stored on a branch.
+    /// List committed files on a branch.
+    ///
+    /// Even on the current branch, changes in an open `transaction` are excluded.
+    /// Use `get_working_assets` to inspect pending additions and replacements.
     ///
     /// Parameters
     /// ----------
@@ -843,7 +892,8 @@ impl PyRepository {
     /// The files stored on the current branch, including those added or replaced but not committed
     /// yet.
     ///
-    /// Inside a `transaction`, files added since it started are only listed here.
+    /// Inside a `transaction`, a pending replacement takes the place of the committed
+    /// file at the same path. Compare with `get_assets` to see the committed version.
     ///
     /// Returns
     /// -------
@@ -880,7 +930,10 @@ impl PyRepository {
             .collect())
     }
 
-    /// Store a file in the repository, as its own operation.
+    /// Store a file in the repository.
+    ///
+    /// Inside a `transaction`, use `get_working_assets` to see the new file before commit.
+    /// Outside a transaction the file is recorded as its own operation.
     ///
     /// The file is kept as it is, not imported as sequence data. Use it for notes, protocols, plate
     /// maps or any other file that belongs with the sequences. `Asset.save_as` writes a readable
@@ -942,6 +995,9 @@ impl PyRepository {
 
     /// Merge another branch into the current branch.
     ///
+    /// Check out the destination first and pass the source branch here. Use `apply` to
+    /// bring over just one operation. Look up affected samples again after the merge.
+    ///
     /// Parameters
     /// ----------
     /// branch : str or Branch
@@ -999,7 +1055,12 @@ impl PyRepository {
         self.head_operation()
     }
 
-    /// Move the current branch back to an earlier operation, discarding the operations after it.
+    /// Reset the current branch and its working state to the selected operation.
+    ///
+    /// This discards uncommitted changes and removes later operations from this branch.
+    /// Check `Branch.dirty` first. To undo the last commit, use its `Operation.parent_id`
+    /// if it has one. To undo a pending edit, use `Transaction.undo` instead.
+    /// Look up samples and graphs again after resetting.
     ///
     /// Parameters
     /// ----------

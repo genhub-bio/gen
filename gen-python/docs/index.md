@@ -4,15 +4,24 @@
 genomes, plasmids, constructs and libraries as sequence graphs, so one repository can hold a
 reference together with its variants, edits and design alternatives, along with their history.
 
+In a new workspace, import a plasmid and replace a single forward match. The
+{meth}`gen.Repository.transaction` records the replacement and its annotation together.
+
 ```python
 import gen
 
 repo = gen.Repository("my-project")
 plasmid = repo.import_sequence("ATGCGTACGTTAGC", name="demo", circular=True)
-hit = plasmid.search("CGTACG")[0]
-plasmid.replace((hit.start, hit.end), "CGTTCG")
-print(plasmid.all_sequences())
+[hit] = plasmid.search("CGTACG", sequence_kind="ssdna")
+with repo.transaction("Replace and label the site"):
+    change = plasmid.replace((hit.start, hit.end), "CGTTCG")
+    plasmid.add_annotation(change.locus, "replacement")
+print(plasmid.current_path.sequence)  # ATGCGTTCGTTAGC
 ```
+
+To keep the original sequence as an alternative, use
+{meth}`gen.SequenceGraph.add_variant` in place of `replace`. The current path then
+stays unchanged. Use {meth}`gen.SequenceGraph.all_sequences` to see both sequences.
 
 Install Gen with `pip install gen`. Use `pip install "gen[jupyter]"` for interactive
 notebook widgets, `pip install "gen[codon]"` for reverse translation with

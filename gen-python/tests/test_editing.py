@@ -503,18 +503,144 @@ class SimpleGraphEditingTests(EditingTestCase):
         self.assertTrue(self.is_editable(self.graph, original))
 
 
+class SetPathTests(EditingTestCase):
+    def setUp(self):
+        super().setUp()
+        self.graph = self.repository.import_sequence("AACCGGTT", name="demo")
+        self.original = self.graph[:]
+
+    def test_set_path_switches_between_composed_and_saved_loci(self):
+        variant = self.graph.add_variant((self.original[2], self.original[3]), "T")
+        selected = self.graph.compose([variant])
+        edges = self.graph.to_dict()["edges"]
+        count = self.operation_count()
+        self.assertIsNone(self.graph.set_path(path=selected))
+        self.assertEqual(self.graph[:], selected)
+        self.assertEqual(self.graph.locus(0, 4).sequence, "AATG")
+        self.assertEqual(self.export_sequence(self.graph), "AATGGTT")
+        self.graph.set_path(path=selected)
+        self.assertEqual(self.operation_count(), count + 1)
+        self.graph.set_path(self.original)
+        self.assertEqual(self.graph[:], self.original)
+        self.assertEqual(self.graph.to_dict()["edges"], edges)
+        self.assertEqual(self.operation_count(), count + 2)
+
+    def test_set_path_after_disconnect_rejects_retired_join(self):
+        graph = self.repository.import_gfa(str(FIXTURES / "motif.gfa"), sample="motif")
+        previous = graph[:]
+        [alternative] = graph.search("ABCDGHKL", sequence_kind="exact")
+        graph.disconnect(after=previous[3], before=previous[4])
+        count = self.operation_count()
+        with self.assertRaisesRegex(ValueError, "source to sink"):
+            graph.set_path(path=previous)
+        self.assertEqual(graph[:], previous)
+        self.assertEqual(self.operation_count(), count)
+        graph.set_path(path=alternative)
+        self.assertEqual(str(graph[:]), "ABCDGHKL")
+        self.assertEqual(self.export_sequence(graph), "ABCDGHKL")
+
+    def test_set_path_requires_both_sentinels_and_forward_bases(self):
+        self.graph.add_variant((self.original[2], self.original[3]), "T")
+        count = self.operation_count()
+        for partial in (
+            self.original[1:],
+            self.original[:-1],
+            self.original[2:],
+            self.original[:4],
+        ):
+            with (
+                self.subTest(partial=partial),
+                self.assertRaisesRegex(ValueError, "source to sink"),
+            ):
+                self.graph.set_path(path=partial)
+        with self.assertRaisesRegex(ValueError, "forward"):
+            self.graph.set_path(self.original.reverse_complement())
+        with self.assertRaises(TypeError):
+            self.graph.set_path(path="AACCGGTT")
+        self.assertEqual(self.graph[:], self.original)
+        self.assertEqual(self.operation_count(), count)
+
+    def test_set_path_through_imported_junction_leaves_routes_intact(self):
+        graph = self.import_variants((3, "CC", "TT"), (5, "GG", "AA"))
+        [selected] = graph.search("AATTAATT", sequence_kind="exact")
+        self.assertTrue(selected[3]._is_adjacent_to_junction)
+        edges = graph.to_dict()["edges"]
+        graph.set_path(path=selected)
+        self.assertEqual(str(graph[:]), "AATTAATT")
+        self.assertEqual(graph.to_dict()["edges"], edges)
+
+    def test_set_path_on_a_graph_without_a_current_path(self):
+        inserted = self.graph.add_insertion("AG", after=self.original[3]).locus
+        piece = self.graph.subgraph("loose", inserted.start, self.original[6])
+        with self.assertRaisesRegex(ValueError, "no current path"):
+            piece[:]
+        [selected] = piece.search("AGGGT", sequence_kind="exact")
+        piece.set_path(path=selected)
+        self.assertEqual(str(piece[:]), "AGGGT")
+
+    def test_set_path_accepts_an_empty_locus_only_for_a_complete_bypass(self):
+        skip = self.graph.add_bypass((self.original.start, self.original.end))
+        empty = self.graph.compose([skip])
+        self.graph.set_path(path=empty)
+        self.assertEqual(self.graph.current_path, empty)
+        self.assertEqual(self.graph[:], empty)
+        with self.assertRaises(IndexError):
+            self.graph[:0]
+        self.assertEqual(self.export_sequence(self.graph), "")
+        self.graph.set_path(path=self.original)
+        self.graph.disconnect(after=self.graph.source, before=self.graph.sink)
+        with self.assertRaisesRegex(ValueError, "source to sink"):
+            self.graph.set_path(path=empty)
+        self.assertEqual(self.graph[:], self.original)
+
+    def test_set_path_only_records_and_undoes_route_changes(self):
+        self.graph.connect(after=self.original[1], before=self.original[6])
+        [reference] = self.graph.search("AACCGGTT", sequence_kind="exact")
+        [shortcut] = self.graph.search("AATT", sequence_kind="exact")
+        count = self.operation_count()
+        self.graph.set_path(path=self.original)
+        self.graph.set_path(path=reference)
+        self.assertEqual(self.operation_count(), count)
+        with self.repository.transaction() as transaction:
+            self.graph.set_path(path=self.graph[:])
+            self.assertFalse(transaction.undo())
+            self.graph.set_path(path=shortcut)
+            self.graph.set_path(path=shortcut)
+            self.assertTrue(transaction.undo())
+            self.assertEqual(self.graph[:], self.original)
+            self.assertFalse(transaction.undo())
+            self.graph.set_path(path=shortcut)
+        self.assertEqual(self.operation_count(), count + 1)
+        self.assertEqual(str(self.graph[:]), "AATT")
+        self.assertEqual(
+            self.repository.get_operations()[0].message.count("set_path"), 1
+        )
+
+    def test_set_path_rolls_back_with_transaction(self):
+        self.graph.connect(after=self.original[1], before=self.original[6])
+        [shortcut] = self.graph.search("AATT", sequence_kind="exact")
+        count = self.operation_count()
+        with self.assertRaisesRegex(ValueError, "cancel"):
+            with self.repository.transaction("trial"):
+                self.graph.set_path(path=shortcut)
+                self.assertEqual(str(self.graph[:]), "AATT")
+                raise ValueError("cancel")
+        self.assertEqual(self.graph[:], self.original)
+        self.assertEqual(self.operation_count(), count)
+
+
 class CircularizeTests(EditingTestCase):
     def test_circularize_stitched_loci_preserves_path_and_inputs(self):
         left = self.repository.import_sequence("AACCGG", name="left")
         right = self.repository.import_sequence("TTGGAA", name="right")
         graph = self.repository.stitch([left[2:5], right[1:4]], "assembly", "joined")
-        original = graph[:]
+        original = graph.current_path
         count = self.operation_count()
 
         self.assertIsNone(graph.circularize())
 
         self.assertEqual(self.operation_count(), count + 1)
-        self.assertEqual(graph[:], original)
+        self.assertEqual(graph.current_path, original)
         self.assertEqual(self.export_sequence(graph), "CCGTGG")
         self.assertCountEqual((graph[-1] + 1).positions, [graph[0], graph.sink])
         self.assertEqual(graph.successors(graph.sink.node), [graph.source.node])
@@ -523,6 +649,27 @@ class CircularizeTests(EditingTestCase):
         with self.assertRaisesRegex(ValueError, "made no changes"):
             graph.circularize()
         self.assertEqual(self.operation_count(), count + 1)
+
+    def test_circularize_marks_an_existing_connection_and_rolls_back(self):
+        graph = self.repository.import_sequence("AACCGG", name="linear")
+        graph.connect(after=graph.end, before=graph.start)
+        count = self.operation_count()
+        with self.assertRaisesRegex(ValueError, "cancel"):
+            with self.repository.transaction("trial"):
+                graph.circularize()
+                self.assertEqual(graph.successors(graph.sink.node), [graph.source.node])
+                raise ValueError("cancel")
+        self.assertEqual(graph.successors(graph.sink.node), [])
+        self.assertIn(graph[0], graph[-1] + 1)
+        self.assertEqual(self.operation_count(), count)
+
+    def test_circularize_rejects_disconnected_sink(self):
+        graph = self.repository.import_sequence("AC", name="broken")
+        graph.disconnect(after=graph[-1], before=graph.sink)
+        count = self.operation_count()
+        with self.assertRaisesRegex(ValueError, "nonempty route"):
+            graph.circularize()
+        self.assertEqual(self.operation_count(), count)
 
     def test_circularize_rolls_back_both_links(self):
         graph = self.repository.import_sequence("AACCGG", name="linear")
@@ -565,6 +712,68 @@ class JunctionResolutionTests(EditingTestCase):
         self.import_calls((3, "CC", "TT"), (5, "GG", "AA"), *others)
         [both] = self.graph.search("TTAA", sequence_kind="exact")
         return both[1], both[2]
+
+    def test_disconnect_one_pair_at_a_shared_junction(self):
+        left, right = self.adjacent_replacements()
+        original = self.routes()
+        count = self.operation_count()
+        self.graph.disconnect(after=left, before=right | self.bases[7])
+        self.assertEqual(self.routes(), original - {"AATTAATT"})
+        self.assertEqual(self.operation_count(), count + 1)
+        self.graph.connect(after=left, before=right)
+        self.assertEqual(self.routes(), original)
+        self.assertEqual(self.operation_count(), count + 2)
+
+    def test_connect_and_disconnect_all_pairs_inside_a_node(self):
+        left = self.bases[0] | self.bases[1]
+        right = self.bases[4] | self.bases[6]
+        self.assertIsNone(self.graph.connect(after=left, before=right))
+        self.assertEqual(self.routes(), {"AACCGGTT", "AGGTT", "AAGGTT", "ATT", "AATT"})
+        self.assertEqual(self.export_sequence(self.graph), "AACCGGTT")
+        self.assertIsNone(self.graph.disconnect(after=left, before=right))
+        self.assertEqual(self.routes(), {"AACCGGTT"})
+
+    def test_disconnect_and_reconnect_consecutive_bases(self):
+        left, right = self.bases[3], self.bases[4]
+        self.graph.disconnect(after=left, before=right)
+        self.assertEqual(self.routes(), set())
+        self.assertEqual(self.export_sequence(self.graph), "AACCGGTT")
+        self.graph.connect(after=left, before=right)
+        self.assertEqual(self.routes(), {"AACCGGTT"})
+
+    def test_reconnect_an_unreachable_sink(self):
+        self.graph.disconnect(after=self.bases[-1], before=self.graph.sink)
+        self.assertEqual(self.routes(), set())
+        self.graph.connect(after=self.bases[-1], before=self.graph.sink)
+        self.assertEqual(self.routes(), {"AACCGGTT"})
+
+    def test_connections_follow_reading_order_and_accept_terminals(self):
+        reverse = self.bases.reverse_complement()
+        self.graph.connect(after=reverse[1], before=reverse[6])
+        self.assertEqual(self.routes(), {"AACCGGTT", "AATT"})
+        self.graph.disconnect(after=self.bases[1], before=self.bases[6])
+        self.graph.connect(after=self.graph.source, before=self.bases[4])
+        self.assertEqual(self.routes(), {"AACCGGTT", "GGTT"})
+        self.graph.disconnect(after=self.graph.source, before=self.bases[4])
+        self.assertEqual(self.routes(), {"AACCGGTT"})
+
+    def test_connection_errors_leave_history_alone(self):
+        count = self.operation_count()
+        for edit in (self.graph.connect, self.graph.disconnect):
+            with self.assertRaises(TypeError):
+                edit(after=self.bases[0])
+            with self.assertRaises(TypeError):
+                edit(self.bases[0], self.bases[2])
+            with self.assertRaises(TypeError):
+                edit(after=0, before=self.bases[2])
+            with self.assertRaisesRegex(ValueError, "mix strands"):
+                edit(after=self.bases[0], before=self.bases.reverse_complement()[0])
+        with self.assertRaisesRegex(ValueError, "made no changes"):
+            self.graph.disconnect(after=self.bases[0], before=self.bases[2])
+        with self.assertRaisesRegex(ValueError, "made no changes"):
+            self.graph.connect(after=self.bases[0], before=self.bases[1])
+        self.assertEqual(self.operation_count(), count)
+        self.assertEqual(self.routes(), {"AACCGGTT"})
 
     def test_isolate_one_connection_and_keep_the_other_three(self):
         left, right = self.adjacent_replacements()
@@ -1066,6 +1275,33 @@ class GfaMotifEditingTests(EditingTestCase):
 
     def test_the_motif_has_every_route(self):
         self.assertEqual(self.sequences(), ["ABCDGHKL", "ABCDIJKL", "ABEFIJKL"])
+
+    def test_disconnect_removes_a_route_without_joining_its_flanks(self):
+        left, right = self.nodes["B"].end, self.nodes["E"].start
+        self.assertTrue(self.graph.has_path(left.node, right.node))
+        self.graph.disconnect(after=left, before=right)
+
+        self.assertEqual(self.sequences(), ["ABCDGHKL", "ABEFIJKL"])
+        self.assertFalse(self.graph.has_path(left.node, right.node))
+        self.assertEqual(left + 1, self.nodes["D"].start)
+        self.assertEqual(right - 1, self.nodes["C"].end)
+        self.assertFalse(self.contains(self.graph, "ABCDIJKL"))
+        self.assertEqual(self.export_sequence(self.graph), "ABCDIJKL")
+
+    def test_connect_fills_only_missing_pairs_and_disconnect_keeps_siblings(self):
+        left = self.nodes["B"].end | self.nodes["C"].end
+        right = self.nodes["D"].start | self.nodes["E"].start
+        self.graph.connect(after=left, before=right)
+        self.assertEqual(
+            self.sequences(), ["ABCDGHKL", "ABCDIJKL", "ABEFGHKL", "ABEFIJKL"]
+        )
+        self.graph.disconnect(after=left, before=self.nodes["E"].start)
+        self.assertEqual(self.sequences(), ["ABCDGHKL", "ABEFGHKL"])
+        self.assertEqual(self.export_sequence(self.graph), "ABCDIJKL")
+        self.graph.connect(after=left, before=self.nodes["E"].start)
+        self.assertEqual(
+            self.sequences(), ["ABCDGHKL", "ABCDIJKL", "ABEFGHKL", "ABEFIJKL"]
+        )
 
     def test_insert_with_one_side_reaches_every_route_there(self):
         self.graph.insert("xx", before=self.nodes["E"].start)

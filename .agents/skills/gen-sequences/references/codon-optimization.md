@@ -10,7 +10,7 @@ that declares `codon`, refresh it from the repository root with
 `python -m pip install -e ".[codon]"`.
 
 ```text
-protein.compose_many(combinations)
+protein.compose_many(combinations, *, reference_path=None)
 protein.reverse_translate(*, constraints=None, objectives=None, codon_table=1, output_collection=None, name=None, seed=None)
 protein.reverse_translate_with_paths(paths, *, constraints=None, objectives=None, codon_table=1, output_collection=None, name=None, seed=None)
 ```
@@ -55,7 +55,7 @@ with repo.transaction("Reverse translate a toy protein library for yeast"):
         "P9S": [p9s],
         "reference": [],
     }
-    protein_paths = protein.compose_many(list(selections.values()))
+    protein_paths = protein.compose_many(list(selections.values()), reference_path=reference)
     dna, dna_paths = protein.reverse_translate_with_paths(
         protein_paths,
         constraints=[
@@ -163,10 +163,11 @@ Read `dna_paths[0].sequence` for one string or use
 `protein_paths` and `dna_paths` contain loci. Each residue maps to three
 bases, so `dna_paths[1][3:6]` is the codon for the second residue of K2F.
 
-`compose_many()` takes a list of lists of `Allele` objects and returns one `Locus`
-per selection. It requires a nonempty forward current path and uses it for unselected sites.
-An empty selection follows that path. If you already have live forward
-protein loci, including slices or repeated paths, pass them directly.
+By default, `protein.compose_many()` starts each selection on the current path.
+Pass `reference_path=reference` to [compose on another complete route](positions.md#compose-alleles-on-a-route),
+including when the graph has no current path. An empty selection returns that
+starting route. If you already have live forward protein loci, including slices
+or repeated paths, pass them directly to `reverse_translate_with_paths()`.
 Each locus must be nonempty and belong to this graph. The selected paths
 stay in memory. Gen saves the DNA graph with all live variants and one
 reference path. Enumerating `dna.all_sequences()` can include additional

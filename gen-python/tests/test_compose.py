@@ -1,4 +1,4 @@
-"""Compose selected alleles using their connections to the current path."""
+"""Compose selected alleles on an explicit route or the graph's current path."""
 
 from itertools import product
 
@@ -85,12 +85,68 @@ class CompositionTests(RepositoryTestCase):
         with self.assertRaisesRegex(ValueError, "not on the reference"):
             graph.compose([off_path, second])
 
-    def test_missing_current_path(self):
+    def test_compose_requires_live_alleles_and_a_live_reference(self):
+        graph, reference = self.graph, self.reference
+        first = graph.replace((reference[4], reference[5]), "TAG")
+        self.assertEqual(graph.compose([first]), graph.current_path)
+        with self.assertRaisesRegex(ValueError, "reference path.*no longer holds"):
+            graph.compose([first], reference_path=reference)
+
+        second = graph.replace((first.locus.start, first.locus.end), "GA")
+        self.assertEqual(graph.compose([second]), graph.current_path)
+        with self.assertRaisesRegex(
+            ValueError, "allele 0 in combination 1.*no longer holds"
+        ):
+            graph.compose_many([[second], [first]])
+
+    def test_saved_route_is_independent_of_set_path(self):
+        graph, reference = self.graph, self.reference
+        variant = graph.add_variant((reference[4], reference[5]), "TAG")
+        alternative = graph.compose(alleles=[variant], reference_path=None)
+        graph.set_path(alternative)
+        skip = graph.add_bypass((reference[6], reference[7]))
+        count = len(self.repository.get_operations())
+        selections = [[], [skip]]
+
+        original, skipped = graph.compose_many(
+            combinations=selections, reference_path=reference
+        )
+        self.assertEqual(original, reference)
+        self.assertEqual(skipped, graph.compose([skip], reference_path=reference))
+        self.assertEqual(str(skipped), "AAAACCTTAC")
+        self.assertEqual(str(graph.compose([skip])), "AAAATAGTTAC")
+        self.assertEqual(
+            graph.compose_many(selections),
+            graph.compose_many(selections, reference_path=alternative),
+        )
+        self.assertEqual(graph.compose_many([], reference_path=reference), [])
+        self.assertEqual(graph.current_path, alternative)
+        self.assertEqual(len(self.repository.get_operations()), count)
+
+    def test_compose_on_a_route_without_a_current_path(self):
         graph = self.graph
         inserted = graph.add_insertion("GG", after=graph[4]).locus
         pathless = graph.subgraph("loose", inserted.start, graph[9])
+        [route] = pathless.search("GGCGGTT", sequence_kind="exact")
+        variant = pathless.add_variant(route[3], "A")
+        original, changed = pathless.compose_many([[], [variant]], reference_path=route)
+        self.assertEqual(original, route)
+        self.assertEqual(changed, pathless.compose([variant], reference_path=route))
+        self.assertEqual(str(changed), "GGCAGTT")
+        self.assertEqual(changed.start.graph, pathless)
         with self.assertRaisesRegex(ValueError, "no current path"):
             pathless.compose([])
+        with self.assertRaisesRegex(ValueError, "no current path"):
+            pathless.compose_many([[]])
+
+    def test_compose_requires_a_complete_forward_route(self):
+        reference = self.reference
+        prefix = self.graph.add_variant((reference.start, reference[3]), "T")
+        for route in (reference[1:], reference[4:], reference.reverse_complement()):
+            with self.subTest(route=route), self.assertRaises(ValueError):
+                self.graph.compose([], reference_path=route)
+        with self.assertRaisesRegex(ValueError, "source to sink"):
+            self.graph.compose([prefix], reference_path=reference[4:])
 
     def test_later_split_inside_an_introduced_node(self):
         graph = self.graph
@@ -101,6 +157,13 @@ class CompositionTests(RepositoryTestCase):
         self.assertEqual(result[4:8], insertion.locus)
         self.assertEqual(result.nodes[1:-1], insertion.locus.nodes)
         self.assertEqual(len(insertion.locus.nodes), 3)
+        changed = graph.compose([nested], reference_path=result)
+        self.assertEqual(str(changed), "AAAAGCCTCCGGTTAC")
+        self.assertEqual(changed[5:6], nested.locus)
+        self.assertEqual(
+            graph.compose_many([[], [nested]], reference_path=result), [result, changed]
+        )
+        self.assertEqual(graph.current_path, self.reference)
         with self.assertRaisesRegex(ValueError, "not on the reference"):
             graph.compose([insertion, nested])
 

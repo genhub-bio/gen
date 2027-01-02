@@ -21,9 +21,10 @@ use super::{
 /// ``(annotation.locus.start, annotation.locus.end)``
 /// as the inclusive span for `SequenceGraph.replace` or `SequenceGraph.delete`.
 ///
-/// ``Annotation(locus, name)`` makes an annotation in memory only, for example to show a search hit
-/// in a plot; `SequenceGraph.add_annotation` stores one in the repository. ``len(annotation)`` is
-/// its length in bases.
+/// ``Annotation(locus, name)`` creates a temporary label, for example to highlight
+/// a search hit in a plot. Use `SequenceGraph.add_annotation` to store a feature.
+/// Read ``annotation.locus.sequence`` for its sequence in reading order and
+/// ``len(annotation)`` for its length. Equality compares both id and location.
 ///
 /// Parameters
 /// ----------
@@ -117,7 +118,9 @@ impl PyAnnotation {
 
     /// The `Locus` this annotation covers.
     ///
-    /// It keeps naming the same bases after edits elsewhere in the graph.
+    /// A saved locus keeps naming the same bases after edits elsewhere. Looking up
+    /// an attached file feature again reads its coordinates on the current path,
+    /// which may have shifted. See `Repository.import_annotations`.
     #[getter]
     fn locus(&self) -> PyGraphLocus {
         PyGraphLocus::with_context(self.graph_locus(), self.context.clone())
@@ -162,8 +165,9 @@ impl PyAnnotation {
     /// The annotation's other data, such as its feature type and qualifiers, as a dict, or
     /// ``None``.
     ///
-    /// The keys are the same whatever file the annotation came from. For example, a GenBank feature
-    /// gives a dict like::
+    /// Tracks attached with `Repository.import_annotations` have ``metadata=None``.
+    /// Use `kind` for the feature type when available. A feature stored by
+    /// `Repository.import_genbank` can include qualifiers, for example::
     ///
     ///     {"kind": "CDS", "location_operator": None,
     ///      "qualifiers": [{"key": "gene", "value": "bla"}, ...]}

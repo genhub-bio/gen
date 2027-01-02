@@ -3,11 +3,12 @@ use gen_core::DoltHashId;
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
 use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
-/// A content hash identifying a stored object, such as a sequence graph, an annotation or an
-/// operation.
+/// A hash identifying a stored object or a history entry.
 ///
 /// Use it as a dict key or compare it with ``==``. ``str(hash_id)`` gives its hex digits, which
-/// methods that take a hash also accept.
+/// methods that take a hash also accept. Use `SequenceGraph.id` to look up a graph
+/// and `Operation.id` or `Branch.head` to refer to a point in history. A graph's
+/// id stays the same across edits.
 ///
 /// Examples
 /// --------

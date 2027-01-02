@@ -699,11 +699,16 @@ class SubgraphAndCoordinateTests(RepositoryTestCase):
 
     def test_graph_indexes_and_slices_follow_the_current_path(self):
         graph = self.copy
-        original = graph[:]
+        original = graph.current_path
+        self.assertIsInstance(original, gen.Locus)
+        self.assertEqual(original, graph[:])
         graph.insert("TT", before=graph[4])
         graph.add_insertion("G", after=graph[0])
-        self.assertEqual(graph[:].sequence, "AAAATTCCCCGGGGTTTT")
+        self.assertEqual(graph.current_path, graph[:])
+        self.assertEqual(graph.current_path.sequence, "AAAATTCCCCGGGGTTTT")
         self.assertEqual(original.sequence, "AAAACCCCGGGGTTTT")
+        with self.assertRaises(AttributeError):
+            graph.current_path = original
         self.assertIsInstance(graph[4], gen.Position)
         self.assertEqual(graph[4].graph, graph)
         self.assertEqual(graph[4] + 1, graph[5])
@@ -727,6 +732,8 @@ class SubgraphAndCoordinateTests(RepositoryTestCase):
         with self.assertRaises(TypeError):
             self.graph["seq:1-3"]
         pathless = self.pathless_subgraph("loose")
+        with self.assertRaisesRegex(ValueError, "no current path"):
+            _ = pathless.current_path
         with self.assertRaisesRegex(ValueError, "no current path"):
             pathless[:]
 

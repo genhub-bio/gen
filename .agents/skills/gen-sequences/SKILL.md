@@ -17,6 +17,15 @@ DNA Chisel use `python -m pip install "gen[codon]"`. For both use
 `python -m pip install "gen[all]"`. If Gen cannot be installed, tell the user.
 Do not reimplement its operations with Biopython, `sed` or string slicing.
 
+## Workspace layout
+
+Use the project directory itself as the Gen workspace. Keep scripts, inputs and reports
+beside `.gen/`. A Git repository (`.git/`) can share the same directory.
+From the project root, use `gen.Repository()`. It always uses the current directory,
+even inside another workspace. From elsewhere, use `gen.Repository(str(project_dir))`
+to open or create `project_dir/.gen/`.
+Passing `.gen/` itself creates a nested `.gen/.gen/`.
+
 ## The model
 
 Gen stores sequences as **graphs**, not strings. Edits are recorded operations on the graph,
@@ -25,10 +34,19 @@ with `sed`/Biopython/string slicing and re-import: that loses history, annotatio
 alternatives. You can use Biopython to parse records for `repo.import_sequence()`
 or whole alignments for `repo.import_alignment()`.
 
-A **sequence graph can hold many sequences**. A library import, `add_variant()` call or
-VCF update can introduce many paths. `graph.all_sequences()` returns one `Sequence`
-per distinct spelling. Read its bases with `str(sequence)`. Gen builds the whole list,
-so avoid it on very large libraries. `locus.sequence` is the string for one region. A `Sample`
+A graph can contain many routes. Its **current path defines the graph's linear
+coordinate system**. Integer indexing, regions such as `graph.region("chr1:4-8")`
+and the coordinate scale on plots with `align_path=True` all follow this path.
+
+Read `graph.current_path` (shorthand `graph[:]`) for a `Locus` snapshot. Both forms
+raise `ValueError` if there is no current path. Use `graph.current_path.sequence`
+for its bases. Edits and `graph.set_path()` can shift coordinates relative to the
+original reference. Read the path again after a change and
+[check the coordinate system of annotation files](references/files.md#annotation-files).
+
+Use `graph.all_sequences()` to get one `Sequence` per distinct spelling across all
+routes. Read its bases with `str(sequence)`. Gen builds the whole list, so avoid it on
+very large libraries. `locus.sequence` is the string for one region. A `Sample`
 is a repository-bound, live view of graphs sharing a sample name and collection. Its list accessors
 query current membership; each iteration uses the graphs present when it starts. A `Repository`
 holds graph data, collections, branches and history.
@@ -62,6 +80,7 @@ loci so alternatives and annotations survive. Use strings only to inspect the re
 | import sequences or multiple sequence alignments from memory (strings, Biopython records or alignments) | [Choosing an import](references/files.md#choosing-an-import) |
 | import, update or export sequence files (FASTA, GenBank, GFA, VCF, GFF/BED, library CSV), or keep a non-sequence file | [references/files.md](references/files.md) |
 | search or inspect sequence, navigate nodes and routes | [positions.md](references/positions.md) |
+| select existing alleles with `graph.compose()` or `graph.compose_many()`, including on a saved `reference_path` | [Compose alleles on a route](references/positions.md#compose-alleles-on-a-route) |
 | edit, apply variants, translate DNA to protein, annotate or build a combinatorial library | [design.md](references/design.md) and [positions.md](references/positions.md) |
 | reverse translate a protein graph or library, optimize codons, project selected paths onto DNA or use DNA Chisel constraints and objectives | [codon-optimization.md](references/codon-optimization.md) for the `gen[codon]` install check and examples |
 | plan molecular cloning (Golden Gate, Gibson assembly or homologous recombination) | [Plan a library assembly](references/assembly.md#plan-a-library-assembly) in addition to both editing references |
@@ -70,14 +89,13 @@ loci so alternatives and annotations survive. Use strings only to inspect the re
 | show or inspect a graph, or give the user a picture of one | [references/visualize.md](references/visualize.md) |
 | run `gen` shell commands, or do something only the CLI offers | [references/cli.md](references/cli.md) |
 
-This example assumes a fresh workspace and a FASTA record named `vector` with at least
-eight bases. Pass the directory containing `.gen` to `Repository`. With no argument it
-opens or initializes the current directory, even inside another workspace.
+Run this example from a fresh project directory containing `plasmid.fa` with a FASTA
+record named `vector` at least eight bases long.
 
 ```python
 import gen
 
-repo = gen.Repository("workspace")
+repo = gen.Repository()
 repo.import_fasta("plasmid.fa", sample="parent")  # commit the baseline before branching
 repo.checkout("swap-promoter", create=True)
 sample = repo.get_sample("parent")
@@ -121,6 +139,11 @@ It connects every end to every start and keeps the current path's coordinates.
   One insertion joins every selected source to every selected destination through one
   node. Replacement and deletion can also join previously separate flanks. Use separate
   calls to preserve independent pairings. See [positions.md](references/positions.md).
+- Prefer sequence edits when they express the intended change. To control which existing
+  positions can directly follow one another, use [`connect()` and `disconnect()`](references/design.md#edit-direct-connections).
+  Both leave the current path unchanged, even if you cut a connection it uses.
+- To [keep distant parts paired](references/design.md#keep-distant-parts-paired),
+  give each allowed pair its own copy of the intervening subgraph.
 - Use `add_variant`, `add_insertion`, `add_bypass` or `add_subgraph` to retain original routes.
 - To [attach a library](references/assembly.md#replace-a-span-or-insert-a-library),
   import it in a separate sample with `repo.import_library()` or `repo.import_library_files()`.
@@ -151,5 +174,8 @@ It connects every end to every start and keeps the current path's coordinates.
   patches, `gen transform`, `gen propagate-annotations`), or when the user wants shell
   commands or Python is unavailable. `references/cli.md` maps common commands to Python
   and gives shell recipes. Both work on the same `.gen` workspace.
+- When you write a project README or final report, add the finished file with
+  `repo.add_file()`. Gen only tracks files you import or add. See
+  [Keeping other files](references/files.md#keeping-other-files) for how to verify the snapshot.
 - Gen exposes sequence context; primer thermodynamics, specificity and functional predictions
   need domain tools.

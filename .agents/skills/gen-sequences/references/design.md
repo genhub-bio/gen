@@ -12,8 +12,8 @@ For extraction, chunking, stitching or splicing, also read [Splitting and joinin
 4. Locate the target with a region, search or annotation. Check which routes share it.
    At a fork, choose a shared position to affect all routes or a branch-specific position
    to edit one alternative.
-5. Use `replace`, `insert` or `delete`. Keep the returned `Allele` for follow-up
-   edits, annotations and comparisons.
+5. Choose the edit by intent from the table below. Keep any returned `Allele` for
+   follow-up edits, annotations and comparisons.
 6. Read back as strings (`locus.sequence`, `graph.region(...).sequence`,
    `graph.all_sequences()`) and `assert` what you expect. An exception leaving the block discards the design.
    While still trying things out, end the block with `transaction.rollback()`. Once it is right,
@@ -21,8 +21,8 @@ For extraction, chunking, stitching or splicing, also read [Splitting and joinin
    as the last line to override the message.
 7. Export after the block has committed.
 
-A single base change, a promoter swap and a multi-site design all use the same three edit
-methods; only the number of calls differs. Never leave Gen to edit a string.
+Use `replace()`, `insert()` and `delete()` for sequence changes from a single base
+to a multi-site design. Never leave Gen to edit a string.
 
 ## Copy and edit
 
@@ -41,8 +41,8 @@ graphs and annotations for independent editing. Choose an unused sample name.
 Pass a single `Position` or a pair of inclusive endpoints for `span`. For a region,
 search result or annotation, get a locus first and use `(locus.start, locus.end)`.
 
-Each edit returns a hashable `Allele`. Read `.locus` for introduced sequence. Deletions
-and bypasses instead record the requested `.span`, even when a neighboring deletion
+The six sequence edits return a hashable `Allele`. Read `.locus` for introduced
+sequence. Deletions and bypasses record the requested `.span`, even when a neighboring deletion
 changes the stored connection. A single position becomes `(p, p)`. The unused
 property is `None`. Use `repo.transaction("message")` to group changes and set
 the history message. See [version-control.md](version-control.md).
@@ -62,7 +62,7 @@ with repo.transaction("Replace the motif in design"):
     assert source["vector"].region("vector:0-16").sequence == "AAAACCCCGGGGTTTT"
 ```
 
-Which method for which intent:
+### Choose an edit
 
 | Intent | Call |
 |---|---|
@@ -74,6 +74,8 @@ Which method for which intent:
 | replace a named feature | `graph.replace((annotation.locus.start, annotation.locus.end), "AC")` |
 | keep the original and add an option | `add_variant`, `add_insertion` or `add_bypass` |
 | close every end to every start and mark the graph as circular | [`graph.circularize()`](assembly.md#does-an-existing-graph-own-the-result) |
+| allow a direct pairing between existing positions | [`graph.connect(after=left, before=right)`](#edit-direct-connections) |
+| remove a direct pairing without joining its flanks | [`graph.disconnect(after=left, before=right)`](#edit-direct-connections) |
 | replace a span or insert a library | [import into a separate sample, then splice](assembly.md#replace-a-span-or-insert-a-library) |
 | apply many changes from a file | `update_with_*` in `files.md` |
 
@@ -135,6 +137,45 @@ necessary.
 and leave the current path unchanged. Use `graph.all_sequences()` for small graphs
 or export FASTA with `all_sequences=True` to inspect alternatives. Use `replace`, `insert`, `delete` and
 `splice` to supersede the selected routes.
+
+## Edit direct connections
+
+Prefer a sequence edit when it expresses the change, including when a
+`SuperPosition` selects several branches. Use `connect()` and `disconnect()`
+when you need to change which existing positions can directly follow one another.
+
+- To offer a route that skips a span, use `add_bypass(span)`. It returns an
+  `Allele` for `compose()`. Use `connect()` to join two positions directly,
+  even on separate branches.
+- To remove a span and join its flanks, use `delete(span)`. Use `disconnect()`
+  to cut a direct connection without creating a bypass.
+
+For example, two adjacent library columns allow four pairings. To exclude only
+A → Y, cut the connection between those parts. A still pairs with X and B still
+pairs with Y.
+
+```python
+columns = [
+    [gen.Sequence("A", "AA"), gen.Sequence("B", "CC")],
+    [gen.Sequence("X", "GG"), gen.Sequence("Y", "TT")],
+]
+with repo.transaction("Exclude only the A to Y pairing"):
+    library = repo.import_library("pairs", columns, sample="pairs")
+    left = library.get_annotation("A").locus.end
+    right = library.get_annotation("Y").locus.start
+    library.disconnect(after=left, before=right)
+    assert {str(s) for s in library.all_sequences()} == {"AAGG", "CCGG", "CCTT"}
+```
+
+To restore A → Y, call `library.connect(after=left, before=right)`. Check
+[which routes share the connection](positions.md#selecting-a-single-connection)
+before editing, especially if you imported with `merge_ends=True`.
+For parts separated by other columns, see [Keep distant parts paired](#keep-distant-parts-paired).
+
+Both methods leave `graph.current_path` unchanged, even if you cut a connection
+it uses. Check `graph.all_sequences()` on small graphs to see which sequences
+remain. Use `graph.set_path(path=locus)` to select a complete forward route
+for indexing and default FASTA export.
 
 ## Annotations
 
@@ -258,6 +299,60 @@ graph. Both flanks must be forward positions outside the interval. Import parall
 designs under distinct graph names and attach them at the same flanks.
 The number of combinations is the product of the column sizes. Identical spellings
 collapse in `all_sequences()`. Check the count before enumerating.
+
+### Keep distant parts paired
+
+Suppose A must pair with X and B with Y, with either M or N between them.
+If A and B converge on the same middle nodes, either can reach both X and Y.
+There is no direct A → Y connection for `disconnect()` to cut.
+
+Import the intervening columns separately for each allowed pair. Reuse the
+same part definitions in both imports so each branch has its own nodes for
+the same sequences. Save the vector flanks, replace the intervening base
+with the first branch using `splice()`, then add the second branch between
+those same flanks with `add_subgraph()`.
+
+```python
+middle = [gen.Sequence("M", "AC"), gen.Sequence("N", "GT")]
+ax_columns = [[gen.Sequence("A", "AA")], middle, [gen.Sequence("X", "GG")]]
+by_columns = [[gen.Sequence("B", "CC")], middle, [gen.Sequence("Y", "TT")]]
+with repo.transaction("Keep A paired with X and B with Y"):
+    ax = repo.import_library("ax", ax_columns, sample="donors")
+    by = repo.import_library("by", by_columns, sample="donors")
+    vector = repo.import_sequence("TCA", name="paired", sample="design")
+    left, right = vector[0], vector[-1]
+    vector.splice(ax, after=left, before=right)
+    vector.add_subgraph(by, after=left, before=right)
+    assert {str(s) for s in vector.all_sequences()} == {
+        "TAAACGGA", "TAAGTGGA", "TCCACTTA", "TCCGTTTA"
+    }
+
+print(vector.plot(renderer="text", rows=14, cols=34, align_path=False))
+```
+
+```text
+              paired
+
+             ╭──ac─╮
+       ╭──cc─┤ m[> ├──tt─╮
+       │ b[> │     │ y[> │
+       │     ╰──gt─╯     │
+       │       n[>       │
+  ╟──t─┤                 ├─a──╢
+       │     ╭──ac─╮     │
+       ╰──aa─┤ m[> ├──gg─╯
+         a[> │     │ x[>
+             ╰──gt─╯
+               n[>
+```
+
+Read left to right. The upper branch pairs B with Y and the lower pairs A
+with X. Each has its own M and N. The branches rejoin only after Y and X,
+so neither A → Y nor B → X is possible.
+
+For a longer interval, duplicate all intervening columns. If only A → Y
+is forbidden, give the B branch both X and Y in its last column. This
+keeps B → X available without allowing a crossover in the middle.
 
 ## Mistakes to avoid
 

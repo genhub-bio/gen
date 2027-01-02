@@ -28,10 +28,10 @@ mod metadata;
 /// sequence graphs of one sample. Get a sample from an import such as `Repository.import_fasta`,
 /// with `Repository.get_sample` or `Repository.new_sample`, or from `SequenceGraph.sample`.
 ///
-/// A sample acts like a read-only list of its `SequenceGraph` objects: index it, iterate over it
-/// and take its ``len()``. A graph can also be looked up by name, as in ``sample["chrI"]``, and
-/// ``"chrI" in sample`` tests whether it is there. It reads the repository each time, so it sees graphs added after it was
-/// created, and it can exist before any graph does.
+/// A sample is a live view of the graphs sharing its name and collection. Indexing,
+/// membership tests and ``len(sample)`` see the latest changes. Each iteration uses the
+/// graphs present when it began. Use ``"chrI" in sample`` to test for a name and
+/// ``sample["chrI"]`` to retrieve a unique match.
 ///
 /// Examples
 /// --------
@@ -121,13 +121,16 @@ impl PySample {
         self.load_sequence_graphs()
     }
 
+    /// Number of graphs currently in this sample and collection.
     fn __len__(&self) -> usize {
         self.load_sequence_graphs().len()
     }
 
     /// One sequence graph, by position or by name.
     ///
-    /// Raises ``IndexError`` for a position out of range and ``KeyError`` for an unknown name.
+    /// Negative indices count from the end. Raises ``IndexError`` for an index out of
+    /// range and ``KeyError`` for a missing or ambiguous name. To inspect all matches,
+    /// use ``repo.get_sequence_graphs(name="chrI", sample=sample)``.
     fn __getitem__(
         &self,
         #[gen_stub(override_type(type_repr = "int | str", imports = ()))] key: &Bound<'_, PyAny>,
@@ -163,6 +166,7 @@ impl PySample {
         })
     }
 
+    /// Iterate over the graphs present at the start of this iteration.
     fn __iter__(slf: PyRef<'_, Self>) -> PyResult<Py<PySampleIter>> {
         let sequence_graphs = slf.load_sequence_graphs();
         Py::new(
@@ -176,9 +180,12 @@ impl PySample {
 
     /// Draw this sample as an interactive widget, as text or as a PNG image.
     ///
-    /// The renderers are those of `SequenceGraph.plot`. The widget and the text drawing page
-    /// through the sample's sequence graphs with ``next_page()`` and ``prev_page()``. An image
-    /// shows the first graph.
+    /// The text and interactive widgets open on the first graph. Use ``next_page()``
+    /// and ``prev_page()`` to switch graphs, and the scroll methods to move within
+    /// one graph. Call ``save_png(path)`` on the desired page.
+    ///
+    /// An image shows only the first graph. Use ``sample["chrI"].plot(renderer="image")``
+    /// for a specific graph. Only `SequenceGraph.plot` accepts ``detail``.
     ///
     /// Parameters
     /// ----------
@@ -195,10 +202,10 @@ impl PySample {
     /// show_history : bool, default False
     ///     Also draw the connections that edits retired, dimmed.
     /// align_path : bool, default True
-    ///     Draw the current path as one straight row, with variants branching above and below it.
+    ///     Draw the current path as one straight row, with variants branching above it.
     /// renderer : {"widget", "text", "image"}, optional
-    ///     What to return, as in `SequenceGraph.plot`. Defaults to the widget in Jupyter and
-    ///     to text elsewhere.
+    ///     What to return, as in `SequenceGraph.plot`. Defaults to ``GEN_PLOT_RENDERER``
+    ///     when set, otherwise the widget in Jupyter and text elsewhere.
     /// go_to : Position or SuperPosition or Locus or Annotation, optional
     ///     Move the view to this target before drawing.
     /// font_size : float, default 13
@@ -282,8 +289,9 @@ impl PySample {
 
     /// Copy this sample, with all of its sequence graphs, into a new sample.
     ///
-    /// Edit the copy to keep the original as it was, for example to compare an engineered strain
-    /// with its parent.
+    /// Edit the copy independently of its parent. The copy stays in this collection
+    /// and inherits annotations. It starts with empty sample metadata. To carry over
+    /// the parent's metadata, call ``copy.add_metadata(parent.metadata)`` on the result.
     ///
     /// Parameters
     /// ----------
@@ -300,15 +308,20 @@ impl PySample {
     /// Raises
     /// ------
     /// ValueError
-    ///     If ``new_name`` is empty or this sample's own name.
+    ///     If ``new_name`` is empty or already used by any sample in this repository.
     /// RuntimeError
-    ///     If this sample has no sequence graphs, or ``new_name`` is taken.
+    ///     If this sample has no sequence graphs in this collection.
     ///
     /// Examples
     /// --------
-    /// >>> engineered = repo.get_sample("reference").copy("engineered")
-    /// >>> graph = engineered[0]
-    /// >>> graph.replace((graph[1000], graph[1005]), "GGATCC")
+    /// Group the copy and its edits in one `Repository.transaction` so a failed edit
+    /// also discards the new sample.
+    ///
+    /// >>> parent = repo.get_sample("reference")
+    /// >>> with repo.transaction("Copy and edit the first chromosome"):
+    /// ...     engineered = parent.copy("engineered")
+    /// ...     graph = engineered[0]
+    /// ...     change = graph.replace((graph[1000], graph[1005]), "GGATCC")
     #[pyo3(signature = (new_name, message=None))]
     fn copy(&self, new_name: String, message: Option<&str>) -> PyResult<PySample> {
         let context = &self.context;

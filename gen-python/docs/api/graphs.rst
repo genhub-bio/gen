@@ -7,6 +7,52 @@ A :class:`SequenceGraph` holds one sequence, such as a chromosome, a plasmid or 
 all of its variants and alternatives. Graphs are grouped into a :class:`Sample`, which usually
 stands for one biological sample or design.
 
+Live routes and the current path
+--------------------------------
+
+A **connection** is a single step between positions. For two bases,
+``right in (left + 1)`` tests that step. A **route** follows a series of
+connections. Several routes can spell the same sequence, so
+:meth:`SequenceGraph.all_sequences` lists each distinct spelling once.
+
+The **current path** sets the coordinates for indexing, graph-name regions,
+aligned plots and default FASTA export. Read ``graph.current_path`` or
+``graph[:]`` for a :class:`Locus` snapshot. After an edit, read it again to
+see the current coordinates. Check that attached GFF or BED files still
+match them before using a feature as an edit target.
+
+:meth:`SequenceGraph.connect` adds a direct step.
+:meth:`SequenceGraph.disconnect` removes one without joining the flanks.
+Neither changes the saved current path, even if a step on it disappears.
+For example, in a fresh repository, add a shortcut and then cut the original
+route at the fork::
+
+    graph = repo.import_sequence("AACCGGTT", name="demo")
+    saved = graph.current_path
+    graph.connect(after=saved[1], before=saved[6])
+    [shortcut] = graph.search("AATT", sequence_kind="exact")
+    graph.disconnect(after=saved[1], before=saved[2])
+
+    assert [str(s) for s in graph.all_sequences()] == ["AATT"]
+    assert graph.current_path.sequence == "AACCGGTT"
+    graph.set_path(shortcut)
+    assert graph.current_path.sequence == "AATT"
+
+:meth:`SequenceGraph.set_path` checks that the selected forward route still
+runs from source to sink. In this example, ``graph.set_path(saved)`` would
+fail until the missing step is restored. To try alleles on a different live
+route without changing coordinates, pass it as ``reference_path`` to
+:meth:`SequenceGraph.compose` or :meth:`SequenceGraph.compose_many`.
+
+With a :class:`SuperPosition` on either side, one call adds every missing
+pair or removes every existing pair between the two sets. Use separate calls
+for specific pairs. A connection from the last base to the first leaves the
+circular marker unchanged. Use :meth:`SequenceGraph.circularize` to close all
+ends and mark the graph as circular.
+
+Graph and sample API
+--------------------
+
 .. autoclass:: Sample
 
 .. autoclass:: SequenceGraph
@@ -30,6 +76,10 @@ The tuple is one argument. To replace three bases and then remove the replacemen
     hit = graph.locus(0, 5)
     replacement = graph.replace((hit[2], hit[4]), "AC").locus
     graph.delete(span=(replacement.start, replacement.end))
+
+When assembling a new graph, :meth:`Repository.stitch` accepts a :class:`Locus`
+directly as a part. Its selected route becomes part of the new current path,
+and the assembly retains alternatives between its endpoints.
 
 Consider a fork where each letter is one base::
 
@@ -61,13 +111,21 @@ and B to preserve their original pairings. Gen raises ``ValueError`` if a
 position has no adjacent match or the shared node would create a cycle
 between successive insertion sites.
 
-Edits preserve the reference path. To retain every original route and leave
+An insertion updates the current path if it crosses the site.
+To retain every original route and leave
 the current path unchanged, use :meth:`SequenceGraph.add_variant` for a
 replacement, :meth:`SequenceGraph.add_insertion` for an insertion,
 :meth:`SequenceGraph.add_bypass` for a deletion, and
 :meth:`SequenceGraph.add_subgraph` for a donor graph. ``add_variant`` takes the
 same inclusive span as ``replace``. ``add_insertion`` takes the same exclusive
 flanks as ``insert``.
+
+Pass the alleles returned by ``add_variant``, ``add_insertion`` or ``add_bypass``
+to :meth:`SequenceGraph.compose` or try several combinations with
+:meth:`SequenceGraph.compose_many`. Both start from the current path by
+default. Pass a complete, nonempty forward locus as ``reference_path`` to start
+from another route. Use :meth:`SequenceGraph.set_path` to change the current
+path for indexing and default FASTA export.
 
 Import a library in its own sample with :meth:`Repository.import_library` or
 :meth:`Repository.import_library_files` (parts FASTA followed by layout CSV).

@@ -6,6 +6,17 @@ can share bases with other routes.
 
 ## Loci and positions
 
+Read `graph.current_path` (shorthand `graph[:]`) for the whole path. This read-only
+property returns a `Locus` snapshot, so read it again after edits. A path with zero
+bases gives an empty `Locus`. A graph without a current path raises `ValueError`.
+Use `graph.all_sequences()` for the distinct sequences across all routes.
+
+**Check GFF and BED coordinates before using a feature as an edit target.**
+Gen reads file coordinates along the selected graph's current path. An upstream
+insertion or deletion can silently shift a reference feature onto different bases.
+Verify that the current path matches the file's coordinate system, even if the
+contig names match. See [Annotation files](files.md#annotation-files).
+
 ```python
 # The graph is named vector and has at least eight bases.
 # other_graph is a copy that shares the original nodes.
@@ -56,8 +67,8 @@ Use `subgraph()` to retain alternatives across a fork.
 Indexing a graph follows its current path. On a graph or locus, integer indexing
 returns a `Position` and unit-step slicing returns a `Locus`. Python slicing
 supports omitted/negative/clipped bounds; explicit `locus.slice(start, end)` requires an in-range
-nonempty span. Empty slices raise `IndexError` and steps other than one fail. Reverse
-complement changes strand and reading order; use `reverse_complement()`, not `[::-1]`.
+nonempty span. Empty slices other than `graph[:]` raise `IndexError`. Only a step of one
+is supported. Use `reverse_complement()` to reverse the reading order and change the strand.
 
 A `Node` exposes its bases as `node.sequence` and its length as `len(node)` or `node.length`.
 Indexing and slicing follow the same rules as for loci, on the forward strand. `node[-1]`
@@ -129,6 +140,20 @@ Use `graph.insert("AC", after=left, before=right)` to tag one adjacent pair.
 Selecting several sources and destinations in one call can create new pairings
 through the shared insertion.
 
+To [edit a direct connection](design.md#edit-direct-connections) between existing
+positions, use `graph.connect(after=left, before=right)` or
+`graph.disconnect(after=left, before=right)`. Both keywords are required.
+Each accepts a `Position` or `SuperPosition` on the same strand, in reading order.
+For a single pair of bases, `right in (left + 1)` tests direct adjacency.
+`graph.has_path()` also counts indirect routes.
+
+With superpositions, `connect()` adds every missing left-to-right pair and
+`disconnect()` removes every existing pair between the two sets. Use separate
+calls for specific pairings. Every route using a removed connection loses that
+step, even if the positions belong to shared ends of several library parts.
+Both methods return `None` on success. If no pair changes, they raise `ValueError`
+and record no operation.
+
 ### Finding shared boundaries
 
 Use `graph.mandatory_nodes()` to find nodes every active route visits in traversal order,
@@ -148,6 +173,37 @@ For a cut at a position with a single preceding base, use
 `[node[i:j]]` instead. See [assembly.md](assembly.md) for destination rules.
 For libraries, `merge_ends=True` can expose shared bases at internal column boundaries.
 A mandatory node need not cover a whole annotated part.
+
+## Compose alleles on a route
+
+Call `graph.compose(alleles)` for one selection or `graph.compose_many(combinations)`
+to load the graph once for a batch. Pass the `Allele` objects returned by
+`add_variant()`, `add_insertion()` or `add_bypass()`. Both methods return routes
+without changing the graph. The batch returns one `Locus` per selection in input
+order, and an empty selection returns the starting route.
+
+Both methods default to `graph.current_path`. Pass `reference_path=` with a
+complete, nonempty forward `Locus` from source to sink to use a saved route
+without changing the current path. On a graph with no current path, pass a
+complete route found by `graph.search()`.
+
+Use `graph.set_path(route)` to make a complete forward `Locus` the current path
+for indexing, graph-name regions and default FASTA export. Every join must
+still exist, including the connections to the source and sink. An empty locus
+is valid only for a complete bypass. Selecting a path leaves graph edges intact.
+
+```python
+# Use an existing insertion allele and a variant inside its introduced bases.
+inserted = graph.compose([insertion])
+changed = graph.compose([nested], reference_path=inserted)
+routes = graph.compose_many([[], [nested]], reference_path=inserted)
+assert routes == [inserted, changed]
+```
+
+Select the insertion first so the nested allele has flanks on the starting
+route. Composition follows live graph connections. If `replace()` or `delete()`
+removed bases from the saved route or a selected allele, composition raises
+`ValueError`. It cannot replay the earlier edit.
 
 ## Search and reading sequence
 

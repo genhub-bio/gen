@@ -87,7 +87,7 @@
 ### Editing
 
 - `Sequence.reverse_complement()` toggles the read-only `strand` and preserves the name and DNA letter case. Library columns can mix both orientations.
-- `SequenceGraph.compose(alleles)` follows the current path (`graph[:]`) except at the selected edits. `compose_many(combinations)` returns one locus per selection in input order without enumerating paths.
+- `SequenceGraph.compose(alleles)` follows the current path except at the selected edits. `compose_many(combinations)` returns one locus per selection in input order, loading the graph once. Both accept `reference_path=` to start from another route in the graph.
 - `graph[i]` returns a `Position` and `graph[i:j]` returns a `Locus` on the current path. Use `reference[i].on(edited)` to follow a shared base across samples.
 - `insert`, `replace`, `add_insertion` and `add_variant` return an `Allele` with the introduced bases in `.locus`. Pass `allele.locus` to `add_annotation`. For `delete` and `add_bypass`, `allele.span` holds the requested endpoints.
 - `replace(span, sequence)`, `delete(span)`, `add_variant(span, sequence)` and `add_bypass(span)` accept a single `Position` or an inclusive `(start, end)` tuple. Each endpoint can be a `Position` or `SuperPosition`. The span includes later edits between saved endpoints. Every affected route must enter and leave through the selected boundaries.

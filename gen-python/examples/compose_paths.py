@@ -25,7 +25,7 @@ def plot_combinations(graph):
         "compose_skip_gg": [skip_right],
         "compose_skip_both": [skip_left, skip_right],
     }
-    loci = graph.compose_many(list(selections.values()))
+    loci = graph.compose_many(list(selections.values()), reference_path=reference)
     widget = graph.plot(
         renderer="text", detail="full", rows=32, cols=160, align_path=False
     ).hide_path()
