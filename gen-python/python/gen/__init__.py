@@ -13,9 +13,11 @@ except _PackageNotFoundError:
 
 # Directly from Rust
 from .gen import (
+    Allele,
     Annotation,
     Asset,
     Branch,
+    Transaction,
     HashId,
     Locus,
     Node,
@@ -28,28 +30,27 @@ from .gen import (
     SequenceGraph,
     SuperPosition,
     clone,
+    install_skill,
 )
 
-# Only a live Jupyter kernel can display the browser canvas. Route terminals,
-# scripts, and AI REPLs to the text widget even when the optional dependencies
-# happen to be installed.
-from .text_widget import TextGraphWidget, _in_jupyter_kernel
+from ._renderers import in_jupyter_kernel as _in_jupyter_kernel
 
+# Freezing talks to the notebook's frontend, so it only exists where there can be one.
 if _in_jupyter_kernel():
     try:
-        from .jupyter_widget import GraphWidget, freeze_all_widgets
+        from .jupyter_widget import freeze_all_widgets
     except ImportError:
-        GraphWidget = TextGraphWidget
         freeze_all_widgets = None
 else:
-    GraphWidget = TextGraphWidget
     freeze_all_widgets = None
 
 # Widgets are only ever returned by plot(), so they are not part of the public namespace.
 __all__ = [
+    "Allele",
     "Annotation",
     "Asset",
     "Branch",
+    "Transaction",
     "HashId",
     "Locus",
     "Node",
@@ -63,6 +64,7 @@ __all__ = [
     "SuperPosition",
     "clone",
     "freeze_all_widgets",
+    "install_skill",
 ]
 
 

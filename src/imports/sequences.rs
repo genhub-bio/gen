@@ -22,6 +22,17 @@ pub fn import_sequences(
     collection_name: &str,
     sample: &str,
 ) -> Result<OperationSummary, FastaError> {
+    import_sequences_with_type(context, entries, collection_name, sample, "DNA")
+}
+
+/// Store named sequences with an explicit molecule type and a current path for each.
+pub fn import_sequences_with_type(
+    context: &DbContext,
+    entries: &[(String, String)],
+    collection_name: &str,
+    sample: &str,
+    sequence_type: &str,
+) -> Result<OperationSummary, FastaError> {
     let conn = context.graph().conn();
 
     let collection = match Collection::create(conn, collection_name) {
@@ -47,7 +58,7 @@ pub fn import_sequences(
     for (name, sequence) in entries {
         let sequence_length = sequence.len() as i64;
         let seq = Sequence::new()
-            .sequence_type("DNA")
+            .sequence_type(sequence_type)
             .sequence(sequence)
             .save(conn)?;
         let node_id = Node::create(

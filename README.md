@@ -1,6 +1,6 @@
 # Gen
 
-[![CI](https://github.com/genhub-bio/gen/actions/workflows/test.yml/badge.svg)](https://github.com/genhub-bio/gen/actions/workflows/test.yml) [![Crates.io](https://img.shields.io/crates/v/gen.svg)](https://crates.io/crates/gen) [![PyPI](https://img.shields.io/pypi/v/gen.svg)](https://pypi.org/project/gen/) [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+[![CI](https://github.com/genhub-bio/gen/actions/workflows/test.yml/badge.svg)](https://github.com/genhub-bio/gen/actions/workflows/test.yml) [![Crates.io](https://img.shields.io/crates/v/gen.svg)](https://crates.io/crates/gen) [![PyPI](https://img.shields.io/pypi/v/gen.svg)](https://pypi.org/project/gen/) [![Docs](https://readthedocs.org/projects/gen/badge/?version=latest)](https://gen.readthedocs.io) [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
 Gen brings version control to genetic sequences. With it, you can track variants and edits to genes or whole genomes, across multiple generations and lineages. You can clone genome repositories, create branches, make edits, and push changes to a shared remote using the same workflow developers know from Git. It works across FASTA files, VCFs, GenBank records, and other common bioinformatics formats. Under the hood, Gen stores data as a sequence graph, allowing a single repository to represent a reference genome, known variants, and engineered modifications without repeatedly storing the same sequence.
 
@@ -24,14 +24,16 @@ uv tool install gen
 cargo install gen
 ```
 
-**Python package**: `pip install gen` also installs the Python package. Install the `jupyter` extra to include an interactive graph widget for Jupyter and other anywidget-compatible notebooks:
+**Python package** — `pip install gen` also installs the Python package.
 
-```sh
-pip install gen[jupyter]
-```
+| Optional features | Install command |
+|---|---|
+| Interactive graph widgets for Jupyter and other anywidget-compatible notebooks | `pip install "gen[jupyter]"` |
+| [Reverse translation and codon optimization](gen-python/API.md#reverse-translation) with [DNA Chisel](https://github.com/Edinburgh-Genome-Foundry/DnaChisel) | `pip install "gen[codon]"` |
+| Both | `pip install "gen[all]"` |
 
-Without the extra, Python plot calls fall back to a readable textual graph
-rendering and explain how to install the widget.
+Outside a notebook, Python plot calls return a text drawing. Pass `renderer="text"` or
+`renderer="image"` to choose text or a PNG image anywhere, with or without the extra.
 
 **R package**: Install on macOS (Apple silicon) using the `remotes` package:
 ```r
@@ -94,7 +96,7 @@ import gen
 repo = gen.Repository(".")
 repo.import_reference_fasta("reference.fa", "hg38")
 sample = repo.update_with_vcf("variants.vcf", reference="hg38", sample="NA12878")[0]
-sample.plot()
+sample.plot()  # outside a notebook, print(sample.plot())
 ```
 
 Equivalent R code:
@@ -119,7 +121,7 @@ plot(sample)
 
 ## Designed for AI agents
 
-Agents can interact with Gen through the command line or the Python API, which was designed with AI agents in mind. Nearly every user action has a programmatic equivalent, with methods returning samples and sequence graphs as Python objects that can be passed directly into subsequent operations. Graph visualizations in Python notebooks include embedded text representations that LLMs can interpret directly. Because every operation is recorded in the repository, agents can inspect history, compare revisions, and recover from failures.
+Agents can interact with Gen through the command line or the Python API, which was designed with AI agents in mind. Nearly every user action has a programmatic equivalent, with methods returning samples and sequence graphs as Python objects that can be passed directly into subsequent operations. Graph visualizations in Python notebooks include embedded text representations that LLMs can interpret directly. Because every operation is recorded in the repository, agents can inspect history, compare revisions, and recover from failures. Install the bundled agent skill with `gen install skill` or `gen.install_skill()`.
 
 ## Screenshots
 
@@ -140,6 +142,7 @@ Agents can interact with Gen through the command line or the Python API, which w
 
 - [Model a yeast cross](examples/yeast_crosses/Analysis.md): cross two beer-yeast strains from the 1002 Yeast Genomes collection, building the combined graph from either VCF variant calls or whole-genome alignment.
 - [Explore a brewing-yeast variant graph in Python](gen-python/examples/flo11_brq_demo.ipynb): analyse the *FLO11* locus on a 9.1 kb *S. cerevisiae* chrIX fragment, searching and navigating the variant graph in the interactive widget.
+- [Edit a branching graph in Python](gen-python/examples/editing_targets_and_junctions.ipynb) to compare a shared insertion with independent edits and select an inclusive interval across several branches.
 - [Screen a combinatorial library in R](https://genhub-bio.github.io/gen/vignettes/yeast_expression_library.html): build a combinatorial YTK expression-cassette library, easily detecting a restriction site that appears only at one part junction, not in any individual part.
 
 ## Data model
@@ -148,7 +151,7 @@ Gen represents sequences as a sequence graph: nodes hold sequence fragments, edg
 
 ## Documentation
 
-Full command reference, Python and R API docs, and tutorials are at [genhub.bio/docs](https://www.genhub.bio/docs).
+Full command reference, Python and R API docs, and tutorials are at [genhub.bio/docs](https://www.genhub.bio/docs). The Python API reference is at [gen.readthedocs.io](https://gen.readthedocs.io).
 
 ## Building from source
 

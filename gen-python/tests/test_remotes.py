@@ -14,6 +14,7 @@ from urllib.request import url2pathname
 from unittest.mock import patch
 
 import gen
+from test_api import RepositoryTestCase
 
 
 def archived_asset_bytes_by_id(repository):
@@ -218,10 +219,9 @@ def direct_gcs_database(local_database):
             stderr_file.close()
 
 
-class RemoteTests(unittest.TestCase):
+class RemoteTests(RepositoryTestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory(prefix="gen-python-remotes-")
-        self.root = Path(self.directory.name)
+        self.root = self.temporary_root(prefix="gen-python-remotes-")
         self.repository = gen.Repository(str(self.root / "local"))
 
     def import_sequence(self, repository, name):
@@ -363,7 +363,7 @@ class RemoteTests(unittest.TestCase):
             self.repository.checkout(42, create=True)
         self.assertEqual(self.repository.current_branch.name, "main")
         self.assertEqual(
-            [branch.name for branch in self.repository.get_branches()],
+            [branch.name for branch in self.repository.branches],
             ["golden-gate", "main"],
         )
 
@@ -442,9 +442,7 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(
             local.current_branch.head,
             next(
-                branch.head
-                for branch in upstream.get_branches()
-                if branch.name == "feature"
+                branch.head for branch in upstream.branches if branch.name == "feature"
             ),
         )
 
@@ -456,9 +454,7 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(
             local.current_branch.head,
             next(
-                branch.head
-                for branch in upstream.get_branches()
-                if branch.name == "feature"
+                branch.head for branch in upstream.branches if branch.name == "feature"
             ),
         )
 
@@ -518,7 +514,7 @@ class RemoteTests(unittest.TestCase):
                     "local import should add archived assets",
                 )
                 with self.assertRaisesRegex(
-                    RuntimeError, "did not include a direct GCS session"
+                    RuntimeError, "did not include a direct storage session"
                 ):
                     local.push(force=True)
                 self.assertTrue(

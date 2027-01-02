@@ -1,7 +1,7 @@
-use std::{fs, path::PathBuf};
+use std::{collections::BTreeSet, fs, path::PathBuf};
 
 use r#gen::{get_config_connection, get_connection_for_branch};
-use gen_core::{HashId, config::Workspace};
+use gen_core::{DoltHashId, HashId, config::Workspace};
 use gen_models::{
     block_group::BlockGroup,
     db::DbContext,
@@ -10,7 +10,7 @@ use gen_models::{
         HistoryStore,
         dolt::{DoltHistoryStore, set_commit_author_email, set_commit_author_name},
     },
-    operations::{Defaults, OperationSummary, commit_operation_summary},
+    operations::{Defaults, OperationSummary, commit_operation_summary, record_operation_summary},
     sample::Sample,
 };
 use pyo3::{
@@ -23,9 +23,10 @@ use super::{
     block_group::PySequenceGraph,
     hash_id::PyHashId,
     sample::PySample,
-    utils::{block_group_err_to_pyerr, path_to_py_path, py_query, sqlite_err_to_pyerr},
+    utils::{block_group_err_to_pyerr, listed, path_to_py_path, py_query, sqlite_err_to_pyerr},
 };
 
+mod alignment;
 pub mod exports;
 pub mod graph_ops;
 pub mod history;
@@ -35,14 +36,35 @@ pub mod search;
 pub mod stitch;
 pub mod updates;
 
-/// Clones a remote Gen repository and opens it.
+/// Copy a remote Gen repository to this computer and open it.
 ///
-/// When `path` is omitted, the remote repository name is used beneath the
-/// current directory. When supplied, `path` is the exact destination and accepts
-/// strings or Python path-like objects. The destination may be an empty directory.
-/// `committer` and `email`, when given, become the committer identity recorded on operations
-/// made in this repository from now on. A destination that only holds a freshly initialized,
-/// still-empty `.gen` workspace (for example from an earlier `Repository(path)`) is reused.
+/// Parameters
+/// ----------
+/// url : str
+///     Address of the remote repository, such as a GenHub repository URL.
+/// path : str or os.PathLike, optional
+///     Folder to clone into. It may be an empty folder, or one that only holds an empty ``.gen``
+///     workspace, for example from an earlier ``Repository(path)``. Defaults to a folder named
+///     after the remote repository in the current directory.
+/// committer : str, optional
+///     Name recorded on the operations you make in the clone.
+/// email : str, optional
+///     Email recorded on the operations you make in the clone.
+///
+/// Returns
+/// -------
+/// Repository
+///     The cloned repository, with the remote registered as ``origin``.
+///
+/// Raises
+/// ------
+/// RuntimeError
+///     If the remote cannot be reached or the destination is not empty.
+///
+/// Examples
+/// --------
+/// >>> repo = gen.clone("https://genhub.bio/namespace/plasmids", "plasmids")
+/// >>> repo.branches
 #[gen_stub_pyfunction]
 #[pyfunction(name = "clone")]
 #[pyo3(signature = (url, path=None, committer=None, email=None))]
@@ -112,7 +134,7 @@ fn discard_untouched_workspace(workspace: &Workspace) -> PyResult<()> {
     Ok(())
 }
 
-/// Runs `op` in one graph transaction and records it as one operation.
+/// Records one graph operation in the connection's current transaction mode.
 ///
 pub(crate) fn run_context_operation_write<F, T, M>(
     context: &DbContext,
@@ -123,25 +145,120 @@ where
     F: FnOnce(&DbContext) -> PyResult<(T, OperationSummary)>,
     M: FnOnce(OperationError) -> PyErr,
 {
+    let graph = context.graph().conn();
+    if !graph.is_autocommit() {
+        context.begin_savepoint().map_err(sqlite_err_to_pyerr)?;
+        let result = (|| {
+            let changes_before = graph.total_changes();
+            let (value, operation_summary) = op(context)?;
+            let changed = graph.total_changes() != changes_before;
+            if changed {
+                record_operation_summary(context, &operation_summary)
+                    .map_err(map_operation_error)?;
+            }
+            Ok((value, changed))
+        })();
+        return match result {
+            Ok((value, true)) => Ok(value),
+            Ok((value, false)) => {
+                context.rollback_savepoint().map_err(sqlite_err_to_pyerr)?;
+                Ok(value)
+            }
+            Err(error) => {
+                context.rollback_savepoint().map_err(|rollback_error| {
+                    PyRuntimeError::new_err(format!(
+                        "{error}; additionally failed to roll back the edit: {rollback_error}"
+                    ))
+                })?;
+                Err(error)
+            }
+        };
+    }
+
     // dolt_commit seals the SQL transaction after recording the operation. Keep
     // the guard alive until then so failures also roll back the graph mutations.
-    let _transaction = context
-        .graph()
-        .conn()
-        .unchecked_transaction()
-        .map_err(sqlite_err_to_pyerr)?;
+    let _transaction = graph.unchecked_transaction().map_err(sqlite_err_to_pyerr)?;
     let (value, operation_summary) = op(context)?;
     commit_operation_summary(context, &operation_summary).map_err(map_operation_error)?;
 
     Ok(value)
 }
 
-/// The main entry point for the gen Python module.
+/// Runs one metadata or asset mutation in a savepoint.
+pub(crate) fn run_context_savepoint_write<F, T>(
+    context: &DbContext,
+    operation: F,
+) -> PyResult<(T, Option<DoltHashId>)>
+where
+    F: FnOnce() -> PyResult<(T, OperationSummary)>,
+{
+    let graph = context.graph().conn();
+    let was_autocommit = graph.is_autocommit();
+    context.begin_savepoint().map_err(sqlite_err_to_pyerr)?;
+    let changes_before = graph.total_changes();
+    match operation() {
+        Ok((value, operation_summary)) => {
+            if graph.total_changes() == changes_before {
+                context.rollback_savepoint().map_err(sqlite_err_to_pyerr)?;
+                return Ok((value, None));
+            }
+
+            if was_autocommit {
+                match DoltHistoryStore::new_with_config(graph, context.config().conn())
+                    .commit_all(&operation_summary.summary)
+                {
+                    Ok(commit_hash) => Ok((value, Some(commit_hash))),
+                    Err(error) => {
+                        let error = sqlite_err_to_pyerr(error);
+                        if !graph.is_autocommit() {
+                            context.rollback_savepoint().map_err(|rollback_error| {
+                                PyRuntimeError::new_err(format!(
+                                    "{error}; additionally failed to roll back the edit: {rollback_error}"
+                                ))
+                            })?;
+                        }
+                        Err(error)
+                    }
+                }
+            } else {
+                Ok((value, None))
+            }
+        }
+        Err(error) => {
+            context.rollback_savepoint().map_err(|rollback_error| {
+                PyRuntimeError::new_err(format!(
+                    "{error}; additionally failed to roll back the edit: {rollback_error}"
+                ))
+            })?;
+            Err(error)
+        }
+    }
+}
+
+/// A Gen repository: sequence graphs, their history, branches and remotes.
 ///
-/// `Repository(path)` opens, or creates, the repository at `path`. Import sequences into samples
-/// with the `import_*` methods, then edit and read them through the returned `Sample` and
-/// `SequenceGraph` objects. The repository itself holds history (branches and operations), remotes
-/// and search.
+/// ``Repository(path)`` opens the repository at ``path``, creating it if needed. Import sequences
+/// with the ``import_*`` methods, which return the new `Sample` or `SequenceGraph`, then read and
+/// edit them through those objects. Every import and edit is recorded as an `Operation`, so the
+/// repository can list its history, branch, merge, reset and sync with remotes.
+///
+/// Parameters
+/// ----------
+/// path : str, optional
+///     The workspace folder. Gen opens or creates ``.gen`` inside it. If omitted, Gen uses
+///     the current directory, even when a parent directory already contains a repository.
+/// committer : str, optional
+///     Name recorded on the operations made through this object.
+/// email : str, optional
+///     Email recorded on the operations made through this object.
+///
+/// Examples
+/// --------
+/// >>> import gen
+/// >>> repo = gen.Repository("my-project", committer="Ada", email="ada@example.org")
+/// >>> sample = repo.import_fasta("reference.fa", sample="reference")
+/// >>> graph = sample[0]
+/// >>> repo.get_operations(limit=1)[0].message
 #[gen_stub_pyclass]
 #[pyclass(name = "Repository", unsendable)]
 pub struct PyRepository {
@@ -187,7 +304,9 @@ impl PyRepository {
                     ))
                 },
             )?;
-        self.context.set_graph(graph_connection);
+        self.context
+            .set_graph(graph_connection)
+            .map_err(sqlite_err_to_pyerr)?;
         Ok(())
     }
 
@@ -205,6 +324,17 @@ impl PyRepository {
             name: bg.name,
             context: Some(self.context.clone()),
         }
+    }
+
+    /// Sample views are scoped to a collection, even when the name is used elsewhere.
+    fn sample_has_graphs(&self, collection_name: &str, sample_name: &str) -> PyResult<bool> {
+        BlockGroup::select(self.context.graph().conn())
+            .collection_name(collection_name)
+            .sample_name(sample_name)
+            .limit(1)
+            .load()
+            .map(|graphs| !graphs.is_empty())
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
     }
 
     /// All block groups currently in `(collection, sample)`.
@@ -269,10 +399,7 @@ impl PyRepository {
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyRepository {
-    /// Open the workspace at `path`, creating it if it does not exist. `path` may be the workspace
-    /// or its `.gen` directory; when omitted the workspace is discovered from the current
-    /// directory. `committer` and `email` become the identity recorded on operations made through
-    /// this object.
+    /// Open the repository at ``path``, creating it if it does not exist.
     #[new]
     #[pyo3(signature = (path = Option::<String>::None, committer = None, email = None))]
     fn new(path: Option<String>, committer: Option<&str>, email: Option<&str>) -> PyResult<Self> {
@@ -286,7 +413,7 @@ impl PyRepository {
         Ok(repository)
     }
 
-    /// Path of the `.gen` directory holding this repository's databases and assets.
+    /// Path of the ``.gen`` folder that holds this repository's data.
     #[getter]
     #[gen_stub(override_return_type(type_repr = "pathlib.Path", imports = ("pathlib")))]
     fn get_gen_dir(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
@@ -328,8 +455,27 @@ impl PyRepository {
 
     // SequenceGraph queries
 
-    /// Return the sequence graph with this `HashId` (see `SequenceGraph.id`), or its hex string. Use
-    /// it to rebuild a graph handle in another Repository object, for example in a worker thread.
+    /// The sequence graph with a given id.
+    ///
+    /// Use it to get a graph again from its `SequenceGraph.id`, for example in another thread,
+    /// which needs its own `Repository`.
+    ///
+    /// Parameters
+    /// ----------
+    /// id : HashId or str
+    ///     The graph's `HashId`, or its hex string.
+    ///
+    /// Returns
+    /// -------
+    /// SequenceGraph
+    ///     The sequence graph.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If ``id`` is a string that is not a hex hash.
+    /// RuntimeError
+    ///     If no sequence graph has this id.
     fn get_sequence_graph(
         &self,
         #[gen_stub(override_type(type_repr = "HashId | str", imports = ()))] id: &Bound<'_, PyAny>,
@@ -345,45 +491,125 @@ impl PyRepository {
         Ok(self.to_py_block_group(block_group))
     }
 
-    /// Return a sample view when sequence graphs exist in this collection.
+    /// An existing sample, by name.
     ///
-    /// `collection` defaults to the repository's default collection.
+    /// Parameters
+    /// ----------
+    /// name : str
+    ///     Name of the sample.
+    /// collection : str, optional
+    ///     Collection to look in. Defaults to the repository's default collection.
+    ///
+    /// Returns
+    /// -------
+    /// Sample
+    ///     The sample.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If the sample has no sequence graphs in that collection. The message names any other
+    ///     collections that have a sample of this name.
+    ///
+    /// See Also
+    /// --------
+    /// new_sample : Get an empty view before importing the first graph.
+    ///
+    /// Examples
+    /// --------
+    /// >>> chromosome = repo.get_sample("S288C")["chrI"]
     #[pyo3(signature = (name, collection=None))]
     fn get_sample(&self, name: &str, collection: Option<&str>) -> PyResult<PySample> {
         let collection = collection
             .map(str::to_string)
             .unwrap_or_else(|| self.get_default_collection());
-        let sample = self.block_groups_in_sample(&collection, name);
-        if Sample::get_block_groups(self.context.graph().conn(), &collection, name, None).is_empty()
-        {
-            return Err(PyValueError::new_err(format!(
-                "sample '{name}' has no sequence graphs in collection '{collection}'"
-            )));
+        if !self.sample_has_graphs(&collection, name)? {
+            let mut message =
+                format!("sample '{name}' has no sequence graphs in collection '{collection}'");
+            let elsewhere: BTreeSet<String> = self
+                .samples()?
+                .into_iter()
+                .filter(|sample| sample.sample_name == name)
+                .map(|sample| sample.collection_name)
+                .collect();
+            if !elsewhere.is_empty() {
+                message.push_str(&format!(
+                    "; pass collection= to use the one in: {}",
+                    listed(elsewhere.iter().map(|collection| format!("'{collection}'")))
+                ));
+            }
+            return Err(PyValueError::new_err(message));
         }
-        Ok(sample)
+        Ok(self.block_groups_in_sample(&collection, name))
     }
 
-    /// Return a sample view for this repository and collection, whether or not graphs exist yet.
+    /// Return an empty sample view for a name with no graphs in this collection.
     ///
-    /// The handle scopes sequence graphs by sample name and collection; creating it does not
-    /// change repository data. Use it with `import_sequence` or another graph creation method.
-    /// `collection` defaults to the repository's default collection.
+    /// This checks the name only when called. It writes nothing and reserves no name.
+    /// Repeated calls before the first import return live views of the same sample.
+    /// Once the sample holds a graph, use `get_sample` to look it up.
+    ///
+    /// Parameters
+    /// ----------
+    /// name : str
+    ///     Name of the sample.
+    /// collection : str, optional
+    ///     Collection of the sample. Defaults to the repository's default collection.
+    ///
+    /// Returns
+    /// -------
+    /// Sample
+    ///     The sample.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If ``name`` is empty or the sample already has graphs in this collection.
+    ///
+    /// Examples
+    /// --------
+    /// >>> designs = repo.new_sample("designs")
+    /// >>> for name, sequence in [("v1", "ATGAAA"), ("v2", "ATGCCC")]:
+    /// ...     repo.import_sequence(sequence, name=name, sample=designs)
+    /// >>> len(designs)
+    /// 2
     #[pyo3(signature = (name, collection=None))]
-    fn sample(&self, name: &str, collection: Option<&str>) -> PyResult<PySample> {
+    fn new_sample(&self, name: &str, collection: Option<&str>) -> PyResult<PySample> {
         if name.is_empty() {
             return Err(PyValueError::new_err("sample name must not be empty"));
         }
-        Ok(PySample::new(
-            collection
-                .map(str::to_string)
-                .unwrap_or_else(|| self.get_default_collection()),
-            name.to_string(),
-            self.context.clone(),
-        ))
+        let collection = collection
+            .map(str::to_string)
+            .unwrap_or_else(|| self.get_default_collection());
+        if self.sample_has_graphs(&collection, name)? {
+            return Err(PyValueError::new_err(format!(
+                "sample '{name}' already has sequence graphs in collection '{collection}'. Use repo.get_sample() to access it"
+            )));
+        }
+        Ok(self.block_groups_in_sample(&collection, name))
     }
 
-    /// Return the sequence graphs in the repository, across all samples and collections. Pass
-    /// `name`, `sample` (a name or a `Sample`) and `collection` to keep only the matching ones.
+    /// The sequence graphs in the repository, optionally filtered.
+    ///
+    /// With no arguments, every sequence graph of every sample and collection is returned.
+    ///
+    /// Parameters
+    /// ----------
+    /// name : str, optional
+    ///     Keep only graphs with this name, such as a chromosome name.
+    /// sample : str or Sample, optional
+    ///     Keep only graphs of this sample.
+    /// collection : str, optional
+    ///     Keep only graphs of this collection.
+    ///
+    /// Returns
+    /// -------
+    /// list of SequenceGraph
+    ///     The matching sequence graphs.
+    ///
+    /// Examples
+    /// --------
+    /// >>> chr1_in_every_sample = repo.get_sequence_graphs(name="chr1")
     #[pyo3(signature = (name=None, sample=None, collection=None))]
     fn get_sequence_graphs(
         &self,
@@ -422,7 +648,7 @@ impl PyRepository {
             .collect())
     }
 
-    /// All samples in the repository, each holding its sequence graphs.
+    /// Every sample in the repository that holds at least one sequence graph.
     #[getter]
     fn samples(&self) -> PyResult<Vec<PySample>> {
         let conn = self.context.graph().conn();
@@ -449,15 +675,24 @@ impl PyRepository {
 
 #[cfg(test)]
 mod python_tests {
-    use std::fs;
+    use std::{
+        ffi::{CStr, c_char, c_int, c_void},
+        fs, ptr,
+    };
 
     use r#gen::test_helpers::{TestContext, setup_gen_on_disk};
-    use pyo3::{PyTypeInfo, prelude::*, py_run};
+    use gen_models::{
+        collection::Collection,
+        db::DbContext,
+        history::{HistoryStore, dolt::DoltHistoryStore},
+        operations::{OperationInfo, OperationSummary},
+    };
+    use pyo3::{PyTypeInfo, exceptions::PyRuntimeError, prelude::*, py_run};
     use tempfile::tempdir;
 
-    use crate::python_api::repository::PyRepository;
     #[cfg(unix)]
     use crate::python_api::repository::clone_repository;
+    use crate::python_api::repository::{PyRepository, run_context_operation_write};
 
     fn make_repo(py: Python<'_>) -> (TestContext, Py<PyRepository>) {
         let ctx = setup_gen_on_disk();
@@ -480,6 +715,124 @@ mod python_tests {
         let path = dir.path().join(name);
         fs::write(&path, format!(">{seq_name}\n{sequence}\n")).unwrap();
         path
+    }
+
+    fn write_collection(context: &DbContext, name: &str, message: &str) -> PyResult<()> {
+        run_context_operation_write(
+            context,
+            |context| {
+                Collection::create(context.graph().conn(), name)
+                    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+                Ok((
+                    (),
+                    OperationSummary::new(
+                        OperationInfo {
+                            files: vec![],
+                            description: "test write".to_string(),
+                        },
+                        message.to_string(),
+                    ),
+                ))
+            },
+            |error| PyRuntimeError::new_err(error.to_string()),
+        )
+    }
+
+    unsafe extern "C" fn deny_dolt_commit(
+        _user_data: *mut c_void,
+        action: c_int,
+        _first_argument: *const c_char,
+        second_argument: *const c_char,
+        _database: *const c_char,
+        _trigger: *const c_char,
+    ) -> c_int {
+        let is_dolt_commit = action == rusqlite::ffi::SQLITE_FUNCTION
+            && !second_argument.is_null()
+            && unsafe { CStr::from_ptr(second_argument) }.to_bytes() == b"dolt_commit";
+        if is_dolt_commit {
+            rusqlite::ffi::SQLITE_DENY
+        } else {
+            rusqlite::ffi::SQLITE_OK
+        }
+    }
+
+    #[test]
+    fn test_failed_commit_rolls_back_write_and_reuses_connection() {
+        Python::initialize();
+        Python::attach(|python| {
+            let (_test_context, py_repository) = make_repo(python);
+            let repository = py_repository.borrow(python);
+            let context = &repository.context;
+            let graph = context.graph().conn();
+            let head_before = DoltHistoryStore::new(graph)
+                .current_head()
+                .expect("should read HEAD before the test write");
+            let authorizer_result = unsafe {
+                rusqlite::ffi::sqlite3_set_authorizer(
+                    graph.handle(),
+                    Some(deny_dolt_commit),
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(
+                authorizer_result,
+                rusqlite::ffi::SQLITE_OK,
+                "the authorizer should reject only Dolt commits"
+            );
+
+            let rejected_write = write_collection(context, "rejected-collection", "rejected write");
+
+            let authorizer_result = unsafe {
+                rusqlite::ffi::sqlite3_set_authorizer(graph.handle(), None, ptr::null_mut())
+            };
+            assert_eq!(
+                authorizer_result,
+                rusqlite::ffi::SQLITE_OK,
+                "the authorizer should be removed"
+            );
+            let error = rejected_write.expect_err("should reject the Dolt commit");
+            assert!(
+                error.to_string().contains("not authorized"),
+                "the write should return the commit failure: {error}"
+            );
+            assert!(
+                graph.is_autocommit(),
+                "the failed write should close its transaction"
+            );
+            assert_eq!(
+                Collection::all(graph)
+                    .expect("should read collections after the failed write")
+                    .iter()
+                    .filter(|collection| collection.name == "rejected-collection")
+                    .count(),
+                0,
+                "the failed commit should roll back the collection"
+            );
+            assert_eq!(
+                DoltHistoryStore::new(graph)
+                    .current_head()
+                    .expect("should read HEAD after the failed write"),
+                head_before,
+                "a rejected commit should leave HEAD unchanged"
+            );
+
+            write_collection(context, "recovered-collection", "recovered write")
+                .expect("should reuse the connection for the next write");
+            assert!(
+                Collection::all(graph)
+                    .expect("should read collections after the next write")
+                    .iter()
+                    .any(|collection| collection.name == "recovered-collection"),
+                "the next write should commit successfully"
+            );
+            assert_ne!(
+                DoltHistoryStore::new(graph)
+                    .current_head()
+                    .expect("should read HEAD after the successful write"),
+                head_before,
+                "the next write should advance HEAD"
+            );
+        });
     }
 
     #[test]

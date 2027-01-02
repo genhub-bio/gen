@@ -157,10 +157,14 @@ pub fn derive_chunks_operation(
 mod tests {
     use std::path::PathBuf;
 
-    use gen_models::{block_group::BlockGroup, collection::Collection, sample::Sample};
+    use gen_models::{
+        block_group::BlockGroup, block_group_edge::BlockGroupEdge, collection::Collection,
+        sample::Sample,
+    };
 
     use super::*;
     use crate::{
+        genbank::close_circular_block_group,
         imports::fasta::import_fasta,
         test_helpers::{TestContext, setup_gen},
     };
@@ -216,6 +220,42 @@ mod tests {
             err.to_string().contains("No chunk coordinates provided"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_circular_chunks_only_keep_their_own_terminal_edges() {
+        let context = setup_with_fasta("fixtures/simple.fa");
+        let conn = context.graph().conn();
+        let source = BlockGroup::get_id("test", Sample::DEFAULT_NAME, "m123", None);
+        let edges = BlockGroupEdge::edges_for_block_group(conn, &source, None);
+        let last = &edges
+            .iter()
+            .find(|row| row.edge.is_end_edge())
+            .unwrap()
+            .edge;
+        close_circular_block_group(conn, &source, &last.source_node_id, last.source_coordinate)
+            .expect("should close the sequence");
+
+        derive_chunks_operation(
+            &context,
+            Some("test".into()),
+            Sample::DEFAULT_NAME.into(),
+            "chunks".into(),
+            "m123".into(),
+            None,
+            Some(vec![17]),
+            None,
+        )
+        .expect("should split the circle");
+
+        let chunks = Sample::get_block_groups(conn, "test", "chunks", None);
+        assert_eq!(chunks.len(), 2);
+        for chunk in chunks {
+            let edges = BlockGroupEdge::edges_for_block_group(conn, &chunk.id, None);
+            assert_eq!(edges.len(), 2);
+            assert!(edges.iter().any(|row| row.edge.is_start_edge()));
+            assert!(edges.iter().any(|row| row.edge.is_end_edge()));
+        }
     }
 
     #[test]

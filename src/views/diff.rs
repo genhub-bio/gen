@@ -1,30 +1,33 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
-    time::Instant,
 };
 
-use crossterm::event::{self, Event, KeyCode};
+use gen_core::Workspace;
 use gen_diff::{
     graph::DiffGenGraph,
     operations::{BlockGroupChangeKind, BlockGroupDiff, OperationDiff},
 };
 use gen_models::db::GraphConnection;
-use gen_tui::theme::current_theme;
+use gen_tui::{
+    graph_view::GraphView,
+    key_event::{Event, KeyCode},
+    theme::current_theme,
+};
 use ratatui::{
     layout::{Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
-    widgets::{List, ListItem},
+    widgets::{List, ListItem, Paragraph},
 };
 
 use crate::views::{
     diff_graph::{
-        DiffGraphComponent, apply_diff_highlights, block_group_label, build_diff_graph_component,
-        change_label_for_block_group,
+        DiffGraphComponent, DiffLegend, apply_diff_highlights, block_group_label,
+        build_diff_graph_component, change_label_for_block_group, handle_diff_key,
     },
-    gen_graph_widget::{create_gen_graph_controller_without_dimming, create_gen_graph_widget},
+    gen_graph_widget::create_gen_graph_engine,
     panels::{PanelFocus, PanelStyles, panel_block, render_status_bar},
-    tui_runtime::TuiSession,
+    tui_runtime::{TuiSession, poll_immediate_event, wait_for_event},
 };
 
 struct DiffComponent {
@@ -71,7 +74,7 @@ enum DiffPanel {
 
 pub fn view_diff(
     conn: &GraphConnection,
-    workspace: &gen_core::Workspace,
+    workspace: &Workspace,
     diff: &OperationDiff,
 ) -> Result<(), io::Error> {
     let samples = collect_samples(&diff.diff_graph);
@@ -96,11 +99,9 @@ pub fn view_diff(
     panel_focus.include_panel(DiffPanel::Graph);
     let panel_styles = PanelStyles::default();
 
-    let mut graph_controller =
-        create_gen_graph_controller_without_dimming(current_component.render.graph.clone());
-    apply_diff_highlights(&mut graph_controller, &current_component.render);
-
-    let mut last_frame_time = Instant::now();
+    let (mut graph_engine, mut graph_zoom_levels, mut graph_view_state) =
+        create_gen_graph_engine(current_component.render.graph.clone(), (conn, workspace));
+    apply_diff_highlights(&mut graph_view_state, &current_component.render);
 
     loop {
         entries = build_explorer_entries(&samples, &expanded_samples);
@@ -109,19 +110,19 @@ pub fn view_diff(
             && selected_component.render.title != current_component.render.title
         {
             current_component = selected_component;
-            graph_controller =
-                create_gen_graph_controller_without_dimming(current_component.render.graph.clone());
-            apply_diff_highlights(&mut graph_controller, &current_component.render);
+            (graph_engine, graph_zoom_levels, graph_view_state) =
+                create_gen_graph_engine(current_component.render.graph.clone(), (conn, workspace));
+            apply_diff_highlights(&mut graph_view_state, &current_component.render);
         }
-
-        let now = Instant::now();
-        let frame_delta = now.duration_since(last_frame_time);
-        last_frame_time = now;
 
         terminal.draw(|f| {
             let outer = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(1), Constraint::Length(1)])
+                .constraints([
+                    Constraint::Min(1),
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                ])
                 .split(f.area());
 
             let main = Layout::default()
@@ -159,18 +160,12 @@ pub fn view_diff(
                 panel_block(graph_title, &panel_focus, DiffPanel::Graph, panel_styles);
             let inner_canvas = graph_block.inner(main[1]);
 
-            graph_controller.viewport_state.focus();
-            graph_controller.viewport_state.viewport_bounds = inner_canvas;
-            graph_controller.update_animations(frame_delta);
-
             f.render_widget(graph_block, main[1]);
 
             let canvas_style = Style::default().bg(current_theme()[0x00]);
-            let widget = create_gen_graph_widget(conn, workspace)
-                .detail_level(graph_controller.get_detail_level())
-                .style(canvas_style)
-                .cursor();
-            f.render_stateful_widget(widget, inner_canvas, &mut graph_controller);
+            let active_renderer = &graph_zoom_levels[graph_view_state.zoom_index].1;
+            let view = GraphView::new(&mut graph_engine, active_renderer).style(canvas_style);
+            f.render_stateful_widget(view, inner_canvas, &mut graph_view_state);
 
             let panel_messages = if panel_focus.is_navigation() {
                 "*tab* toggle focus | *enter* activate | *q* quit"
@@ -179,12 +174,17 @@ pub fn view_diff(
             } else {
                 "*←→↑↓* pan | *+/-* zoom | *tab* list | *esc* leave | *q* quit"
             };
-            render_status_bar(f, outer[1], panel_messages);
+            f.render_widget(
+                Paragraph::new(
+                    DiffLegend::changes().line(current_component.render.has_modified_marks()),
+                ),
+                outer[1],
+            );
+            render_status_bar(f, outer[2], panel_messages);
         })?;
 
-        if event::poll(std::time::Duration::from_millis(100))?
-            && let Event::Key(key) = event::read()?
-        {
+        wait_for_event(std::time::Duration::from_millis(100))?;
+        if let Some(Event::Key(key)) = poll_immediate_event()? {
             if panel_focus.is_navigation() {
                 match key.code {
                     KeyCode::Tab | KeyCode::Left | KeyCode::Right => {
@@ -240,7 +240,7 @@ pub fn view_diff(
                     _ => {}
                 }
             } else {
-                let _ = graph_controller.handle_key_event(key);
+                handle_diff_key(&mut graph_view_state, &graph_zoom_levels, key);
             }
         }
     }
@@ -248,55 +248,58 @@ pub fn view_diff(
     Ok(())
 }
 
-/// Display one annotated graph diff without the operation/sample explorer.
+/// Display one annotated graph diff using the current graph-view API.
 pub fn view_diff_graph(
     conn: &GraphConnection,
-    workspace: &gen_core::Workspace,
+    workspace: &Workspace,
     diff_graph: &DiffGenGraph,
     title: String,
+    legend: &DiffLegend,
 ) -> Result<(), io::Error> {
     let component = build_diff_graph_component(diff_graph, title);
+    let (mut graph_engine, zoom_levels, mut view_state) =
+        create_gen_graph_engine(component.graph.clone(), (conn, workspace));
+    apply_diff_highlights(&mut view_state, &component);
     let mut session = TuiSession::enter()?;
     let terminal = session.terminal_mut();
-    let mut graph_controller = create_gen_graph_controller_without_dimming(component.graph.clone());
-    apply_diff_highlights(&mut graph_controller, &component);
-    let mut last_frame_time = Instant::now();
 
     loop {
-        let now = Instant::now();
-        let frame_delta = now.duration_since(last_frame_time);
-        last_frame_time = now;
-
         terminal.draw(|frame| {
             let areas = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([Constraint::Min(1), Constraint::Length(1)])
+                .constraints([
+                    Constraint::Min(1),
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                ])
                 .split(frame.area());
-            let graph_block = ratatui::widgets::Block::bordered().title(component.title.clone());
-            let canvas_area = graph_block.inner(areas[0]);
-            graph_controller.viewport_state.focus();
-            graph_controller.viewport_state.viewport_bounds = canvas_area;
-            graph_controller.update_animations(frame_delta);
-
-            frame.render_widget(graph_block, areas[0]);
-            let widget = create_gen_graph_widget(conn, workspace)
-                .detail_level(graph_controller.get_detail_level())
-                .style(ratatui::style::Style::default().bg(current_theme()[0x00]))
-                .cursor();
-            frame.render_stateful_widget(widget, canvas_area, &mut graph_controller);
-            render_status_bar(frame, areas[1], "*←→↑↓* pan | *+/-* zoom | *q/esc* quit");
+            let block = panel_block(
+                component.title.clone(),
+                &PanelFocus::new(DiffPanel::Graph),
+                DiffPanel::Graph,
+                PanelStyles::default(),
+            );
+            let canvas = block.inner(areas[0]);
+            frame.render_widget(block, areas[0]);
+            let renderer = &zoom_levels[view_state.zoom_index].1;
+            let view = GraphView::new(&mut graph_engine, renderer)
+                .style(Style::default().bg(current_theme()[0x00]));
+            frame.render_stateful_widget(view, canvas, &mut view_state);
+            frame.render_widget(
+                Paragraph::new(legend.line(component.has_modified_marks())),
+                areas[1],
+            );
+            render_status_bar(frame, areas[2], "*←→↑↓* pan | *+/-* zoom | *q/esc* quit");
         })?;
 
-        if event::poll(std::time::Duration::from_millis(100))?
-            && let Event::Key(key) = event::read()?
-        {
+        wait_for_event(std::time::Duration::from_millis(100))?;
+        if let Some(Event::Key(key)) = poll_immediate_event()? {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
                 break;
             }
-            let _ = graph_controller.handle_key_event(key);
+            handle_diff_key(&mut view_state, &zoom_levels, key);
         }
     }
-
     Ok(())
 }
 

@@ -316,6 +316,7 @@ mod tests {
             },
             publish_url: format!("{origin}/publish?signature=publish-secret"),
             abort_url: format!("{origin}/abort?signature=abort-secret"),
+            write_credentials: None,
         };
         let publish_result = publish_direct_push(&capability);
 
@@ -434,6 +435,7 @@ mod tests {
             },
             publish_url: format!("{origin}/publish?signature=publish-secret"),
             abort_url: format!("{origin}/abort?signature=abort-secret"),
+            write_credentials: None,
         };
 
         assert!(
@@ -499,6 +501,7 @@ mod tests {
                 "{origin}/api/repos/alice/example/dolt/signed-cap/publish?sig=publish-secret"
             ),
             abort_url: format!("{origin}/sessions/retire/current?sig=abort-secret&mode=force"),
+            write_credentials: None,
         };
         let result = abort_direct_push(&capability);
         let requests = server.join().expect("should finish abort request server");

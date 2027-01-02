@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use itertools::Itertools;
 use log::{debug, info, trace};
@@ -10,64 +10,27 @@ use petgraph::{
 };
 
 use super::{
-    LayoutError,
+    RoutingError,
     center_doglegs::center_doglegs,
-    layout_graph_process::{compress_graph, simplify_graph},
-    route_layer::layout_layer,
+    route_layer::{InLayerEdge, InLayerEdges, OppositeEdge, route_layer},
+    route_simplification::{
+        BundledLeg, BundledLegEdges, extend_with_parallel_edges, share_node_pair, simplify_graph,
+    },
 };
 use crate::{
-    geometry::{LocalPos, PartitionIndex},
+    edge_ports::{NodeSide, PortedEdge},
+    geometry::LocalPos,
     layout::{LayoutEdge, LayoutNode, NodeRole},
 };
 
-pub fn make_rectilinear(
+pub(crate) fn make_rectilinear(
     graph: &mut StableGraph<LayoutNode, LayoutEdge, Undirected>,
-    vertex_spacing: f64,
-) -> Result<(), LayoutError> {
+) -> Result<(), RoutingError> {
     info!(
         "layout_graph: Starting with {} nodes, {} edges",
         graph.node_count(),
         graph.edge_count()
     );
-
-    // Debug: Show detailed input graph structure
-    log::debug!("=== EDGE ROUTER INPUT GRAPH ===");
-    for node_idx in graph.node_indices() {
-        if let Some(node) = graph.node_weight(node_idx) {
-            log::debug!(
-                "Input node {:?}: role={:?}, pos=({}, {}), size=({}, {}), layer={:?}",
-                node_idx,
-                node.role,
-                node.pos.x,
-                node.pos.y,
-                node.size.0,
-                node.size.1,
-                node.layer
-            );
-        }
-    }
-
-    log::debug!("Input edges:");
-    for edge_ref in graph.edge_references() {
-        let source = edge_ref.source();
-        let target = edge_ref.target();
-        let edge_data = edge_ref.weight();
-        log::debug!(
-            "Input edge: {:?} -> {:?}, bundle={:?}",
-            source,
-            target,
-            edge_data.bundle
-        );
-    }
-    log::debug!("=== END INPUT GRAPH ===");
-
-    // Extract partition index from first data node (assume they're all from the same partition)
-    let partition_idx: PartitionIndex = graph
-        .node_weights()
-        .find_map(|layout_node| {
-            matches!(layout_node.role, NodeRole::Data(_)).then_some(layout_node.pos.partition_idx)
-        })
-        .unwrap_or(0);
 
     // Normalize coordinates so first data node is at x=0
     let first_data_x = graph
@@ -112,14 +75,71 @@ pub fn make_rectilinear(
     let mut layer_keys: Vec<_> = node_indices_by_layer.keys().cloned().collect();
     layer_keys.sort_unstable();
 
+    // A bend on the west side of the first layer or the east side of the last has its lane
+    // outside every pair of occupied layers, so an empty layer always stands in front of the
+    // first and behind the last. A pair with nothing to route is skipped below.
+    let in_layer_edges = collect_in_layer_edges(graph);
+    let domain_layers = domain_layers(graph);
+    if let (Some(&first), Some(&last)) = (layer_keys.first(), layer_keys.last()) {
+        layer_keys.insert(0, first - 1);
+        layer_keys.push(last + 1);
+    }
+
     for (x_left, x_right) in layer_keys.iter().tuple_windows() {
         info!(
             "Processing layer pair: x_left={}, x_right={}",
             x_left, x_right
         );
-        let left_node_indices = node_indices_by_layer.get(x_left).unwrap();
-        let right_node_indices = node_indices_by_layer.get(x_right).unwrap();
-        // Create mappings from NodeIndex to array index for layout_layer
+        let no_nodes = Vec::new();
+        let all_left_indices = node_indices_by_layer.get(x_left).unwrap_or(&no_nodes);
+        let all_right_indices = node_indices_by_layer.get(x_right).unwrap_or(&no_nodes);
+
+        // The bends that face this pair's channel: those on the east side of the left layer and
+        // on the west side of the right layer.
+        let facing = |layer: &i64, side: NodeSide| -> Vec<&InLayerSource> {
+            in_layer_edges
+                .get(layer)
+                .into_iter()
+                .flatten()
+                .filter(|edge| edge.0 == side)
+                .map(|edge| &edge.1)
+                .collect()
+        };
+        let left_bends = facing(x_left, NodeSide::East);
+        let right_bends = facing(x_right, NodeSide::West);
+
+        // A boundary node with no edge inside this layer pair contributes nothing to the pair's
+        // routing, yet `route_layer` still emits a stray routing stub off it, which would stay in
+        // the render. Route only the nodes that participate in an edge here; a skipped node still appears in its other adjacent
+        // layer pair, where its edges live (a wormhole node's one edge to its boundary is a real
+        // edge like any other, so it's naturally picked up by whichever adjacent pair it falls
+        // into - no separate bookkeeping needed).
+        let has_pair_edge = |node: NodeIndex, others: &[NodeIndex], bends: &[&InLayerSource]| {
+            others.iter().any(|&other| {
+                graph.find_edge(node, other).is_some() || graph.find_edge(other, node).is_some()
+            }) || bends
+                .iter()
+                .any(|bend| bend.anchor == node || bend.bend == node)
+        };
+        let left_node_indices: Vec<NodeIndex> = all_left_indices
+            .iter()
+            .copied()
+            .filter(|&node| has_pair_edge(node, all_right_indices, &left_bends))
+            .collect();
+        let right_node_indices: Vec<NodeIndex> = all_right_indices
+            .iter()
+            .copied()
+            .filter(|&node| has_pair_edge(node, all_left_indices, &right_bends))
+            .collect();
+
+        // With every edge-bearing node filtered out there is nothing to route between these two
+        // columns; the surviving nodes are picked up by their other adjacent pair. A side may
+        // be empty when the other holds bends that only need its channel.
+        if left_node_indices.is_empty() && right_node_indices.is_empty() {
+            continue;
+        }
+
+        // Create mappings from NodeIndex to array index for route_layer
         let left_idx_to_array_idx: HashMap<NodeIndex, usize> = left_node_indices
             .iter()
             .enumerate()
@@ -131,41 +151,70 @@ pub fn make_rectilinear(
             .map(|(array_idx, &node_idx)| (node_idx, array_idx))
             .collect();
 
-        // Collect edges and their labels from the original graph
-        #[allow(clippy::type_complexity)]
-        let edges_with_bundles: Vec<((NodeIndex, NodeIndex), Vec<(NodeIndex, NodeIndex)>)> =
-            left_node_indices
-                .iter()
-                .cartesian_product(right_node_indices.iter())
-                .filter_map(|(node_index1, node_index2)| {
-                    // Check for edge in either direction and get its bundle
-                    let bundle = if let Some(edge_idx) = graph.find_edge(*node_index1, *node_index2)
-                    {
-                        graph.edge_weight(edge_idx).unwrap().bundle.clone()
-                    } else {
-                        let edge_idx = graph.find_edge(*node_index2, *node_index1)?;
-                        graph.edge_weight(edge_idx).unwrap().bundle.clone()
-                    };
+        // Collect edges and their bundle labels from the original graph. A pair joined in both
+        // directions keeps its left-to-right edges as the ordinary edge and routes the
+        // right-to-left ones as an opposite edge with a lane of its own.
+        let mut opposite_edges: Vec<OppositeEdge> = Vec::new();
+        let edges_with_bundles: Vec<((NodeIndex, NodeIndex), BundledLeg)> = left_node_indices
+            .iter()
+            .cartesian_product(right_node_indices.iter())
+            .filter_map(|(node_index1, node_index2)| {
+                // Check for edge in either direction and get its bundle
+                let bundle = if let Some(edge_idx) = graph.find_edge(*node_index1, *node_index2) {
+                    graph.edge_weight(edge_idx).unwrap().bundle.clone()
+                } else {
+                    let edge_index = graph.find_edge(*node_index2, *node_index1)?;
+                    graph.edge_weight(edge_index).unwrap().bundle.clone()
+                };
 
-                    // Convert from NodeIndex to array indices for layout_layer
-                    let left_array_idx = *left_idx_to_array_idx.get(node_index1).unwrap();
-                    let right_array_idx = *right_idx_to_array_idx.get(node_index2).unwrap();
+                // Convert from NodeIndex to array indices for route_layer
+                let left_array_idx = *left_idx_to_array_idx.get(node_index1).unwrap();
+                let right_array_idx = *right_idx_to_array_idx.get(node_index2).unwrap();
 
-                    Some((
-                        (
-                            NodeIndex::new(left_array_idx),
-                            NodeIndex::new(right_array_idx),
-                        ),
-                        bundle,
-                    ))
-                })
-                .collect();
+                let (forward, backward) = split_by_direction(&bundle, &domain_layers);
+                let bundle = if !forward.is_empty() && !backward.is_empty() {
+                    opposite_edges.push(OppositeEdge {
+                        left: NodeIndex::new(left_array_idx),
+                        right: NodeIndex::new(right_array_idx),
+                        bundle: backward,
+                    });
+                    forward
+                } else {
+                    bundle
+                };
+                Some((
+                    (
+                        NodeIndex::new(left_array_idx),
+                        NodeIndex::new(right_array_idx),
+                    ),
+                    bundle,
+                ))
+            })
+            .collect();
 
-        // Separate edges and bundles for passing to layout_layer
+        let to_array_edges =
+            |bends: &[&InLayerSource], array_idx: &HashMap<NodeIndex, usize>| -> Vec<InLayerEdge> {
+                bends
+                    .iter()
+                    .filter_map(|bend| {
+                        Some(InLayerEdge {
+                            anchor: NodeIndex::new(*array_idx.get(&bend.anchor)?),
+                            bend: NodeIndex::new(*array_idx.get(&bend.bend)?),
+                            bundle: bend.bundle.clone(),
+                        })
+                    })
+                    .collect()
+            };
+        let in_layer = InLayerEdges {
+            left: to_array_edges(&left_bends, &left_idx_to_array_idx),
+            right: to_array_edges(&right_bends, &right_idx_to_array_idx),
+            opposite: opposite_edges,
+        };
+
+        // Separate edges and bundles for passing to route_layer
         let edges: Vec<(NodeIndex, NodeIndex)> =
             edges_with_bundles.iter().map(|(e, _)| *e).collect();
-        let edge_bundles: HashMap<(NodeIndex, NodeIndex), Vec<(NodeIndex, NodeIndex)>> =
-            edges_with_bundles.into_iter().collect();
+        let edge_bundles: BundledLegEdges = edges_with_bundles.into_iter().collect();
         // Grab the nodes to use in position calculations
         let left_nodes = left_node_indices
             .iter()
@@ -175,12 +224,6 @@ pub fn make_rectilinear(
             .iter()
             .map(|index| graph.node_weight(*index).unwrap().clone())
             .collect::<Vec<_>>();
-
-        // Check if either side has any stitch node - if so, skip routing
-        let has_stitch = left_nodes
-            .iter()
-            .chain(right_nodes.iter())
-            .any(|node| matches!(node.role, NodeRole::Stitch(_)));
 
         debug!(
             "Layer pair analysis: left_layer={}, right_layer={}, left_nodes={}, right_nodes={}",
@@ -204,56 +247,7 @@ pub fn make_rectilinear(
                 .collect::<Vec<_>>()
         );
 
-        let mut layer_graph = if has_stitch {
-            // Skip rectilinear routing, simplification, compression, bundle creation, etc.
-            // Create a simple layer graph equivalent
-            let mut layer_graph = StableGraph::<LayoutNode, LayoutEdge, Undirected>::with_capacity(
-                left_nodes.len() + right_nodes.len(),
-                edges.len(),
-            );
-
-            // Add all nodes from left and right to the layer graph
-            let mut node_mapping = HashMap::new();
-
-            // Add left nodes
-            for (i, node) in left_nodes.iter().enumerate() {
-                let new_idx = layer_graph.add_node(node.clone());
-                node_mapping.insert(left_node_indices[i], new_idx);
-            }
-
-            // Add right nodes
-            for (i, node) in right_nodes.iter().enumerate() {
-                let new_idx = layer_graph.add_node(node.clone());
-                node_mapping.insert(right_node_indices[i], new_idx);
-            }
-
-            // Add edges directly without routing (maintaining direct stitch connections)
-            for (left_idx, right_idx) in left_node_indices
-                .iter()
-                .cartesian_product(right_node_indices.iter())
-            {
-                if graph.find_edge(*left_idx, *right_idx).is_some()
-                    || graph.find_edge(*right_idx, *left_idx).is_some()
-                {
-                    // Find the original edge to copy its bundle
-                    let mut bundle = Vec::new();
-                    if let Some(edge_idx) = graph.find_edge(*left_idx, *right_idx) {
-                        bundle = graph.edge_weight(edge_idx).unwrap().bundle.clone();
-                    } else if let Some(edge_idx) = graph.find_edge(*right_idx, *left_idx) {
-                        bundle = graph.edge_weight(edge_idx).unwrap().bundle.clone();
-                    }
-
-                    let left_new_idx = node_mapping[left_idx];
-                    let right_new_idx = node_mapping[right_idx];
-                    debug!(
-                        "make_rectilinear: adding direct edge for stitch connection (no routing nodes)"
-                    );
-                    layer_graph.add_edge(left_new_idx, right_new_idx, LayoutEdge { bundle });
-                }
-            }
-
-            layer_graph
-        } else {
+        let mut layer_graph = {
             // Distance between the layers according to the layout algorithm
             // Computed as the space between the centers of the nodes,
             // not including the center points themselves.
@@ -261,17 +255,13 @@ pub fn make_rectilinear(
 
             trace!("putative_layer_distance: {}", putative_layer_distance);
 
-            let node_width_left = left_nodes
-                .iter()
-                .map(|node| node.size.0)
-                .max()
-                .expect("By this point the sizes have been set");
+            let node_width_left = left_nodes.iter().map(|node| node.size.0).max().unwrap_or(1);
 
             let node_width_right = right_nodes
                 .iter()
                 .map(|node| node.size.0)
                 .max()
-                .expect("By this point the sizes have been set");
+                .unwrap_or(1);
 
             // right half of the node on the left of our current layer pair
             let left_label_extent = (node_width_left / 2) as i64;
@@ -290,15 +280,10 @@ pub fn make_rectilinear(
             );
 
             // Rectilinear edge routing to replace the original edges
-            let mut layer_graph = layout_layer(&left_nodes, &right_nodes, &edges, &edge_bundles)?;
+            let mut layer_graph =
+                route_layer(&left_nodes, &right_nodes, &edges, &edge_bundles, &in_layer)?;
             // Label the rectilinear edges with a reference to original edge(s) they represent
             make_bundles(&mut layer_graph, graph)?;
-            compress_graph(
-                &mut layer_graph,
-                0,                             // axis (horizontal compression)
-                vertex_spacing.round() as i64, // minimum_spacing from layout configuration
-                true,                          // account_for_node_dimensions
-            )?;
             center_doglegs(&mut layer_graph)?;
 
             // Measure the space required for the rectilinear edge routing
@@ -346,7 +331,9 @@ pub fn make_rectilinear(
 
             // Check if a Data node already exists with this domain NodeIndex (role-based deduplication)
             let combined_idx = match &layout_node.role {
-                NodeRole::Data(domain_idx) => {
+                // Copies of a replicated node share a domain index, so only position tells them
+                // apart; they fall through to the position-based arm below.
+                NodeRole::Data(domain_idx) if !layout_node.is_replica => {
                     if let Some(&existing_idx) = domain_to_combined_idx.get(domain_idx) {
                         // Data node with this domain NodeIndex already exists, reuse it
                         log::debug!(
@@ -362,10 +349,10 @@ pub fn make_rectilinear(
                         existing_idx
                     } else {
                         // Create new Data node in combined graph
-                        let pos = LocalPos::new(partition_idx, adjusted_position.into());
+                        let pos = LocalPos::new(adjusted_position.into());
                         let role = layout_node.role.clone();
-                        let new_layout_node =
-                            LayoutNode::new(role.clone(), pos, layout_node.size, layout_node.layer);
+                        let mut new_layout_node = layout_node.clone();
+                        new_layout_node.pos = pos;
                         log::debug!(
                             "edge_router: adding new node with role={:?} at position ({}, {})",
                             role,
@@ -382,17 +369,18 @@ pub fn make_rectilinear(
                     }
                 }
                 _ => {
-                    // For non-Data nodes (Stitch, Routing), use position-based deduplication only
+                    // For non-Data nodes (Routing) and replica copies, use position-based
+                    // deduplication only
                     if let Some(&existing_idx) = position_to_node_idx.get(&adjusted_position) {
                         // Node already exists at this position, reuse it
                         info!("Matched node ID: {}", existing_idx.index());
                         existing_idx
                     } else {
                         // Create new non-Data node in combined graph
-                        let pos = LocalPos::new(partition_idx, adjusted_position.into());
+                        let pos = LocalPos::new(adjusted_position.into());
                         let role = layout_node.role.clone();
-                        let new_layout_node =
-                            LayoutNode::new(role.clone(), pos, layout_node.size, layout_node.layer);
+                        let mut new_layout_node = layout_node.clone();
+                        new_layout_node.pos = pos;
                         log::debug!(
                             "edge_router: adding new node with role={:?} at position ({}, {})",
                             role,
@@ -426,16 +414,21 @@ pub fn make_rectilinear(
                 // add one.
                 //
                 // Check if edge already exists (it shouldn't due to position deduplication, but let's be safe)
-                if combined_source_idx != combined_target_idx
-                    && combined_graph
-                        .find_edge(combined_source_idx, combined_target_idx)
-                        .is_none()
-                    && combined_graph
-                        .find_edge(combined_target_idx, combined_source_idx)
-                        .is_none()
-                {
+                if combined_source_idx == combined_target_idx {
+                    continue;
+                }
+                let existing = combined_graph
+                    .find_edge(combined_source_idx, combined_target_idx)
+                    .or_else(|| combined_graph.find_edge(combined_target_idx, combined_source_idx));
+                if let Some(existing) = existing {
+                    extend_with_parallel_edges(
+                        &mut combined_graph[existing].bundle,
+                        &edge_data.bundle,
+                    );
+                } else {
                     let layout_edge = LayoutEdge {
                         bundle: edge_data.bundle.clone(),
+                        in_layer_side: None,
                     };
                     combined_graph.add_edge(combined_source_idx, combined_target_idx, layout_edge);
                 }
@@ -453,6 +446,11 @@ pub fn make_rectilinear(
         x_offset = combined_max_x;
     }
 
+    // Every pair was skipped, so there is nothing routed to replace the graph with.
+    if combined_graph.node_count() == 0 {
+        return Ok(());
+    }
+
     simplify_graph(&mut combined_graph)?;
 
     // Copy the combined graph back to the input graph
@@ -460,12 +458,78 @@ pub fn make_rectilinear(
     Ok(())
 }
 
-/// Label routing paths within a layer using BFS to connect original nodes
-/// This replaces the expensive late-stage BFS with early per-layer labeling
+/// The layer each domain node sits in. A replicated node appears in several; its first counts.
+fn domain_layers(
+    graph: &StableGraph<LayoutNode, LayoutEdge, Undirected>,
+) -> HashMap<NodeIndex, i64> {
+    let mut layers: HashMap<NodeIndex, i64> = HashMap::new();
+    for node in graph.node_weights() {
+        if let NodeRole::Data(domain_idx) = node.role {
+            let layer = layers.entry(domain_idx).or_insert(node.pos.x);
+            *layer = (*layer).min(node.pos.x);
+        }
+    }
+    layers
+}
+
+/// Splits a bundle into the domain edges that run from an earlier layer to a later one and those
+/// that run back. An edge whose ends are not both placed counts as running forward.
+fn split_by_direction(
+    bundle: &[PortedEdge<NodeIndex>],
+    domain_layers: &HashMap<NodeIndex, i64>,
+) -> (BundledLeg, BundledLeg) {
+    bundle.iter().partition(|entry| {
+        match (
+            domain_layers.get(&entry.source),
+            domain_layers.get(&entry.target),
+        ) {
+            (Some(source_layer), Some(target_layer)) => source_layer <= target_layer,
+            _ => true,
+        }
+    })
+}
+
+/// An edge between a lateral bend's anchor and the routing node seated beside it.
+struct InLayerSource {
+    anchor: NodeIndex,
+    bend: NodeIndex,
+    bundle: BundledLeg,
+}
+
+/// The edges that join two nodes of one layer, by layer and with the side they leave from. The
+/// routing node is the bend and the other end its anchor.
+fn collect_in_layer_edges(
+    graph: &StableGraph<LayoutNode, LayoutEdge, Undirected>,
+) -> HashMap<i64, Vec<(NodeSide, InLayerSource)>> {
+    let mut by_layer: HashMap<i64, Vec<(NodeSide, InLayerSource)>> = HashMap::new();
+    for edge in graph.edge_references() {
+        let Some(side) = edge.weight().in_layer_side else {
+            continue;
+        };
+        let (first, second) = (edge.source(), edge.target());
+        let is_bend = |index: NodeIndex| matches!(graph[index].role, NodeRole::Routing);
+        let (anchor, bend) = if is_bend(first) && !is_bend(second) {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        by_layer.entry(graph[anchor].pos.x).or_default().push((
+            side,
+            InLayerSource {
+                anchor,
+                bend,
+                bundle: edge.weight().bundle.clone(),
+            },
+        ));
+    }
+    by_layer
+}
+
+/// Copy original edge bundles onto their routed paths.
 fn make_bundles(
     layer_graph: &mut StableGraph<LayoutNode, LayoutEdge, Undirected>,
     original_graph: &StableGraph<LayoutNode, LayoutEdge, Undirected>,
-) -> Result<(), LayoutError> {
+) -> Result<(), RoutingError> {
     // Find all original (non-routing) nodes in this layer
     let original_nodes: Vec<NodeIndex> = layer_graph
         .node_indices()
@@ -547,6 +611,7 @@ fn make_bundles(
 
                     if let Some(edge_idx) = layer_graph.find_edge(u, v)
                         && let Some(edge_weight) = layer_graph.edge_weight_mut(edge_idx)
+                        && !share_node_pair(&original_bundle, &edge_weight.bundle)
                     {
                         // Add the original bundle to this edge (avoiding duplicates)
                         for &label in &original_bundle {
@@ -563,17 +628,15 @@ fn make_bundles(
     Ok(())
 }
 
-/// BFS to find path between two nodes in the layer graph
+/// Find a path between two nodes in the layer graph.
 fn find_path_bfs(
     graph: &StableGraph<LayoutNode, LayoutEdge, Undirected>,
     start: NodeIndex,
     end: NodeIndex,
 ) -> Option<Vec<NodeIndex>> {
-    use std::collections::{HashMap as StdHashMap, VecDeque};
-
     let mut queue = VecDeque::new();
-    let mut visited = std::collections::HashSet::new();
-    let mut predecessors = StdHashMap::new();
+    let mut visited = HashSet::new();
+    let mut predecessors = HashMap::new();
 
     queue.push_back(start);
     visited.insert(start);
@@ -612,135 +675,492 @@ mod tests {
 
     use super::*;
     use crate::{
+        edge_ports::{EdgePorts, PortedEdge},
         geometry::LocalPos,
         layout::{LayoutEdge, LayoutNode, NodeRole},
     };
 
+    /// A domain edge between two nodes that attaches east to west.
+    fn domain_edge(source: NodeIndex, target: NodeIndex) -> PortedEdge<NodeIndex> {
+        PortedEdge::new(source, target, EdgePorts::default())
+    }
+
     #[test]
     fn test_linear_graph_increasing_widths() {
-        // Initialize logging for the test
-        let _ = env_logger::builder()
-            .filter_level(log::LevelFilter::Info)
-            .is_test(true)
-            .try_init();
-
-        println!("=== Starting test_linear_graph_increasing_widths ===");
-
         let mut graph = StableGraph::<LayoutNode, LayoutEdge, Undirected>::with_capacity(100, 99);
         let mut node_indices = Vec::new();
 
-        // Create a linear graph with nodes of increasing widths (1 to 100)
         for i in 1..=100 {
             let width = i as u64;
-            let height = 1u64; // Keep height constant for simplicity
-
             let node = LayoutNode::data(
                 NodeIndex::new(i),
-                LocalPos::new_xy(0, (i - 1) as i64, 0), // Position nodes linearly along x-axis
-                (width, height),
-                Some(0), // All nodes in same layer
+                LocalPos::new_xy((i - 1) as i64, 0),
+                (width, 1),
+                Some(0),
             );
-
-            let node_idx = graph.add_node(node);
-            node_indices.push(node_idx);
+            node_indices.push(graph.add_node(node));
         }
 
-        // Connect nodes linearly (1-2, 2-3, 3-4, ..., 99-100)
         for i in 0..node_indices.len() - 1 {
             let source_domain_idx = NodeIndex::new(i + 1);
             let target_domain_idx = NodeIndex::new(i + 2);
-
-            let edge = LayoutEdge::new(source_domain_idx, target_domain_idx);
+            let edge = LayoutEdge::new(domain_edge(source_domain_idx, target_domain_idx));
             graph.add_edge(node_indices[i], node_indices[i + 1], edge);
         }
 
-        println!(
-            "Created linear graph with {} nodes and {} edges",
-            graph.node_count(),
-            graph.edge_count()
+        make_rectilinear(&mut graph).expect("should route the graph");
+
+        let data_node_count = graph
+            .node_weights()
+            .filter(|node| matches!(node.role, NodeRole::Data(_)))
+            .count();
+        assert_eq!(data_node_count, 100);
+    }
+
+    /// A wormhole door is a real node from crawl time onward (see
+    /// `crawl::build_window_graph`), not synthesized here - `make_rectilinear` must treat it
+    /// exactly like any other degree-1 node: route it and leave it as exactly one node, even
+    /// when its boundary also participates in another adjacent layer pair.
+    #[test]
+    fn test_make_rectilinear_preserves_a_real_wormhole_node() {
+        let mut graph = StableGraph::<LayoutNode, LayoutEdge, Undirected>::default();
+
+        let d0 = LayoutNode::data(NodeIndex::new(100), LocalPos::new_xy(0, 0), (1, 1), Some(0));
+        let d1 = LayoutNode::data(NodeIndex::new(101), LocalPos::new_xy(1, 0), (1, 1), Some(1));
+        let d2 = LayoutNode::data(NodeIndex::new(102), LocalPos::new_xy(2, 0), (1, 1), Some(2));
+
+        let n0 = graph.add_node(d0);
+        let n1 = graph.add_node(d1);
+        let n2 = graph.add_node(d2);
+
+        graph.add_edge(
+            n0,
+            n1,
+            LayoutEdge::new(domain_edge(NodeIndex::new(100), NodeIndex::new(101))),
+        );
+        graph.add_edge(
+            n1,
+            n2,
+            LayoutEdge::new(domain_edge(NodeIndex::new(101), NodeIndex::new(102))),
         );
 
-        // Print first few and last few nodes to verify structure
-        for (i, &node_idx) in node_indices.iter().take(5).enumerate() {
-            let node = graph.node_weight(node_idx).unwrap();
-            println!(
-                "Node {}: width={}, pos=({}, {})",
-                i + 1,
-                node.size.0,
-                node.pos.x,
-                node.pos.y
-            );
-        }
-
-        println!("...");
-
-        for (i, &node_idx) in node_indices.iter().skip(95).enumerate() {
-            let node = graph.node_weight(node_idx).unwrap();
-            println!(
-                "Node {}: width={}, pos=({}, {})",
-                i + 96,
-                node.size.0,
-                node.pos.x,
-                node.pos.y
-            );
-        }
-
-        // Run the layout algorithm
-        println!("=== About to call layout_graph ===");
-        info!(
-            "Calling layout_graph with {} nodes and {} edges",
-            graph.node_count(),
-            graph.edge_count()
+        let external_target = NodeIndex::new(999);
+        // Adjacent to its boundary's own column (x=1), on a distinct row from `n2` (also at
+        // x=2) - a real Sugiyama layering would never place a wormhole node's only edge more
+        // than one rank away from its boundary without inserting dummy vertices to fill the
+        // gap, so this mirrors what `make_rectilinear` actually receives in production.
+        let wormhole = graph.add_node(LayoutNode::new(
+            NodeRole::Wormhole(external_target),
+            LocalPos::new_xy(2, 1),
+            (1, 1),
+            Some(2),
+        ));
+        graph.add_edge(
+            n1,
+            wormhole,
+            LayoutEdge::new(domain_edge(NodeIndex::new(101), external_target)),
         );
-        let result = make_rectilinear(&mut graph, 1.0);
-        println!("=== layout_graph call completed ===");
 
-        match result {
-            Ok(()) => {
-                println!("Layout algorithm completed successfully");
-                println!(
-                    "Final graph has {} nodes and {} edges",
+        make_rectilinear(&mut graph).expect("should route the graph");
+
+        let wormhole_count = graph
+            .node_weights()
+            .filter(
+                |node| matches!(node.role, NodeRole::Wormhole(target) if target == external_target),
+            )
+            .count();
+        assert_eq!(
+            wormhole_count, 1,
+            "a real wormhole node must survive routing as exactly one node"
+        );
+    }
+
+    /// A wormhole door collapsing several off-window neighbors (see
+    /// `crawl::neighborhood`'s wormhole-door collapsing) carries every one of them on its
+    /// edge's bundle from crawl time onward - `make_rectilinear` must not lose any of them.
+    #[test]
+    fn test_make_rectilinear_keeps_a_wormhole_edges_full_bundle() {
+        let mut graph = StableGraph::<LayoutNode, LayoutEdge, Undirected>::default();
+
+        let d0 = LayoutNode::data(NodeIndex::new(100), LocalPos::new_xy(0, 0), (1, 1), Some(0));
+        let d1 = LayoutNode::data(NodeIndex::new(101), LocalPos::new_xy(1, 0), (1, 1), Some(1));
+        let d2 = LayoutNode::data(NodeIndex::new(102), LocalPos::new_xy(2, 0), (1, 1), Some(2));
+        let n0 = graph.add_node(d0);
+        let n1 = graph.add_node(d1);
+        let n2 = graph.add_node(d2);
+        graph.add_edge(
+            n0,
+            n1,
+            LayoutEdge::new(domain_edge(NodeIndex::new(100), NodeIndex::new(101))),
+        );
+        graph.add_edge(
+            n1,
+            n2,
+            LayoutEdge::new(domain_edge(NodeIndex::new(101), NodeIndex::new(102))),
+        );
+
+        let boundary = NodeIndex::new(101);
+        let chosen_target = NodeIndex::new(201);
+        let all_collapsed = [
+            NodeIndex::new(201),
+            NodeIndex::new(202),
+            NodeIndex::new(203),
+        ];
+        let bundle: Vec<PortedEdge<NodeIndex>> = all_collapsed
+            .iter()
+            .map(|&target| domain_edge(boundary, target))
+            .collect();
+        let wormhole = graph.add_node(LayoutNode::new(
+            NodeRole::Wormhole(chosen_target),
+            LocalPos::new_xy(2, 1),
+            (1, 1),
+            Some(2),
+        ));
+        graph.add_edge(
+            n1,
+            wormhole,
+            LayoutEdge {
+                bundle: bundle.clone(),
+                in_layer_side: None,
+            },
+        );
+
+        make_rectilinear(&mut graph).expect("should route the graph");
+
+        let stub_index = graph
+            .node_indices()
+            .find(|&index| {
+                matches!(graph[index].role, NodeRole::Wormhole(target) if target == chosen_target)
+            })
+            .expect("should retain the wormhole node");
+        let edge_index = graph
+            .edges(stub_index)
+            .next()
+            .expect("should give a wormhole exactly one neighbor")
+            .id();
+        let result_bundle = &graph[edge_index].bundle;
+
+        for pair in &bundle {
+            assert!(
+                result_bundle.contains(pair),
+                "bundle {result_bundle:?} should contain every collapsed domain edge, missing {pair:?}"
+            );
+        }
+    }
+
+    mod in_layer_edges {
+        use petgraph::algo::has_path_connecting;
+
+        use super::*;
+
+        type TestGraph = StableGraph<LayoutNode, LayoutEdge, Undirected>;
+
+        fn data(graph: &mut TestGraph, domain: usize, x: i64, y: i64) -> NodeIndex {
+            graph.add_node(LayoutNode::data(
+                NodeIndex::new(domain),
+                LocalPos::new_xy(x, y),
+                (1, 1),
+                Some(x as i32),
+            ))
+        }
+
+        fn bend(graph: &mut TestGraph, x: i64, y: i64) -> NodeIndex {
+            graph.add_node(LayoutNode::new(
+                NodeRole::Routing,
+                LocalPos::new_xy(x, y),
+                (1, 1),
+                Some(x as i32),
+            ))
+        }
+
+        fn join(graph: &mut TestGraph, anchor: NodeIndex, bend: NodeIndex, side: NodeSide) {
+            let mut edge = LayoutEdge::new(domain_edge(NodeIndex::new(1), NodeIndex::new(2)));
+            edge.in_layer_side = Some(side);
+            graph.add_edge(anchor, bend, edge);
+        }
+
+        fn data_node(graph: &TestGraph, domain: usize) -> NodeIndex {
+            graph
+                .node_indices()
+                .find(|&index| graph[index].role == NodeRole::Data(NodeIndex::new(domain)))
+                .expect("should keep the data node")
+        }
+
+        #[test]
+        fn test_west_bend_on_the_first_layer_is_routed_in_front_of_it() {
+            let mut graph = TestGraph::default();
+            let anchor = data(&mut graph, 1, 0, 1);
+            let bend_node = bend(&mut graph, 0, 0);
+            let target = data(&mut graph, 2, 1, 0);
+            join(&mut graph, anchor, bend_node, NodeSide::West);
+            graph.add_edge(
+                bend_node,
+                target,
+                LayoutEdge::new(domain_edge(NodeIndex::new(1), NodeIndex::new(2))),
+            );
+
+            make_rectilinear(&mut graph).expect("should route the graph");
+
+            let anchor = data_node(&graph, 1);
+            let target = data_node(&graph, 2);
+            assert!(has_path_connecting(&graph, anchor, target, None));
+            let lane_x = graph
+                .node_weights()
+                .filter(|node| matches!(node.role, NodeRole::Routing))
+                .map(|node| node.pos.x)
+                .min()
+                .expect("should have routing nodes");
+            assert!(lane_x < graph[anchor].pos.x);
+        }
+
+        #[test]
+        fn test_west_bend_lane_meets_its_anchor_on_the_anchors_row() {
+            // Rows that start above zero: the lane must still land on the anchor's own row, and
+            // every edge of it must carry its domain edge.
+            let mut graph = TestGraph::default();
+            let anchor = data(&mut graph, 1, 0, 3);
+            let bend_node = bend(&mut graph, 0, 5);
+            let target = data(&mut graph, 2, 1, 5);
+            join(&mut graph, anchor, bend_node, NodeSide::West);
+            graph.add_edge(
+                bend_node,
+                target,
+                LayoutEdge::new(domain_edge(NodeIndex::new(1), NodeIndex::new(2))),
+            );
+
+            make_rectilinear(&mut graph).expect("should route the graph");
+
+            let anchor = data_node(&graph, 1);
+            let anchor_row = graph[anchor].pos.y;
+            let beside_anchor = graph.neighbors(anchor).next().expect("should have a lane");
+            assert_eq!(graph[beside_anchor].pos.y, anchor_row);
+            assert!(graph.edge_weights().all(|edge| !edge.bundle.is_empty()));
+        }
+
+        #[test]
+        fn test_east_bend_on_the_last_layer_is_routed_behind_it() {
+            let mut graph = TestGraph::default();
+            let source = data(&mut graph, 1, 0, 0);
+            let bend_node = bend(&mut graph, 1, 0);
+            let anchor = data(&mut graph, 2, 1, 1);
+            join(&mut graph, anchor, bend_node, NodeSide::East);
+            graph.add_edge(
+                source,
+                bend_node,
+                LayoutEdge::new(domain_edge(NodeIndex::new(1), NodeIndex::new(2))),
+            );
+
+            make_rectilinear(&mut graph).expect("should route the graph");
+
+            let source = data_node(&graph, 1);
+            let anchor = data_node(&graph, 2);
+            assert!(has_path_connecting(&graph, source, anchor, None));
+            let lane_x = graph
+                .node_weights()
+                .filter(|node| matches!(node.role, NodeRole::Routing))
+                .map(|node| node.pos.x)
+                .max()
+                .expect("should have routing nodes");
+            assert!(lane_x > graph[anchor].pos.x);
+        }
+
+        #[test]
+        fn test_bend_joins_the_net_of_its_anchor() {
+            let mut graph = TestGraph::default();
+            let source = data(&mut graph, 1, 0, 0);
+            let anchor = data(&mut graph, 2, 1, 1);
+            let bend_node = bend(&mut graph, 1, 0);
+            let target = data(&mut graph, 3, 2, 0);
+            graph.add_edge(
+                source,
+                anchor,
+                LayoutEdge::new(domain_edge(NodeIndex::new(1), NodeIndex::new(2))),
+            );
+            join(&mut graph, anchor, bend_node, NodeSide::West);
+            graph.add_edge(
+                bend_node,
+                target,
+                LayoutEdge::new(domain_edge(NodeIndex::new(2), NodeIndex::new(3))),
+            );
+
+            make_rectilinear(&mut graph).expect("should route the graph");
+
+            let anchor = data_node(&graph, 2);
+            let target = data_node(&graph, 3);
+            assert!(has_path_connecting(&graph, anchor, target, None));
+            assert!(has_path_connecting(
+                &graph,
+                data_node(&graph, 1),
+                anchor,
+                None
+            ));
+        }
+
+        #[test]
+        fn test_self_edge_bend_is_one_node_reached_from_both_sides() {
+            let mut graph = TestGraph::default();
+            let source = data(&mut graph, 1, 0, 1);
+            let anchor = data(&mut graph, 2, 1, 1);
+            let bend_node = bend(&mut graph, 1, 0);
+            let target = data(&mut graph, 3, 2, 1);
+            graph.add_edge(
+                source,
+                anchor,
+                LayoutEdge::new(domain_edge(NodeIndex::new(1), NodeIndex::new(2))),
+            );
+            graph.add_edge(
+                anchor,
+                target,
+                LayoutEdge::new(domain_edge(NodeIndex::new(2), NodeIndex::new(3))),
+            );
+            join(&mut graph, anchor, bend_node, NodeSide::West);
+            join(&mut graph, anchor, bend_node, NodeSide::East);
+
+            make_rectilinear(&mut graph).expect("should route the graph");
+
+            // The bend sits between two collinear lane segments, so simplification may merge it
+            // away; what must remain is a lane on each side of the node, joined around it.
+            let anchor = data_node(&graph, 2);
+            let anchor_x = graph[anchor].pos.x;
+            let lane_nodes = |west: bool| {
+                graph
+                    .node_indices()
+                    .filter(|&index| {
+                        matches!(graph[index].role, NodeRole::Routing)
+                            && (graph[index].pos.x < anchor_x) == west
+                            && graph[index].pos.x != anchor_x
+                    })
+                    .count()
+            };
+            assert!(lane_nodes(true) > 0 && lane_nodes(false) > 0);
+            // Each side's lane meets the edge that already arrives on that side at one junction.
+            assert!(
+                graph
+                    .neighbors(anchor)
+                    .all(|neighbor| graph.edges(neighbor).count() >= 3)
+            );
+            assert!(has_path_connecting(
+                &graph,
+                data_node(&graph, 1),
+                data_node(&graph, 3),
+                None
+            ));
+        }
+    }
+    mod opposite_directions {
+        use super::*;
+
+        type TestGraph = StableGraph<LayoutNode, LayoutEdge, Undirected>;
+
+        fn bundles(graph: &TestGraph) -> Vec<Vec<PortedEdge<NodeIndex>>> {
+            graph
+                .edge_weights()
+                .map(|edge| edge.bundle.clone())
+                .collect()
+        }
+
+        #[test]
+        fn test_anti_parallel_edges_between_adjacent_layers_get_a_lane_each() {
+            let mut graph = TestGraph::default();
+            let first = graph.add_node(LayoutNode::data(
+                NodeIndex::new(1),
+                LocalPos::new_xy(0, 0),
+                (1, 1),
+                Some(0),
+            ));
+            let second = graph.add_node(LayoutNode::data(
+                NodeIndex::new(2),
+                LocalPos::new_xy(1, 0),
+                (1, 1),
+                Some(1),
+            ));
+            let forward = domain_edge(NodeIndex::new(1), NodeIndex::new(2));
+            let backward = domain_edge(NodeIndex::new(2), NodeIndex::new(1));
+            graph.add_edge(
+                first,
+                second,
+                LayoutEdge {
+                    bundle: vec![forward, backward],
+                    in_layer_side: None,
+                },
+            );
+
+            make_rectilinear(&mut graph).expect("should route the graph");
+
+            let bundles = bundles(&graph);
+            assert!(
+                bundles.contains(&vec![forward]),
+                "the forward edge should have a lane of its own, got {bundles:?}"
+            );
+            assert!(
+                bundles.contains(&vec![backward]),
+                "the backward edge should have a lane of its own, got {bundles:?}"
+            );
+        }
+    }
+    mod hairpins {
+        use petgraph::algo::has_path_connecting;
+
+        use super::*;
+
+        type TestGraph = StableGraph<LayoutNode, LayoutEdge, Undirected>;
+
+        fn hairpin(side: NodeSide) -> PortedEdge<NodeIndex> {
+            let node = NodeIndex::new(1);
+            PortedEdge::new(node, node, EdgePorts::new(side, side))
+        }
+
+        fn hairpin_graph(side: NodeSide) -> TestGraph {
+            let mut graph = TestGraph::default();
+            let node = graph.add_node(LayoutNode::data(
+                NodeIndex::new(1),
+                LocalPos::new_xy(0, 0),
+                (1, 1),
+                Some(0),
+            ));
+            let mut edge = LayoutEdge::new(hairpin(side));
+            edge.in_layer_side = Some(side);
+            graph.add_edge(node, node, edge);
+            graph
+        }
+
+        #[test]
+        fn test_hairpin_is_a_closed_lane_beside_its_node_on_its_side() {
+            for (side, east) in [(NodeSide::East, true), (NodeSide::West, false)] {
+                let mut graph = hairpin_graph(side);
+
+                make_rectilinear(&mut graph).expect("should route the graph");
+
+                let node = graph
+                    .node_indices()
+                    .find(|&index| matches!(graph[index].role, NodeRole::Data(_)))
+                    .expect("should keep the node");
+                let node_x = graph[node].pos.x;
+                assert!(
+                    graph
+                        .node_indices()
+                        .all(|index| has_path_connecting(&graph, node, index, None))
+                );
+                assert!(
+                    graph.edge_count() >= graph.node_count(),
+                    "the lane should close into a loop, got {} nodes and {} edges",
                     graph.node_count(),
                     graph.edge_count()
                 );
-
-                // Print some statistics about the final layout
-                let x_positions: Vec<i64> = graph.node_weights().map(|node| node.pos.x).collect();
-
-                let min_x = x_positions.iter().min().unwrap_or(&0);
-                let max_x = x_positions.iter().max().unwrap_or(&0);
-
-                println!(
-                    "Layout spans from x={} to x={} (width={})",
-                    min_x,
-                    max_x,
-                    max_x - min_x
+                assert!(
+                    graph
+                        .node_indices()
+                        .filter(|&index| index != node)
+                        .all(|index| (graph[index].pos.x > node_x) == east),
+                    "the lane should lie on the {side:?} side"
                 );
-
-                // Verify that original data nodes are still present
-                let data_node_count = graph
-                    .node_weights()
-                    .filter(|node| matches!(node.role, NodeRole::Data(_)))
-                    .count();
-
-                assert_eq!(
-                    data_node_count, 100,
-                    "All 100 data nodes should be preserved"
+                let label = hairpin(side);
+                assert!(
+                    graph
+                        .edge_weights()
+                        .any(|edge| edge.bundle.contains(&label)),
+                    "the loop's edges should carry the self edge"
                 );
-
-                // Check that routing nodes were added if needed
-                let routing_node_count = graph
-                    .node_weights()
-                    .filter(|node| matches!(node.role, NodeRole::Routing))
-                    .count();
-
-                println!(
-                    "Added {} routing nodes for edge routing",
-                    routing_node_count
-                );
-            }
-            Err(e) => {
-                panic!("Layout algorithm failed: {:?}", e);
             }
         }
     }

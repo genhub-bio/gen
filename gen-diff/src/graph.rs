@@ -93,7 +93,7 @@ use std::collections::{HashMap, HashSet};
 
 use gen_core::{
     DoltHashId, HashId, NO_CHROMOSOME_INDEX, PATH_END_NODE_ID, PATH_START_NODE_ID,
-    PRESERVE_EDIT_SITE_CHROMOSOME_INDEX, Strand, is_terminal,
+    PRESERVE_EDIT_SITE_CHROMOSOME_INDEX, RESOLVED_JUNCTION_CHROMOSOME_INDEX, Strand, is_terminal,
 };
 use gen_graph::{GenGraph, GraphEdge, GraphNode};
 use gen_models::{
@@ -1044,7 +1044,9 @@ pub(crate) fn build_diff_input_graph(
         // Edit-site marker edges preserve coordinates for later graph
         // operations. They are not path choices, so rendering them as diff
         // edges makes inserted/deleted sequence look unchanged.
-        if augmented_edge.chromosome_index == PRESERVE_EDIT_SITE_CHROMOSOME_INDEX {
+        if augmented_edge.chromosome_index == PRESERVE_EDIT_SITE_CHROMOSOME_INDEX
+            || augmented_edge.chromosome_index == RESOLVED_JUNCTION_CHROMOSOME_INDEX
+        {
             continue;
         }
         let source_node = blocks_by_end

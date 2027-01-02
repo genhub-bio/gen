@@ -19,12 +19,16 @@ jobs:
             manylinux: quay.io/pypa/manylinux_2_28_aarch64:latest
 
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         id: setup-python
         with:
           python-version: "3.11"
       - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          # Linux builds cache compilation inside the manylinux container.
+          # The host cache's post-job Cargo command cannot use that sccache.
+          cache: ${{ runner.os != 'Linux' }}
       - name: Install capnp (macOS)
         if: runner.os == 'macOS'
         run: brew install capnp
@@ -172,7 +176,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           gh release upload "$env:TAG" "gen-python/target/wheels/*.whl"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: wheels-${{ matrix.os }}
           path: gen-python/target/wheels/*.whl
@@ -188,10 +192,10 @@ jobs:
         python-version: ["3.12", "3.13", "3.14"]
 
     steps:
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: wheels-${{ matrix.os }}
           path: wheelhouse

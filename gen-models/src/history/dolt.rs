@@ -617,6 +617,11 @@ pub fn reset_hard(conn: &GraphConnection, target: &str) -> SqlResult<()> {
     run_history_statement(conn, "SELECT dolt_reset('--hard', ?1)", &[&target])
 }
 
+/// Moves the branch tip while retaining the current working set.
+pub fn reset_soft(conn: &GraphConnection, target: &str) -> SqlResult<()> {
+    run_history_statement(conn, "SELECT dolt_reset('--soft', ?1)", &[&target])
+}
+
 pub fn add_remote(conn: &GraphConnection, remote_name: &str, remote_url: &str) -> SqlResult<()> {
     run_history_statement(
         conn,
@@ -781,6 +786,65 @@ pub fn is_ancestor(
         [ancestor_hash, descendant_hash],
         |row| row.get(0),
     )
+}
+
+/// Returns whether the ancestor is on the descendant's first-parent chain, including equality.
+pub fn is_first_parent_ancestor(
+    conn: &GraphConnection,
+    ancestor_hash: &DoltHashId,
+    descendant_hash: &DoltHashId,
+) -> SqlResult<bool> {
+    conn.query_row(
+        "WITH RECURSIVE ancestry(commit_hash) AS ( \
+             SELECT ?2 \
+             UNION ALL \
+             SELECT parents.parent_hash \
+             FROM ancestry \
+             JOIN dolt_commit_ancestors AS parents \
+               ON parents.commit_hash = ancestry.commit_hash \
+              AND parents.parent_index = 0 \
+             WHERE parents.parent_hash IS NOT NULL AND ancestry.commit_hash <> ?1 \
+         ) \
+         SELECT EXISTS(SELECT 1 FROM ancestry WHERE commit_hash = ?1)",
+        [ancestor_hash, descendant_hash],
+        |row| row.get(0),
+    )
+}
+
+/// Finds the nearest commit on the destination's first-parent chain reachable from the checkpoint.
+/// Asset ranges must start on that chain, even when the checkpoint includes a merge.
+pub fn shared_asset_checkpoint(
+    conn: &GraphConnection,
+    checkpoint: &DoltHashId,
+    destination: &DoltHashId,
+) -> SqlResult<Option<DoltHashId>> {
+    // Ordinary pushes only need to walk back as far as the previous push.
+    if is_first_parent_ancestor(conn, checkpoint, destination)? {
+        return Ok(Some(*checkpoint));
+    }
+
+    conn.query_row(
+        "WITH RECURSIVE published(commit_hash) AS ( \
+             SELECT ?1 WHERE EXISTS(SELECT 1 FROM dolt_commit_ancestors WHERE commit_hash = ?1) \
+             UNION \
+             SELECT parents.parent_hash \
+             FROM published \
+             JOIN dolt_commit_ancestors AS parents ON parents.commit_hash = published.commit_hash \
+             WHERE parents.parent_hash IS NOT NULL \
+         ), destination(commit_hash, depth) AS ( \
+             SELECT ?2, 0 \
+             UNION ALL \
+             SELECT parents.parent_hash, destination.depth + 1 \
+             FROM destination \
+             JOIN dolt_commit_ancestors AS parents ON parents.commit_hash = destination.commit_hash \
+             WHERE parents.parent_index = 0 AND parents.parent_hash IS NOT NULL \
+         ) \
+         SELECT destination.commit_hash FROM destination \
+         JOIN published USING (commit_hash) ORDER BY destination.depth LIMIT 1",
+        [checkpoint, destination],
+        |row| row.get(0),
+    )
+    .optional()
 }
 
 pub fn merge_base(
@@ -1141,7 +1205,7 @@ mod tests {
         get_branch, hash_of, is_ancestor, is_current_branch_dirty, log_entries,
         log_entries_for_hashes, log_entries_for_revision, merge, merge_base, remote_rows,
         remove_remote, reset_hard, search_branch_names, set_commit_author_email,
-        set_commit_author_name, status_rows,
+        set_commit_author_name, shared_asset_checkpoint, status_rows,
     };
     use crate::{
         annotations::{AnnotationFileChecksumOverrides, add_annotation_file},
@@ -1432,6 +1496,19 @@ mod tests {
             .current_head()
             .expect("should query merged head")
             .expect("should create a merge commit");
+        for (checkpoint, destination, expected) in [
+            (merge_commit, merge_commit, Some(merge_commit)),
+            (main_commit, merge_commit, Some(main_commit)),
+            (feature_commit, merge_commit, Some(base_commit)),
+            (merge_commit, feature_commit, Some(feature_commit)),
+            (DoltHashId::default(), merge_commit, None),
+        ] {
+            assert_eq!(
+                shared_asset_checkpoint(&conn, &checkpoint, &destination)
+                    .expect("should resolve the shared asset checkpoint"),
+                expected
+            );
+        }
         let entries = history_store.log(None).expect("should load merged history");
         let parent_for = |commit_hash| {
             entries
@@ -2579,7 +2656,7 @@ mod tests {
         let conn = context.graph().conn();
         let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures/simple.gff");
 
-        add_annotation_file(
+        let operation_summary = add_annotation_file(
             &context,
             fixture_path.to_str().expect("should encode fixture path"),
             None,
@@ -2588,7 +2665,14 @@ mod tests {
             Some("annotation diff contract"),
             AnnotationFileChecksumOverrides::default(),
         )
-        .expect("should commit annotation-file asset refs");
+        .expect("should record annotation-file asset refs");
+        let annotation_commit = commit_all(conn, &operation_summary.summary)
+            .expect("should commit annotation-file asset refs");
+        assert_eq!(
+            DoltHistoryStore::new(conn).current_head().unwrap(),
+            Some(annotation_commit),
+            "the caller should advance history for the recorded annotation metadata"
+        );
 
         let mut log_statement = conn
             .prepare(

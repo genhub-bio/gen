@@ -1,4 +1,6 @@
 use r#gen::graphs::combinatorial_library::SequencePart;
+use gen_core::Strand;
+use gen_models::sequence::reverse_complement;
 use pyo3::{
     exceptions::{PyIndexError, PyTypeError, PyValueError},
     prelude::*,
@@ -10,23 +12,38 @@ use pyo3_stub_gen::derive::{gen_stub_pyclass, gen_stub_pymethods};
 
 /// A DNA, RNA or protein sequence, with an optional name.
 ///
-/// `SequenceGraph.all_sequences()` yields these, and combinatorial libraries are built from named
-/// ones. `str(sequence)` is just the bases, and it compares, hashes, slices and measures like that
-/// string.
+/// `SequenceGraph.all_sequences` returns these, and
+/// combinatorial libraries are built from named ones with `Repository.import_library`. A `Sequence`
+/// behaves like the string of its bases: ``str(sequence)`` gives them, and it compares, sorts,
+/// hashes, slices and has a length like that string. Comparisons and hashes use only the bases.
+/// Slices keep the strand and drop the name.
+///
+/// Parameters
+/// ----------
+/// name : str or None
+///     Name of the sequence, such as a part name, or ``None``.
+/// sequence : str
+///     The bases.
+///
+/// Examples
+/// --------
+/// >>> promoter = gen.Sequence("pTet", "TCCCTATCAGTGATAGAGA")
+/// >>> len(promoter), promoter[:5]
+/// (19, Sequence("TCCCT"))
+/// >>> promoter == "TCCCTATCAGTGATAGAGA"
+/// True
 #[gen_stub_pyclass]
 #[pyclass(name = "Sequence", from_py_object)]
 #[derive(Clone)]
 pub struct PySequence {
     pub name: Option<String>,
     pub sequence: String,
+    pub strand: Strand,
 }
 
 impl PySequence {
     pub fn unnamed(sequence: String) -> Self {
-        PySequence {
-            name: None,
-            sequence,
-        }
+        Self::new(None, sequence)
     }
 
     /// The library part this sequence stands for, which needs a name to appear in the graph.
@@ -55,23 +72,69 @@ pub fn library_parts(columns: &[Vec<PySequence>]) -> PyResult<Vec<Vec<SequencePa
 #[gen_stub_pymethods]
 #[pymethods]
 impl PySequence {
-    /// A named sequence, such as one option for a column of a combinatorial library.
+    /// A sequence with a name, such as one part of a combinatorial library.
     #[new]
     #[pyo3(signature = (name, sequence))]
     fn new(name: Option<String>, sequence: String) -> Self {
-        PySequence { name, sequence }
+        Self {
+            name,
+            sequence,
+            strand: Strand::Forward,
+        }
     }
 
-    /// Name of this sequence, or `None` when it has none.
+    /// Name of this sequence, or ``None``.
     #[getter]
     fn name(&self) -> Option<&str> {
         self.name.as_deref()
     }
 
-    /// The bases of this sequence as a string.
+    /// The bases of this sequence, as a string.
     #[getter]
     fn sequence(&self) -> &str {
         &self.sequence
+    }
+
+    /// Reading direction of the original part, initially ``"+"`` and ``"-"`` after reversal.
+    #[getter]
+    fn strand(&self) -> String {
+        self.strand.to_string()
+    }
+
+    /// Return a new sequence with the same name, reverse-complemented DNA and opposite strand.
+    ///
+    /// Preserves the case of each base and accepts all IUPAC DNA ambiguity codes.
+    /// Raises `ValueError` for uracil or any other character outside that alphabet.
+    /// Since `Sequence` has no molecule type, text made of DNA codes is always read as DNA.
+    ///
+    /// Examples
+    /// --------
+    /// >>> part = gen.Sequence("first", "AaG").reverse_complement()
+    /// >>> part.name, part.sequence, part.strand
+    /// ('first', 'CtT', '-')
+    fn reverse_complement(&self) -> PyResult<PySequence> {
+        let bases = self.sequence.as_bytes();
+        if !bases
+            .iter()
+            .all(|base| b"ACGTRYSWKMBDHVN".contains(&base.to_ascii_uppercase()))
+        {
+            return Err(PyValueError::new_err(
+                "reverse_complement requires IUPAC DNA bases (ACGTRYSWKMBDHVN)",
+            ));
+        }
+        // The helper normalizes to uppercase. Keep case here so reversing twice
+        // restores the exact Python sequence.
+        let mut sequence = reverse_complement(bases);
+        for (base, original) in sequence.iter_mut().zip(bases.iter().rev()) {
+            if original.is_ascii_lowercase() {
+                base.make_ascii_lowercase();
+            }
+        }
+        Ok(Self {
+            name: self.name.clone(),
+            sequence: String::from_utf8(sequence).expect("should contain only IUPAC DNA bases"),
+            strand: self.strand.complement(),
+        })
     }
 
     fn __str__(&self) -> &str {
@@ -94,8 +157,7 @@ impl PySequence {
         PyString::new(python, &self.sequence).hash()
     }
 
-    /// Compares by bases with another `Sequence` or a `str`, so sequences sort and match like the
-    /// strings they read as; the name is not compared.
+    /// Compare the bases with another `Sequence` or a string; the name is not compared.
     fn __richcmp__(&self, other: &Bound<'_, PyAny>, operator: CompareOp) -> PyResult<bool> {
         let other_bases = if let Ok(other) = other.extract::<PyRef<PySequence>>() {
             other.sequence.clone()
@@ -117,7 +179,7 @@ impl PySequence {
         self.sequence.contains(needle)
     }
 
-    /// Index a single base as a string, or slice a sub-`Sequence` with a step of 1.
+    /// One base as a string, or a slice as a `Sequence`. Slices take a step of 1 only.
     fn __getitem__(&self, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let python = key.py();
         let length = self.sequence.len() as isize;
@@ -132,7 +194,12 @@ impl PySequence {
                 .sequence
                 .get(start..stop)
                 .ok_or_else(|| PyValueError::new_err("Sequence is not plain ASCII text"))?;
-            return Py::new(python, PySequence::unnamed(part.to_string())).map(Py::into_any);
+            let slice = Self {
+                name: None,
+                sequence: part.to_string(),
+                strand: self.strand,
+            };
+            return Py::new(python, slice).map(Py::into_any);
         }
         let index = key.extract::<isize>()?;
         let offset = if index < 0 { length + index } else { index };

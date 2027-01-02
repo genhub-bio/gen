@@ -1,7 +1,6 @@
 # Gen CLI (fallback)
 
-Use this reference when the task is a command someone will type in a terminal, or when the
-agent cannot or will not use Python. Python is the default for scripted and multi-step work
+Use this reference for shell commands, CLI-only features or when Python is unavailable. Python is the default for scripted and multi-step work
 (see `SKILL.md`): it keeps loci and positions between steps, while the CLI makes you pass
 coordinates by hand. Both operate on the same `.gen` workspace.
 
@@ -9,24 +8,28 @@ coordinates by hand. Both operate on the same `.gen` workspace.
 
 | CLI | Python |
 |---|---|
-| `gen init`, `gen clone` | `gen.Repository(path)`, `gen.clone()` |
-| `gen import ...` | `repo.import_fasta/genbank/gfa/sequence/library*` |
-| `gen update ...` | `repo.update_with_*`, `graph.replace/insert/delete` |
-| `gen export ...` | `graph.export_fasta/genbank/gfa` |
-| `gen derive subgraph` / `chunks` | `graph.subgraph()` / `graph.chunks()` |
-| `gen make-stitch` | `repo.stitch()` |
-| `gen add-annotation` / `add-annotation-file` | `graph.add_annotation()` / `repo.import_annotations()` |
-| `gen add-reference-aliases` | `repo.add_reference_alias()` |
-| `gen search`, `build-index`, `clear-index` | `graph.search()`, `repo.build_index()`, `clear_index()` |
-| `gen view` | `graph.plot()` |
-| `gen branch`, `checkout`, `merge`, `reset`, `apply`, `operations` | `repo.create_branch/checkout/merge/reset/apply`, `get_operations()` |
-| `gen remote`, `push`, `pull`, `fetch` | `repo.add_remote/push/pull/fetch` |
-| `gen translate --bed/--gff` (coordinates) | annotation import resolves automatically; `position.on(graph)` for explicit moves |
+| `gen init`, `gen clone` | `gen.Repository(path)`, `gen.clone(url, path)` |
+| `gen import fasta`, `genbank`, `gfa`, `library` | `repo.import_fasta`, `repo.import_genbank`, `repo.import_gfa`, `repo.import_library_files` |
+| `gen update` from files | See [files.md](files.md) for the five file update methods |
+| `gen update sequence` | `sample.copy` then `graph.replace` in one transaction |
+| `gen update library` | [Import the library](assembly.md#replace-a-span-or-insert-a-library) with `repo.import_library_files`, then use `graph.add_subgraph` to keep existing routes or `graph.splice` to replace the interval. |
+| `gen export fasta`, `genbank`, `gfa` | `graph.export_fasta`, `graph.export_genbank`, `graph.export_gfa` write the sample |
+| `gen derive subgraph` / `chunks` | `graph.subgraph` / `graph.chunks` (see [assembly.md](assembly.md) for explicit naming) |
+| `gen make-stitch` | `repo.stitch` |
+| `gen add-annotation` / `add-annotation-file` | `graph.add_annotation` / `repo.import_annotations` |
+| `gen add-file`, `gen add-reference-aliases` | `repo.add_file`, `repo.add_reference_alias` |
+| `gen list-samples`, `gen list-graphs`, `gen get-sequence` | `repo.samples`, `repo.get_sequence_graphs`, `graph.region(region).sequence` |
+| `gen search`, `build-index`, `clear-index` | `repo.search`, `repo.build_index`, `repo.clear_index` |
+| `gen view` | `graph.plot` or `sample.plot` |
+| `gen branch --list` | `repo.branches` lists branch objects. Read `repo.current_branch` for the checkout. |
+| `gen branch --create`, `gen branch --checkout`, `merge`, `reset`, `apply`, `operations` | `repo.create_branch`, `repo.checkout` (branches only), `repo.merge`, `repo.reset`, `repo.apply`, `repo.get_operations` |
+| `gen remote`, `push`, `pull`, `fetch` | `repo.add_remote`, `repo.push`, `repo.pull`, `repo.fetch` |
 
 ## CLI-only operations
 
 | Operation | Command |
 |---|---|
+| map BED or GFF coordinates to graph nodes | `gen translate --bed` or `--gff`. Python’s `graph.translate` produces a protein, and `position.on(graph)` reattaches an address. |
 | compare two revisions or samples | `gen diff`, `gen view-diff` |
 | create, apply or inspect a patch | `gen patch-create`, `gen patch-apply`, `gen patch-view` |
 | turn a GAF replacement CSV into FASTA | `gen transform --format-csv-for-gaf` |
@@ -35,7 +38,9 @@ coordinates by hand. Both operate on the same `.gen` workspace.
 Python resolves relative file paths against the current working directory. The CLI's handling
 of relative paths may differ, so use absolute paths when mixing the two.
 
-Run `gen <command> --help` before presenting a command sequence.
+Run `gen <command> --help` before presenting a command sequence. The recipes below
+are independent examples. Each CLI invocation runs in its own process. For several
+changes that must commit or roll back together, use a Python transaction.
 
 ## Core approach
 
@@ -64,7 +69,7 @@ If `gen` is installed in the user's environment, verify command syntax with `gen
 
 1. Establish repository defaults:
    - Use `gen init` when there is no `.gen` directory.
-   - Use `gen defaults --collection <collection>` to avoid repeating `--name`.
+   - Use `gen defaults --collection <collection>` to avoid repeating `--collection`.
    - Use `gen operations` before and after meaningful edits so the user can audit changes.
 
 2. Import biological context:
@@ -95,7 +100,6 @@ If `gen` is installed in the user's environment, verify command syntax with `gen
 - Inspect annotations after GenBank imports/updates and mention whether feature coordinates may need propagation or manual review.
 - Check junction sequences for cloning scars, restriction sites, homology arms, overhangs, or unwanted motifs.
 - For primer ordering, derive candidate binding regions from exported or extracted sequence, then state that final primer Tm, secondary structure, dimers, off-targets, vendor limits, and assembly chemistry must be checked with appropriate primer-design tools.
-
 
 ## Current CLI Shape
 
@@ -133,16 +137,15 @@ gen import fasta reference.fa --reference ref
 gen import fasta construct.fa --sample design-a
 gen import genbank plasmid.gb --reference pbackbone
 gen import genbank annotated.gb --sample clone-1 --annotation-group clone-1-features
-gen import genbank annotated.gb --sample clone-1 --no-annotations
+gen import genbank annotated.gb --sample clone-2 --no-annotations
 gen import gfa library.gfa --sample pooled-library
 gen import library promoter-rbs-library parts.fa design.csv --sample library-design
 ```
 
 Useful flags:
 
-- `-n, --name <collection>`: override the default collection.
-- `--shallow` on FASTA import: store filename instead of sequence.
-- `--index <path>` on FASTA import (requires `--shallow`, repeatable): attach an index file for the shallow-referenced FASTA asset.
+- `-c, --collection <collection>` overrides the default collection.
+- `--fai <path>` supplies a FASTA index. `--gzi <path>` supplies a BGZF index and requires BGZF compression. Pass both for indexed remote BGZF access.
 - `--annotation-group <name>` on GenBank import: control imported annotation group name.
 
 ## Listing, Viewing, Searching, And Extracting
@@ -152,6 +155,7 @@ gen list-samples
 gen list-graphs --sample ref
 gen view <graph-name> --sample ref
 gen view <graph-name> --sample ref --full
+gen view <graph-name> --sample ref --png plot.png    # image file, no terminal needed
 gen get-sequence --sample ref --graph chr1 --start 100 --end 160
 gen get-sequence --sample ref --region chr1:100-160
 gen search ATGCGTACGTAG --sample ref
@@ -174,7 +178,7 @@ Explicit sequence replacement or insertion:
 
 ```sh
 gen update sequence ATCGATCG --sample ref --new-sample edited --region-name chr1:3-5
-gen update fasta insert.fa --sample ref --new-sample edited --region-name chr1:3-5
+gen update fasta insert.fa --sample ref --new-sample from-file --region-name chr1:3-5
 ```
 
 For pure insertion, use an empty or zero-length interval only if the underlying region parser and command help confirm support. Otherwise state the intended replacement interval explicitly.
@@ -189,20 +193,30 @@ gen update genbank edited.gb --sample ref --create-missing
 Variant application:
 
 ```sh
-gen update vcf variants.vcf --sample sample-a --genotype 0/1
-gen update vcf variants.vcf --parent-samples ref --sample sample-a
-gen update vcf variants.vcf --parent-samples ref,sample-a --inplace
+# Use the genotype columns in the VCF.
+gen update vcf variants.vcf --parent-samples ref
+# For a file without genotypes, specify the output sample and a fixed genotype.
+gen update vcf calls.vcf --parent-samples ref --sample sample-a --genotype 0/1
 ```
+
+`--sample` alone does not filter VCF columns. See [files.md](files.md) for sample handling.
 
 Graph/alignment updates:
 
 ```sh
-gen update gfa edited.gfa --sample ref --new-sample edited
-gen update gaf alignments.gaf --csv edits.csv --sample edited --parent-sample ref
+gen update gfa edited.gfa --sample ref --new-sample from-graph
 gen transform --format-csv-for-gaf edits.csv > edits.fa
+# After obtaining alignments.gaf for the exported flanks
+gen update gaf alignments.gaf --csv edits.csv --sample from-alignment --parent-sample ref
 ```
 
 ## Combinatorial Design
+
+For [molecular cloning plans](assembly.md#plan-a-library-assembly), inspect shared
+boundaries and compare the number of distinct sequences per piece in Python.
+
+For `gen import library` and `gen update library`, add `--merge-ends` to share common prefixes and suffixes
+at internal column boundaries. Each part keeps one annotation covering its entire route.
 
 Use `gen update library` when replacing a locus in a backbone with all combinations of parts.
 
@@ -210,11 +224,17 @@ Parts FASTA:
 
 ```fa
 >promoter_A
-TTGACA...
+AAAA
+>promoter_B
+CCCC
+>promoter_C
+GGGG
+>rbs_A
+ATAT
 >rbs_B
-AGGAGG...
+CGCG
 >payload
-ATG...
+TTTT
 ```
 
 Library CSV has no header. Each column is a slot; each non-empty cell is an option for that slot. Empty cells still need commas.
@@ -249,9 +269,9 @@ Useful audit commands:
 ```sh
 gen operations
 gen view-diff <from-ref> <to-ref>
-gen diff --sample1 ref --sample2 edited --gfa diff.gfa
+gen diff --query edited --base ref --gfa diff.gfa
 gen patch-create --name design-a.patch HEAD~1..HEAD
-gen patch-view design-a.patch
+gen patch-view design-a.patch.gz
 ```
 
 When summarizing, include:
@@ -280,7 +300,7 @@ Gen does not design primers by itself. Use it to produce exact template, insert,
 ```sh
 gen get-sequence --sample edited --region vector:80-140
 gen get-sequence --sample edited --region vector:520-580
-gen search CANDIDATE_PRIMER_SEQUENCE --sample edited
+gen search ATGCGTACGTAG --sample edited
 gen export fasta edited.fa --sample edited
 gen export genbank edited.gb --sample edited
 ```
@@ -298,7 +318,9 @@ The root crate reexports the major internal crates from `src/lib.rs`:
 
 - `gen::commands` for CLI command structs and execution paths.
 - `gen::imports`, `gen::updates`, and `gen::exports` for programmatic workflows.
-- `gen::annotations`, `gen::core`, `gen::graph`, `gen::models`, and optional `gen::diff` for lower-level automation.
-- `gen::get_connection`, `gen::get_operation_connection`, and `gen::track_database` for database setup.
+- `gen::annotations`, `gen::core`, `gen::graph` and the feature-gated `gen::models` and `gen::diff` for lower-level automation.
+- `gen::get_connection` for graph data and `gen::get_config_connection` for configuration.
 
 Use the CLI for ordinary user workflows. Use Rust APIs for scripts, tests, integrations, or when a user asks to build a new capability on top of Gen.
+
+Use [visualize.md](visualize.md) for Python plotting and the available detail levels.

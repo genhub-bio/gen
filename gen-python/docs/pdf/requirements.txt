@@ -1,0 +1,3 @@
+# Packages for the PDF build (`make -C gen-python docs-pdf`), on top of ../requirements.txt.
+# WeasyPrint needs the Pango library installed on the system, for example `brew install pango`.
+weasyprint==70.0

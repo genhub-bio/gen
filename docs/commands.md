@@ -1,3 +1,33 @@
+# Install skill
+
+Install the `gen-sequences` skill bundled with this version of Gen. The command
+works offline from any directory.
+
+```sh
+gen install skill
+gen install skill .claude/skills
+```
+
+Gen appends `gen-sequences` to the supplied skills directory. The default is
+`.agents/skills` in the current directory. The command prints the absolute path
+to the installed skill.
+
+The installed `SKILL.md` names the Gen version that supplied it and asks the
+agent to refresh that copy if `gen.__version__` differs. Gen keeps no registry
+of installations. To customize a copy, replace the refresh line with an
+instruction to leave the files alone. Explicitly reinstalling into the same
+directory overwrites bundled files, including local edits, and leaves other
+files in place.
+
+The Python API returns the absolute path as a `pathlib.Path`.
+
+```python
+import gen
+
+path = gen.install_skill()
+path = gen.install_skill(".claude/skills")
+```
+
 # Defaults
 
 This controls default choices for the `gen` command line
@@ -28,6 +58,40 @@ Metadata reading is off by default. Values are inferred as booleans (`true` or
 A later update replaces an existing value for the same sample and key. Only samples
 updated by the operation receive metadata; a fixed sample receives fields only from a
 matching header ID.
+
+# GenBank import
+
+`gen import genbank records.gb` reads the topology of each record from its
+`LOCUS` line. For circular records, the graph connects the last base to the
+first. The saved path still reads the sequence once in file order, so feature
+coordinates keep their original meaning.
+
+`gen update genbank records.gb --create-missing` uses the same rule for new
+graphs. It leaves the topology of existing graphs unchanged.
+
+# Library import
+
+Each column of the headerless layout CSV lists alternative names from the parts FASTA.
+Every path chooses one part per column.
+
+```sh
+gen import library cassette parts.fa layout.csv --sample designs --merge-ends
+```
+
+Use the same option when replacing a region in an existing sample. Sharing stays within the library.
+
+```sh
+gen update library --sample backbone --new-sample designs --region-name vector:106-539 --parts parts.fa --library layout.csv --merge-ends
+```
+
+By default, each part occupies a single block. With `--merge-ends`, the left column's
+common suffix and the right column's common prefix are each routed through the first
+alternative at that boundary. Original node IDs and all combinations are preserved.
+Fixed columns and the two outer ends stay intact. If sharing leaves an alternative
+with no middle, the import or update fails. Omit `--merge-ends` for that layout.
+
+Each part gets one annotation covering its entire sequence, including any shared
+blocks.
 
 # Sample metadata import
 
@@ -93,6 +157,28 @@ done when work after a given point is no longer desired and you wish to start at
 
 To reset the database to a given commit, run the command `gen reset commit_id`.
 
+# Squash
+
+This command collapses all commits back to the specified reference into a single
+one, similar to the git squash command.  For instance, `gen squash
+c1cd7e66273969b53c9e230792b949f6b155bcf5` squashes all the commits from the
+specified ref up to the current one.
+
+Alternatively, `gen squash 'HEAD~100' -m 'Batch VCF updates'` replaces the
+last 100 commits on the active branch with one commit and compacts the graph
+database.
+
+Squashing preserves the current graph, operation records, and asset references.
+The replaced commits cease to be checkout points on the active branch. Other
+branches and tags can keep those commits and their chunks reachable. If the
+branch was already pushed, coordinate the history rewrite before force-pushing it.
+
+For repeated batches, use `gen squash 'HEAD~100' --no-gc` to defer compaction.
+Garbage collection copies the chunks still reachable from the retained history,
+so running it less often avoids repeatedly rewriting the growing database.
+Omit `--no-gc` on a later batch or run
+`doltlite .gen/default.db 'SELECT dolt_gc();'` separately to reclaim unused space.
+
 # Operations
 
 Operations are changes that have been made to the database. Commands such as `import` and `update` create a new operation.
@@ -120,11 +206,11 @@ In the full-screen graph viewer, press `g` and type part of an annotation name. 
 file-based annotations that are active in the collection explorer. GFF3 files are searchable by
 `Name`, `name`, `gene`, `gene_name`, and `db_xref`; BED files are searchable by their name field.
 Matching ignores case and finds the typed text anywhere in those values. Use the arrow keys and Enter
-to select a result. Suggestions wait briefly after typing stops. Press Enter to reveal the selected
-region at base detail; regions wider than the viewer start at their leading bound so you can pan
-across them. Closing and reopening search retains the query, results, and selected result; editing
-or clearing the query updates the suggestions. Append a range such as `gene-a0001:3-5` to search
-within a file annotation's relative coordinates.
+to select a result. Suggestions wait briefly after typing stops. Press Enter to center and highlight
+the selected region at the current zoom level. Zoom in with `+` to read its bases; the view stays on
+the middle of the region. Closing and reopening search retains the query, results, and selected
+result; editing or clearing the query updates the suggestions. Append a range such as
+`gene-a0001:3-5` to search within a file annotation's relative coordinates.
 
 # FASTA import
 
@@ -165,9 +251,11 @@ Compare one sequence graph between two samples with:
 gen view <graph> --query <query> --base <base>
 ```
 
-The base establishes the reference for the comparison. For example,
-`gen view m123 --query foo --base unknown` shows how `foo` differs from
-`unknown`. A sequence present only in the query is shown as an addition in
+`--query` and `--base` are sample names, looked up in the collection given by
+`--collection` (or the current one). The base establishes the reference for the comparison. For
+example, `gen view m123 --query foo --base unknown` shows how the sample `foo` differs from the
+sample `unknown`. The viewers print this legend in their help lines. Yellow (modified) only
+appears when comparing operations with `gen view-diff`, never between two samples. A sequence present only in the query is shown as an addition in
 green, while a sequence present only in the base is shown as a removal in red.
 Add `--full` to open the comparison in the full-screen viewer.
 
@@ -178,6 +266,27 @@ gen diff --query <query> --base <base> --gfa <output.gfa>
 ```
 
 The older `--sample1` and `--sample2` names remain aliases for compatibility.
+
+## PNG export
+
+Write a plot to an image file instead of opening the viewer, for scripts, CI and
+documents:
+
+```sh
+gen view <graph> --sample <sample> --png plot.png
+gen view <graph> --query <query> --base <base> --png diff.png
+```
+
+The plot is drawn without a terminal, including annotations, then trimmed of
+blank rows and columns, leaving a one-cell margin. `--png-columns` (default 600)
+and `--png-rows` (default 300) set the canvas size in terminal cells before
+trimming, so a larger value shows more of the graph. The default canvas is large enough to
+capture most graphs whole. A cell is 10 by 22 logical pixels. `--png-scale` (default 2, up to
+8) draws each logical pixel as a square that many image pixels on a side, so the default writes
+cells of 20 by 44 image pixels, which stays sharp when a document or screen shows the image at
+its logical size. The PNG
+is labeled with a density of 96 dpi times the scale, so viewers that honor it show the logical
+size: scale 1 is 96 dpi, 2 is 192 dpi, 3 is 288 dpi (close to a 300 dpi print) and 4 is 384 dpi.
 
 ## Revision diff
 

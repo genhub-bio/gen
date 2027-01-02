@@ -3,7 +3,6 @@ use std::{
     path::PathBuf,
     sync::mpsc::{self, Receiver, SyncSender, TrySendError},
     thread,
-    time::{Duration, Instant},
 };
 
 use gen_core::{HashId, Workspace};
@@ -117,12 +116,10 @@ impl AnnotationLoadWorker {
 
 struct InFlightAnnotationLoad {
     identity: AnnotationLoadIdentity,
-    started_at: Instant,
 }
 
 pub(super) struct AnnotationLoadStatus {
     pub display_name: String,
-    pub elapsed: Duration,
     pub waiting: bool,
 }
 
@@ -266,10 +263,7 @@ impl AnnotationLoadCoordinator {
             let identity = job.identity.clone();
             match self.worker.try_send(job) {
                 Ok(()) => {
-                    self.in_flight = Some(InFlightAnnotationLoad {
-                        identity,
-                        started_at: Instant::now(),
-                    });
+                    self.in_flight = Some(InFlightAnnotationLoad { identity });
                     return;
                 }
                 Err(TrySendError::Full(job)) => {
@@ -292,7 +286,6 @@ impl AnnotationLoadCoordinator {
         {
             return Some(AnnotationLoadStatus {
                 display_name: in_flight.identity.entry.display_name.clone(),
-                elapsed: in_flight.started_at.elapsed(),
                 waiting: false,
             });
         }
@@ -301,7 +294,6 @@ impl AnnotationLoadCoordinator {
             .find(|pending| self.is_current(&pending.identity))
             .map(|pending| AnnotationLoadStatus {
                 display_name: pending.identity.entry.display_name.clone(),
-                elapsed: Duration::ZERO,
                 waiting: true,
             })
     }
@@ -357,7 +349,10 @@ mod tests {
     use gen_models::{
         annotations::{AnnotationFileChecksumOverrides, add_annotation_file},
         block_group::BlockGroup,
-        history::dolt::{active_branch, connect_branch, create_branch},
+        history::{
+            HistoryStore,
+            dolt::{DoltHistoryStore, active_branch, connect_branch, create_branch},
+        },
         operations::commit_operation_summary,
         sample::Sample,
     };
@@ -408,7 +403,7 @@ mod tests {
             .to_str()
             .expect("should encode GFF fixture path")
             .to_string();
-        let history_ref = add_annotation_file(
+        let operation_summary = add_annotation_file(
             &context,
             &annotation_path_string,
             Some("gff3"),
@@ -417,8 +412,11 @@ mod tests {
             Some("add feature annotations"),
             AnnotationFileChecksumOverrides::default(),
         )
-        .expect("should add the feature annotation file")
-        .to_string();
+        .expect("should record the feature annotation file");
+        let history_ref = DoltHistoryStore::new(conn)
+            .commit_all(&operation_summary.summary)
+            .expect("should commit the feature annotation file")
+            .to_string();
         let block_group = BlockGroup::get_by_name(conn, "test", Sample::DEFAULT_NAME, "m123", None)
             .expect("should find the imported block group");
         let entry = load_annotation_file_entries(conn, None)
@@ -475,7 +473,12 @@ mod tests {
                         .segments
                         .iter()
                         .map(|segment| {
-                            (segment.node_id, segment.start, segment.end, segment.strand)
+                            (
+                                segment.node_id,
+                                segment.range.start,
+                                segment.range.end,
+                                segment.strand,
+                            )
                         })
                         .collect(),
                 )

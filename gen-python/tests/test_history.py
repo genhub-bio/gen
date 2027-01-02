@@ -20,8 +20,21 @@ class RepositoryHistoryTests(RepositoryTestCase):
     def edit_vector(self, repository=None):
         repository = repository or self.repository
         [graph] = repository.get_sequence_graphs(name="vector", sample="parent")
-        graph.replace("vector:1-3", "TT", message="replace motif")
+        graph.replace((graph[1], graph[2]), "TT")
         return repository.get_operations()[0]
+
+    def test_branches_property_reflects_the_current_checkout(self):
+        self.assertIsInstance(self.repository.branches, list)
+        self.repository.checkout("design", create=True)
+        self.assertEqual(
+            [(branch.name, branch.is_current) for branch in self.repository.branches],
+            [("design", True), ("main", False)],
+        )
+        self.repository.checkout("main")
+        self.assertEqual(
+            [branch.name for branch in self.repository.branches if branch.is_current],
+            ["main"],
+        )
 
     def test_checkout_starts_branches_at_historical_operations_and_persists(self):
         self.edit_vector()
@@ -49,7 +62,7 @@ class RepositoryHistoryTests(RepositoryTestCase):
 
     def test_checkout_rejects_invalid_start_without_creating_a_branch(self):
         self.edit_vector()
-        branch_names = {branch.name for branch in self.repository.get_branches()}
+        branch_names = {branch.name for branch in self.repository.branches}
         missing_operation = "1" * 40
 
         with self.assertRaisesRegex(ValueError, "start can only be used"):
@@ -60,7 +73,7 @@ class RepositoryHistoryTests(RepositoryTestCase):
             self.repository.checkout("main", create=True, exist_ok=True, start="main")
 
         self.assertEqual(
-            {branch.name for branch in self.repository.get_branches()}, branch_names
+            {branch.name for branch in self.repository.branches}, branch_names
         )
         self.assertEqual(self.repository.current_branch.name, "main")
         self.assertEqual(self.sequence(), "ATTCGG")
@@ -90,7 +103,7 @@ class RepositoryHistoryTests(RepositoryTestCase):
                 base_operation = repository.get_operations()[0]
                 repository.checkout("feature", create=True)
                 [graph] = repository.get_sequence_graphs(name="vector", sample="parent")
-                graph.replace("vector:1-3", "TT", message="replace motif")
+                graph.replace((graph[1], graph[2]), "TT")
                 operation = repository.get_operations()[0]
                 repository.checkout("main")
 
@@ -116,7 +129,7 @@ class RepositoryHistoryTests(RepositoryTestCase):
                 repository.import_sequence("AACCGG", name="vector", sample="parent")
                 base_operation = repository.get_operations()[0]
                 [graph] = repository.get_sequence_graphs(name="vector", sample="parent")
-                graph.replace("vector:1-3", "TT", message="replace motif")
+                graph.replace((graph[1], graph[2]), "TT")
                 reference = {
                     "operation": base_operation,
                     "hash": base_operation.id,
@@ -139,28 +152,17 @@ class RepositoryHistoryTests(RepositoryTestCase):
                 [sequence] = current.all_sequences()
                 self.assertEqual(str(sequence), "AACCGG")
 
-    def test_force_reset_discards_dirty_state_only_for_a_valid_operation(self):
+    def test_reset_discards_dirty_state_only_for_a_valid_operation(self):
         self.edit_vector()
         self.repository.execute(
             "INSERT INTO collections (name) VALUES ('uncommitted collection')"
         )
         head_before = self.repository.current_branch.head
 
-        with self.assertRaisesRegex(RuntimeError, "uncommitted changes"):
-            self.repository.checkout("main")
-        with self.assertRaisesRegex(RuntimeError, "uncommitted changes"):
-            self.repository.checkout("orphan", create=True)
-        with self.assertRaisesRegex(RuntimeError, "uncommitted changes"):
-            self.repository.merge("main")
-        with self.assertRaisesRegex(RuntimeError, "uncommitted changes"):
-            self.repository.apply(self.base_operation)
-
-        self.assertEqual(
-            {branch.name for branch in self.repository.get_branches()}, {"main"}
-        )
-        self.assertEqual(self.repository.current_branch.name, "main")
-        self.assertEqual(self.repository.current_branch.head, head_before)
+        with self.assertRaisesRegex(ValueError, "operation .* not found"):
+            self.repository.reset("1" * 40)
         self.assertTrue(self.repository.current_branch.dirty)
+        self.assertEqual(self.repository.current_branch.head, head_before)
         self.assertEqual(
             self.repository.query(
                 "SELECT name FROM collections WHERE name = 'uncommitted collection'"
@@ -168,16 +170,7 @@ class RepositoryHistoryTests(RepositoryTestCase):
             [["uncommitted collection"]],
         )
 
-        with self.assertRaisesRegex(RuntimeError, "uncommitted changes"):
-            self.repository.reset(self.base_operation)
-        self.assertTrue(self.repository.current_branch.dirty)
-
-        with self.assertRaisesRegex(ValueError, "operation .* not found"):
-            self.repository.reset("1" * 40, force=True)
-        self.assertTrue(self.repository.current_branch.dirty)
-        self.assertEqual(self.repository.current_branch.head, head_before)
-
-        reset = self.repository.reset(self.base_operation, force=True)
+        reset = self.repository.reset(self.base_operation)
 
         self.assertEqual(reset.id, self.base_operation.id)
         self.assertFalse(self.repository.current_branch.dirty)

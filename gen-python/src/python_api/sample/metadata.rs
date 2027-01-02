@@ -58,12 +58,27 @@ impl PySample {
 #[gen_stub_pymethods]
 #[pymethods]
 impl PySample {
-    /// Add metadata to this sample.
+    /// Add or update metadata of this sample, such as its strain, organism or growth temperature.
     ///
-    /// Keys must be strings; values must be strings, signed 64-bit integers,
-    /// finite floats, or booleans. Existing keys are updated and other keys are preserved.
-    /// The entire dictionary is validated before any values are written.
-    /// The update is recorded in operation history and follows branch checkout and reset.
+    /// Keys already present are updated and others are kept. The change is recorded as an
+    /// operation, so it follows branches, checkout and reset like any other change.
+    ///
+    /// Parameters
+    /// ----------
+    /// metadata : dict
+    ///     Keys are strings. Values are strings, integers that fit in 64 bits, finite floats or
+    ///     booleans.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If a key or value has another type, or a float is not finite. Nothing is written then.
+    ///
+    /// Examples
+    /// --------
+    /// >>> sample.add_metadata({"strain": "S288C", "ploidy": 1, "temperature_c": 30.0})
+    /// >>> sample.metadata["strain"]
+    /// 'S288C'
     fn add_metadata(&self, metadata: &Bound<'_, PyDict>) -> PyResult<()> {
         let sample_name = &self.sample_name;
         let existing = self.sample_metadata(sample_name)?;
@@ -103,10 +118,15 @@ impl PySample {
         )
     }
 
-    /// Return a fresh metadata dictionary for this sample.
+    /// The metadata of this sample, as a new dict.
     ///
-    /// Values retain their string, integer, float, or boolean types. A sample without
-    /// metadata returns an empty dictionary; an unknown sample raises ValueError.
+    /// Values keep their types: string, integer, float or boolean. A sample without metadata gives
+    /// an empty dict. Changing the dict does not change the sample; use `add_metadata`.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If the sample does not exist.
     #[getter]
     fn metadata<'py>(&self, python: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let metadata = PyDict::new(python);

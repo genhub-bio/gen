@@ -5,7 +5,7 @@ use gen_models::{errors::OperationError, sample::Sample};
 use crate::{
     commands::{cli_context::CliContext, commit_operation, get_default_collection},
     graphs::combinatorial_library::parse_library,
-    updates::library::update_with_library,
+    updates::library::{LibraryUpdateOptions, update_with_library_options},
 };
 
 /// Update with library files
@@ -32,6 +32,9 @@ pub struct Command {
     /// A fasta with the combinatorial library parts
     #[arg(long)]
     parts: String,
+    /// Share common ends at internal library column boundaries
+    #[arg(long)]
+    merge_ends: bool,
 }
 
 #[cfg_attr(
@@ -54,15 +57,18 @@ pub fn execute(cli_context: &CliContext, cmd: Command) -> Result<()> {
 
     let parts_list = parse_library(&cmd.parts, &cmd.library)?;
 
-    match update_with_library(
+    match update_with_library_options(
         context,
         collection_name,
         cmd.sample.as_str(),
         &cmd.new_sample,
         &cmd.region_name,
         parts_list,
-        Some(&cmd.parts),
-        Some(&cmd.library),
+        LibraryUpdateOptions {
+            library_file_path: Some(&cmd.library),
+            parts_file_path: Some(&cmd.parts),
+            merge_ends: cmd.merge_ends,
+        },
     ) {
         Ok(operation_summary) => {
             conn.execute("END TRANSACTION", [])?;

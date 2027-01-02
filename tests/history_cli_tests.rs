@@ -28,7 +28,6 @@ use gen_models::{
     sample::Sample,
     sample_lineage::SampleLineage,
 };
-use rusqlite::params;
 use tempfile::tempdir;
 
 #[path = "support/fake_gcs.rs"]
@@ -420,13 +419,88 @@ mod diff_views {
 }
 
 mod operation_history {
-    use gen_models::{assets::OperationLog, operations::calculate_file_checksum};
+    use gen_models::{
+        assets::OperationLog,
+        history::dolt::{commit_exists, hash_of},
+        operations::calculate_file_checksum,
+    };
 
     use super::{
         DoltHistoryStore, HistoryStore, PathBuf, assert_success, asset_refs,
         commit_hash_for_summary, fs, get_connection, operations_stdout, run_gen, tempdir,
         trailing_commit_hash,
     };
+
+    #[test]
+    fn test_squash_preserves_graph_and_operation_records() {
+        assert_squash_preserves_graph_and_operation_records(false);
+    }
+
+    #[test]
+    fn test_squash_can_defer_garbage_collection() {
+        assert_squash_preserves_graph_and_operation_records(true);
+    }
+
+    fn assert_squash_preserves_graph_and_operation_records(no_gc: bool) {
+        let repo = tempdir().expect("should create temp repo directory");
+        let fasta = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/simple.fa");
+        assert_success(&run_gen(repo.path(), &["init"]), "gen init should succeed");
+        for sample in ["reference", "first", "second"] {
+            let sample_flag = if sample == "reference" {
+                "--reference"
+            } else {
+                "--sample"
+            };
+            assert_success(
+                &run_gen(
+                    repo.path(),
+                    &[
+                        "import",
+                        "fasta",
+                        fasta.to_str().expect("should encode fixture path"),
+                        sample_flag,
+                        sample,
+                    ],
+                ),
+                "gen import should succeed",
+            );
+        }
+        let graph_path = repo.path().join(".gen/default.db");
+        let conn = get_connection(&graph_path).expect("should open graph");
+        let original_head = hash_of(&conn, "HEAD").expect("should resolve the original tip");
+        let base = hash_of(&conn, "HEAD~2").expect("should resolve the squash base");
+        let graph_hash: String = conn
+            .query_row("SELECT dolt_hashof_db()", [], |row| row.get(0))
+            .expect("should hash original graph");
+        drop(conn);
+
+        let mut args = vec!["squash", "HEAD~2", "-m", "Batch samples"];
+        if no_gc {
+            args.push("--no-gc");
+        }
+        assert_success(&run_gen(repo.path(), &args), "gen squash should succeed");
+        let conn = get_connection(graph_path).expect("should reopen graph");
+        let (squashed_graph_hash, message, operation_count): (String, String, usize) = conn
+            .query_row(
+                "SELECT dolt_hashof_db(), (SELECT message FROM dolt_log LIMIT 1), \
+                 (SELECT count(*) FROM gen_operation_log)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("should read squashed state");
+        assert_eq!(squashed_graph_hash, graph_hash);
+        assert_eq!(message, "Batch samples");
+        assert_eq!(operation_count, 3);
+        assert_eq!(
+            hash_of(&conn, "HEAD~1").expect("should resolve parent"),
+            base,
+        );
+        assert_eq!(
+            commit_exists(&conn, &original_head).expect("should check old commit existence"),
+            no_gc,
+            "the old commit should persist on disk until garbage collection",
+        );
+    }
 
     #[test]
     fn test_import_fasta_creates_visible_history_entry() {
@@ -2135,7 +2209,7 @@ mod branch_history {
     use super::{
         AssetRef, HashSet, Path, PathBuf, Sample, Workspace, assert_success,
         commit_hash_for_summary, fs, get_connection, get_connection_for_branch, operations_stdout,
-        params, run_gen, status_rows, tempdir,
+        run_gen, status_rows, tempdir,
     };
 
     fn graph_status(repo_root: &Path) -> String {
@@ -2166,18 +2240,6 @@ mod branch_history {
         let connection = get_connection_for_branch(graph_path, Some(branch_name))
             .expect("should open the requested branch graph database");
         AssetRef::all(&connection).expect("should load branch asset references")
-    }
-
-    fn dirty_graph_with_uncommitted_log(repo_root: &Path) {
-        let graph_path = repo_root.join(".gen/default.db");
-        let connection = get_connection(graph_path).expect("should reopen graph database");
-        connection
-            .execute(
-                "INSERT INTO gen_operation_log (id, operation_kind, command, created_on)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![[1_u8], "test", "dirty working set", 1_i64],
-            )
-            .expect("should create an uncommitted graph change");
     }
 
     #[test]
@@ -2718,100 +2780,6 @@ mod branch_history {
             "reset should remove the earlier branch-local sample from the working set: {sample_stdout}"
         );
     }
-
-    #[test]
-    fn test_ref_changing_commands_fail_when_working_set_is_dirty() {
-        let repo_dir = tempdir().expect("should create temp repo directory");
-        let fixtures_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures");
-        let fasta_path = fixtures_dir.join("simple.fa");
-        let update_fasta_path = repo_dir.path().join("feature-dirty-update.fa");
-
-        fs::write(&update_fasta_path, ">m123\nTTTT\n")
-            .expect("should write branch update fasta fixture");
-
-        assert_success(
-            &run_gen(repo_dir.path(), &["init"]),
-            "gen init should succeed",
-        );
-        assert_success(
-            &run_gen(
-                repo_dir.path(),
-                &[
-                    "import",
-                    "fasta",
-                    fasta_path.to_str().expect("should encode fasta path"),
-                    "--collection",
-                    "test-collection",
-                    "--sample",
-                    "test-sample",
-                ],
-            ),
-            "fasta import should succeed",
-        );
-
-        let main_history = operations_stdout(repo_dir.path());
-        let import_hash = commit_hash_for_summary(&main_history, "m123:");
-
-        assert_success(
-            &run_gen(repo_dir.path(), &["branch", "--create", "feature"]),
-            "branch create should succeed",
-        );
-        assert_success(
-            &run_gen(repo_dir.path(), &["checkout", "--branch", "feature"]),
-            "checkout feature should succeed",
-        );
-        assert_success(
-            &run_gen(
-                repo_dir.path(),
-                &[
-                    "update",
-                    "fasta",
-                    update_fasta_path
-                        .to_str()
-                        .expect("should encode update fasta path"),
-                    "--collection",
-                    "test-collection",
-                    "--sample",
-                    "test-sample",
-                    "--new-sample",
-                    "feature-sample",
-                    "--region-name",
-                    "m123:1-5",
-                ],
-            ),
-            "feature branch update should succeed",
-        );
-        let feature_history = operations_stdout(repo_dir.path());
-        let feature_update_hash = commit_hash_for_summary(&feature_history, "1 sequences inserted");
-
-        assert_success(
-            &run_gen(repo_dir.path(), &["checkout", "main"]),
-            "checkout main should succeed",
-        );
-        dirty_graph_with_uncommitted_log(repo_dir.path());
-
-        for (args, action) in [
-            (vec!["checkout", "feature"], "checkout"),
-            (vec!["reset", import_hash.as_str()], "reset"),
-            (vec!["apply", feature_update_hash.as_str()], "apply"),
-            (vec!["merge", "feature"], "merge"),
-        ] {
-            let output = run_gen(repo_dir.path(), &args);
-            assert!(
-                !output.status.success(),
-                "{action} should fail on a dirty working set: stdout={} stderr={}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                stderr.contains(&format!(
-                    "Cannot {action}: the working set has uncommitted changes."
-                )),
-                "{action} should explain that Dolt status is dirty: {stderr}"
-            );
-        }
-    }
 }
 
 mod remotes {
@@ -3331,9 +3299,9 @@ mod remotes {
         );
         assert_asset_store_matches(remote_repo_dir.path(), &cloned_repo_path);
         assert_eq!(
-            resolved_ref_hash(&cloned_repo_path, "feature"),
+            resolved_ref_hash(&cloned_repo_path, "origin/feature"),
             resolved_ref_hash(remote_repo_dir.path(), "feature"),
-            "clone should preserve branch refs"
+            "clone should preserve non-default branches as remote-tracking refs"
         );
         assert_eq!(
             resolved_ref_hash(&cloned_repo_path, "v1"),

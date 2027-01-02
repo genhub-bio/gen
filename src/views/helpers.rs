@@ -1,14 +1,18 @@
+#[cfg(all(feature = "cli", not(target_os = "emscripten")))]
 use std::path::Path;
 
+#[cfg(all(feature = "cli", not(target_os = "emscripten")))]
 use gen_models::{db::GraphConnection, history::dolt::connect_branch};
 use ratatui::{
     style::Style,
     text::{Line, Span},
 };
 
+#[cfg(all(feature = "cli", not(target_os = "emscripten")))]
 use crate::{get_raw_connection, get_ro_connection};
 
 /// Opens the database connection a background viewer worker uses for its selected history.
+#[cfg(all(feature = "cli", not(target_os = "emscripten")))]
 pub(super) fn open_worker_connection(
     db_path: &Path,
     branch: Option<&str>,
