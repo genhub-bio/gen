@@ -760,7 +760,7 @@ pub(crate) enum Renderer {
 }
 
 /// Names the renderer of plots that do not name one. It lets a notebook written for the widget be
-/// executed with text drawings, as `make notebook-freeze RENDERER=text` does.
+/// executed with text drawings, as `make notebook-textify` does.
 const RENDERER_VARIABLE: &str = "GEN_PLOT_RENDERER";
 
 impl Renderer {

@@ -580,8 +580,8 @@ cd gen-python && make test           # all three
 - `"image"` returns a PNG image in memory; `save_png(path)` writes it to a file.
 
 The environment variable `GEN_PLOT_RENDERER` sets the renderer of calls that do not name one.
-`make notebook-freeze RENDERER=text` uses it to save the example notebooks with text drawings, and
-replaces any other image in their outputs with a short note.
+`make notebook-textify` uses it to save the example notebooks with text drawings, and strips any
+images from their outputs.
 
 In a notebook, the text stored next to a widget only says which renderers to use. Call
 `plot(renderer="text")` to read the graph there.
