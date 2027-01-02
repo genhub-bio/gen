@@ -714,6 +714,7 @@ impl AccessionNode {
     pub fn query_accessions(
         conn: &GraphConnection,
         accession_ids: &[HashId],
+        history_ref: Option<&str>,
     ) -> Result<HashMap<HashId, Vec<AccessionNode>>, ModelSelectError> {
         if accession_ids.is_empty() {
             return Ok(HashMap::new());
@@ -721,6 +722,7 @@ impl AccessionNode {
 
         let nodes = AccessionNode::select(conn)
             .accession_id_in(accession_ids.iter().copied())
+            .with_ref(history_ref)
             .order_by(AccessionNodeSelect::AccessionId, Direction::Asc)
             .order_by(AccessionNodeSelect::IndexInPath, Direction::Asc)
             .load()?;
@@ -1298,7 +1300,7 @@ mod tests {
         }];
 
         let grouped =
-            AccessionNode::query_accessions(conn, &[accession_2.id, accession_1.id]).unwrap();
+            AccessionNode::query_accessions(conn, &[accession_2.id, accession_1.id], None).unwrap();
 
         assert_eq!(
             grouped.get(&accession_1.id).unwrap(),
