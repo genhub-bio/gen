@@ -42,9 +42,12 @@ repo.import_library_files(library_name, parts, library, sample=None, collection=
 | sequence, reference sequence | `SequenceGraph` |
 | alignment | `tuple[SequenceGraph, list[Locus]]` |
 
-`fai` supplies a FASTA index, including for a local plain FASTA. `gzi` requires BGZF
-compression. Supply both for indexed access to remote BGZF files. FASTA imports have
-no `shallow=` argument. GenBank imports load features into `graph.annotations`.
+Pass a local FASTA path to Python. `fai` supplies a FASTA index, including for a
+plain FASTA. `gzi` requires BGZF compression. FASTA imports have no `shallow=`
+argument. For indexed access to a remote BGZF file, use the
+[CLI with both indexes](cli.md#importing-genomes-plasmids-and-libraries).
+
+GenBank imports load features into `graph.annotations`.
 Records marked circular on the LOCUS line are already closed. Their first base
 stays at index zero.
 

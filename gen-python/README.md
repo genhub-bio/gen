@@ -40,14 +40,14 @@ graphs = repo.get_sequence_graphs()          # -> list[SequenceGraph]
 sample.plot()  # or sg.plot(); outside a notebook, print(sample.plot())
 ```
 
-For a remote indexed BGZF FASTA, pass its FASTA and BGZF index files explicitly:
+For an indexed BGZF FASTA, pass local paths to the sequence and both indexes.
 
 ```python
 sample = repo.import_fasta(
-    "https://example.org/reference.fa.gz",
+    "reference.fa.gz",
     sample="reference",
-    fai="https://example.org/reference.fa.gz.fai",
-    gzi="https://example.org/reference.fa.gz.gzi",
+    fai="reference.fa.gz.fai",
+    gzi="reference.fa.gz.gzi",
 )
 ```
 

@@ -31,6 +31,10 @@ The tuple is one argument. To replace three bases and then remove the replacemen
     replacement = graph.replace((hit[2], hit[4]), "AC").locus
     graph.delete(span=(replacement.start, replacement.end))
 
+When assembling a new graph, :meth:`Repository.stitch` accepts a :class:`Locus`
+directly as a part. Its selected route becomes part of the new current path,
+and the assembly retains alternatives between its endpoints.
+
 Consider a fork where each letter is one base::
 
          +--> B --+
@@ -61,7 +65,8 @@ and B to preserve their original pairings. Gen raises ``ValueError`` if a
 position has no adjacent match or the shared node would create a cycle
 between successive insertion sites.
 
-Edits preserve the reference path. To retain every original route and leave
+An insertion updates the current path if it crosses the site.
+To retain every original route and leave
 the current path unchanged, use :meth:`SequenceGraph.add_variant` for a
 replacement, :meth:`SequenceGraph.add_insertion` for an insertion,
 :meth:`SequenceGraph.add_bypass` for a deletion, and
@@ -72,7 +77,9 @@ flanks as ``insert``.
 Pass the alleles returned by ``add_variant``, ``add_insertion`` or ``add_bypass``
 to :meth:`SequenceGraph.compose` or try several combinations with
 :meth:`SequenceGraph.compose_many`. Both start from the current path by
-default. Pass ``reference_path=`` to start from another complete route in the graph.
+default. Pass a complete, nonempty forward locus as ``reference_path`` to start
+from another route. Use :meth:`SequenceGraph.set_path` to change the current
+path for indexing and default FASTA export.
 
 Import a library in its own sample with :meth:`Repository.import_library` or
 :meth:`Repository.import_library_files` (parts FASTA followed by layout CSV).

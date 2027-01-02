@@ -33,9 +33,9 @@ repository when crossing thread boundaries.
 Gen stores genetic sequences as **sequence graphs** so it can represent multiple possible sequences
 in one structure. Those alternatives may represent the two haplotypes of a diploid genome, designs in an
 experimental library, or variation found across a natural population. A graph's **paths** are
-walks through its nodes and edges, each spelling one possible sequence. Most graphs also have a
-single designated reference path. That path supplies a familiar linear coordinate frame for
-regions and coordinates, while the graph retains other paths and alternatives around it.
+walks through its nodes and edges, each spelling one possible sequence. The **current path**
+defines integer offsets and graph-name regions. Edits and `graph.set_path()` can change
+these coordinates while preserving the original reference path.
 
 A **sample** groups sequence graphs that belong to one biological sample or design. For example,
 the records of a multi-contig FASTA become multiple sequence graphs in one sample. Graphs can also
@@ -68,8 +68,8 @@ graph = sample[0]
 Common import methods are:
 
 - `repo.import_fasta(filename, sample=None, collection=None, fai=None, gzi=None)` imports FASTA
-  records as graphs and returns their `Sample`. Pass `.fai` and `.gzi` for a remote indexed BGZF
-  FASTA.
+  records from a local file as graphs and returns their `Sample`. Pass `.fai` for a
+  FASTA index and `.gzi` for a BGZF compression index.
 - `repo.import_reference_fasta(filename, reference, collection=None, fai=None, gzi=None)` imports
   FASTA records into a named reference sample.
 - `repo.import_sequence(sequence, name=None, sample=None, circular=False, collection=None,
@@ -108,7 +108,7 @@ region, collection, and format-specific options; they return the resulting `Samp
 list of samples). VCF updates process all sample columns by default. Select a result by name.
 Supplying both `sample=` and `genotype=` applies a fixed genotype to one named output sample.
 `in_place=True` uses coordinates in the existing target graphs without changing the output samples.
-Use `add_reference_alias()` when file contig names differ from the
+Use `add_reference_alias()` when VCF contig names differ from the
 reference graph name.
 
 `Sample` can be indexed and iterated like a list of graphs: use `len(sample)`, `sample[index]`,
@@ -129,7 +129,7 @@ A `SequenceGraph` exposes `name`, `id`, `sample`, `collection`, and `annotations
 - `graph.current_path` is a read-only property. It returns a `Locus` snapshot of the
   whole path when you read it. Use `graph[:]` as shorthand. After an edit, read the
   property again to get the updated path. Both forms raise `ValueError` if the graph
-  has no current path. Use `graph.all_sequences()` to read every route.
+  has no current path. Use `graph.all_sequences()` to read the distinct sequences.
 - `graph.search(query, sequence_kind="dna")` returns matching `Locus` objects. Kinds include
   `"exact"`, `"dna"`, `"ssdna"`, and `"protein"`. `repo.search(query, sgs=None,
   sequence_kind="dna")` searches selected graphs or all graphs and returns `(graph, loci)` pairs.
@@ -145,8 +145,8 @@ A `SequenceGraph` exposes `name`, `id`, `sample`, `collection`, and `annotations
   same half-open interval on the current path of a graph named `chr1`. Slices clip to the
   path bounds. `graph.locus(first, last)` also takes two positions on the current path and covers
   both of them, so `graph.locus(locus.start, locus.end)` gives back `locus`.
-- `graph.all_sequences()` returns every possible walk through the graph as `Sequence` values.
-  Different walks that spell the same bases are represented once. `str(sequence)` gives its bases.
+- `graph.all_sequences()` returns one `Sequence` per distinct spelling across all routes.
+  On a circular graph, each route stops at the origin before another pass. `str(sequence)` gives its bases.
   `Sequence(name, sequence)` also represents a named library part. Comparison, ordering and hashing
   use only the bases. Indexing yields one character. Unit-step slices keep the strand and drop the name.
 - `part.reverse_complement()` returns a new DNA sequence with the same name and toggles the
@@ -527,9 +527,10 @@ See [Choosing connections in a 3×3 grid](examples/junction_selection.ipynb).
 ## 5. Annotations and translation
 
 `repo.import_annotations(filename, format=None, index=None, name=None, message=None)` records an
-annotation file. The format can be inferred from the filename; supported sources include GFF,
-BED, and GenBank, with a neighboring tabix index detected when available. Imported features appear
-in `graph.annotations` and widget tracks. `repo.import_genbank()` also brings in GenBank features.
+annotation file. Gen can infer GFF, BED, and GenBank formats from the filename and detect a
+neighboring tabix index. Use the exact graph name and check `graph.annotations` for matches.
+GFF and BED coordinates follow the current path when the track is read. An upstream edit or
+a call to `set_path()` can change which bases those coordinates select.
 
 `graph.get_annotation(name, kind=None, track=None)` returns the one annotation with that name.
 Names can repeat within a graph, so it raises a `ValueError` that lists the candidates when several
@@ -829,7 +830,8 @@ fails. Avoid concurrent draws from that global generator during the call.
   Because every destination position remains, any shared position triggers a
   copy.
 - `repo.stitch(parts, new_sample, new_region)` joins `SequenceGraph` or `Locus` parts end to end
-  into a new graph. A locus contributes all variant routes inside its bounds. Parts must be from
+  into a new graph. Pass a locus directly as a part. Its selected route contributes to the
+  new current path, and the graph retains all variants inside its bounds. Parts must be from
   one collection, forward strand, and non-overlapping; graph parts need a current path.
   Each part's stored annotations are copied, clipped to the sequence it contributes; a
   feature spanning two parts becomes one piece per part.
@@ -965,14 +967,15 @@ authentication and asset-transfer behavior.
 `repo.add_file(filename, message=None)` stores a file as a repository asset without importing it
 as sequence data. `repo.get_assets(branch=None)` lists committed assets from the current branch or
 a requested branch. `repo.get_working_assets()` overlays current pending additions and replacements
-on the committed materialized view. `Asset` exposes a content `id`, original `name`, and stored
+on the committed materialized view. `Asset` exposes a snapshot `id`, original `name`, and stored
 `path`; `asset.save_as(destination, overwrite=False)` writes a named readable copy.
 
 Export methods are called on a `SequenceGraph`, but they export the sequence graphs in that graph's
 sample and collection. `graph.export_fasta(filename, all_sequences=False)` writes current paths by
-default; `all_sequences=True` writes every possible graph walk. `graph.export_gfa(filename,
+default. Pass `all_sequences=True` to write the distinct sequences. `graph.export_gfa(filename,
 node_max=None)` writes the sample's graph structure, optionally splitting long nodes.
-`graph.export_genbank(filename)` writes the sample's sequences and annotations. Repository-level
+`graph.export_genbank(filename)` writes current paths with stored annotations that project
+onto them. It omits tracks attached through `repo.import_annotations()`. Repository-level
 export helpers also support selecting a sample and collection, but they are internal and not part
 of the public Python API.
 

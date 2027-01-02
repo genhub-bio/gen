@@ -40,12 +40,12 @@ and the coordinate scale on plots with `align_path=True` all follow this path.
 
 Read `graph.current_path` (shorthand `graph[:]`) for a `Locus` snapshot. Both forms
 raise `ValueError` if there is no current path. Use `graph.current_path.sequence`
-for its bases. Edits can change the path and shift
-coordinates relative to the original reference. Read the path again after edits
-and [check the coordinate system of annotation files](references/files.md#annotation-files).
+for its bases. Edits and `graph.set_path()` can shift coordinates relative to the
+original reference. Read the path again after a change and
+[check the coordinate system of annotation files](references/files.md#annotation-files).
 
-Use `graph.all_sequences()` to inspect every route. It returns one `Sequence` per distinct
-spelling. Read its bases with `str(sequence)`. Gen builds the whole list, so avoid it on
+Use `graph.all_sequences()` to get one `Sequence` per distinct spelling across all
+routes. Read its bases with `str(sequence)`. Gen builds the whole list, so avoid it on
 very large libraries. `locus.sequence` is the string for one region. A `Sample`
 is a repository-bound, live view of graphs sharing a sample name and collection. Its list accessors
 query current membership; each iteration uses the graphs present when it starts. A `Repository`

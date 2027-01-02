@@ -184,8 +184,13 @@ order, and an empty selection returns the starting route.
 
 Both methods default to `graph.current_path`. Pass `reference_path=` with a
 complete, nonempty forward `Locus` from source to sink to use a saved route
-without calling `set_path()`. On a graph with no current path, pass a complete
-route found by `graph.search()`.
+without changing the current path. On a graph with no current path, pass a
+complete route found by `graph.search()`.
+
+Use `graph.set_path(route)` to make a complete forward `Locus` the current path
+for indexing, graph-name regions and default FASTA export. Every join must
+still exist, including the connections to the source and sink. An empty locus
+is valid only for a complete bypass. Selecting a path leaves graph edges intact.
 
 ```python
 # Use an existing insertion allele and a variant inside its introduced bases.
